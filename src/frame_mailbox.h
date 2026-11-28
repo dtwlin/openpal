@@ -26,7 +26,7 @@ class FrameMailbox {
   struct Slot {
     int w = 0;
     int h = 0;
-    UpscaleMode mode = UpscaleMode::Xbr4x;
+    UpscaleMode mode = UpscaleMode::Sharp4x;
     int scale = 4;
     std::vector<std::uint32_t> argb;
     std::array<std::uint64_t, kTileCount> tile_gen{};
@@ -68,7 +68,7 @@ class FrameMailbox {
   std::uint64_t gen_ = 0;
   int cur_w_ = 0;
   int cur_h_ = 0;
-  UpscaleMode cur_mode_ = UpscaleMode::Xbr4x;
+  UpscaleMode cur_mode_ = UpscaleMode::Sharp4x;
   std::array<std::uint64_t, kTileCount> master_tile_gen_{};
   ThreadPool* pool_ = nullptr;
 };

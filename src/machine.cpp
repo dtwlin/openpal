@@ -94,7 +94,7 @@ X86Machine::X86Machine(const MachineConfig& cfg)
   set_deterministic(cfg.deterministic);
   dos_.set_skip_intro(cfg.skip_intro);
   mouse_.set_warp_enabled(cfg.mouse_warp);
-  glyph_layer_.set_enabled(cfg.high_dpi_font);
+  glyph_layer_.set_mode(cfg.font_scale_mode);
   audio_.set_music_volume(cfg.music_vol);
   audio_.set_sfx_volume(cfg.sfx_vol);
 
@@ -1101,6 +1101,18 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
 
     case kTrapPalBig5Glyph:
       handle_pal_big5_glyph_trap();
+      return 1;
+
+    case kTrapPalSaveScreen:
+      handle_pal_save_screen_trap();
+      return 1;
+
+    case kTrapPalRestoreScreen:
+      handle_pal_restore_screen_trap();
+      return 1;
+
+    case kTrapPalRleNum:
+      handle_pal_rle_num_trap();
       return 1;
 
     // Vector guest-hooked interrupts through guest IVT:

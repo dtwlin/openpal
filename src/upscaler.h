@@ -77,7 +77,8 @@ class PixelUpscaler {
       const std::uint8_t* src_indices,
       const std::array<std::uint32_t, 256>& palette_argb,
       const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
-      const std::uint32_t* text_4x_argb = nullptr);
+      const std::uint32_t* text_4x_argb = nullptr,
+      const std::uint8_t* glyph_mask = nullptr);
 
  private:
   struct SrcSpan {
@@ -91,44 +92,53 @@ class PixelUpscaler {
     const std::uint8_t* active_tiles = nullptr;
     simd::SimdLevel simd_level = simd::SimdLevel::Scalar;
   };
+  struct GlyphMaskCtx {
+    const std::uint8_t* mask = nullptr;        // 320x200 per-pixel mask
+    const std::uint8_t* halo_tiles = nullptr;  // kTileCount dilated by 1 tile
+  };
   static constexpr std::size_t kMaxSpans =
       static_cast<std::size_t>(VgaMode13Video::kTilesY) *
       ((VgaMode13Video::kTilesX + 1) / 2);
 
+  GlyphMaskCtx prepare_glyph_mask(
+      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+      const std::uint8_t* glyph_mask);
   void ensure_dist_lut(const std::array<std::uint32_t, 256>& pal);
   void dispatch_rows(int sy0, int sy1, int est_src_px, bool has_text,
                      FunctionRef<void(int, int)> row_fn);
-  void render_span_rows(
-      int sy0, int sy1, const std::uint8_t* src,
-      const std::array<std::uint32_t, 256>& pal,
-      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
-      const TextCompositeCtx& text_ctx);
+  void render_span_rows(int sy0, int sy1, const std::uint8_t* src,
+                        const std::array<std::uint32_t, 256>& pal,
+                        const GlyphMaskCtx& glyph_ctx,
+                        const TextCompositeCtx& text_ctx);
   void set_single_dirty_rect(const UpscaleDirtyRect& rect);
   void composite_text_band(int sy0, int sy1, int sx0, int sx1,
                            const TextCompositeCtx& text_ctx);
-  void render_rows_and_composite(
-      int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
-      const std::array<std::uint32_t, 256>& pal,
-      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
-      const TextCompositeCtx& text_ctx);
+  void render_rows_and_composite(int sy0, int sy1, int sx0, int sx1,
+                                 const std::uint8_t* src,
+                                 const std::array<std::uint32_t, 256>& pal,
+                                 const GlyphMaskCtx& glyph_ctx,
+                                 const TextCompositeCtx& text_ctx);
   void render_rows_nearest(int sy0, int sy1, int sx0, int sx1,
                            const std::uint8_t* src,
                            const std::array<std::uint32_t, 256>& pal);
   void render_rows_sharp2x(int sy0, int sy1, int sx0, int sx1,
                            const std::uint8_t* src,
                            const std::array<std::uint32_t, 256>& pal);
-  void render_rows_scale2x(
-      int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
-      const std::array<std::uint32_t, 256>& pal,
-      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles);
+  void render_rows_sharp4x(int sy0, int sy1, int sx0, int sx1,
+                           const std::uint8_t* src,
+                           const std::array<std::uint32_t, 256>& pal);
+  void render_rows_scale2x(int sy0, int sy1, int sx0, int sx1,
+                           const std::uint8_t* src,
+                           const std::array<std::uint32_t, 256>& pal,
+                           const GlyphMaskCtx& glyph_ctx);
   template <bool kIs4x>
-  void render_rows_xbr(
-      int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
-      const std::array<std::uint32_t, 256>& pal,
-      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
-      simd::SimdLevel simd_level);
+  void render_rows_xbr(int sy0, int sy1, int sx0, int sx1,
+                       const std::uint8_t* src,
+                       const std::array<std::uint32_t, 256>& pal,
+                       const GlyphMaskCtx& glyph_ctx,
+                       simd::SimdLevel simd_level);
 
-  UpscaleMode mode_ = UpscaleMode::Xbr4x;
+  UpscaleMode mode_ = UpscaleMode::Sharp4x;
   bool mode_dirty_ = true;
   bool canvas_enabled_ = true;
   int src_w_ = VgaMode13Video::kWidth;
@@ -141,6 +151,8 @@ class PixelUpscaler {
   std::vector<int> dist_lut_;
   std::array<std::uint32_t, 256> dist_lut_pal_{};
   bool dist_lut_valid_ = false;
+  std::array<std::uint8_t, VgaMode13Video::kTileCount> glyph_halo_tiles_{};
+  std::vector<std::uint8_t> expanded_glyph_mask_;
 
   UpscaleDirtyPolicy dirty_policy_ = UpscaleDirtyPolicy::BoundingBox;
   std::array<UpscaleDirtyRect, kMaxSpans> dirty_rects_{};

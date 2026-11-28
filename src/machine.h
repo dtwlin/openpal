@@ -31,7 +31,7 @@ struct MachineConfig {
   std::string exe_name;        // Override executable (default: PAL!.EXE)
   bool skip_intro = false;
   bool mouse_warp = true;
-  bool high_dpi_font = true;
+  FontScaleMode font_scale_mode = FontScaleMode::Unscaled;
   int speed_multiplier = 1;  // 1, 2, or 4 (Tab overrides to 16 while held)
   int music_vol = 100;       // 0..100
   int sfx_vol = 100;         // 0..100
@@ -152,6 +152,9 @@ class X86Machine {
   static constexpr std::uint16_t kBiosRomSeg = 0xF000u;
   static constexpr std::uint8_t kTrapBiosInt09 = 0xF3u;
   static constexpr std::uint8_t kTrapPalBig5Glyph = 0xF4u;
+  static constexpr std::uint8_t kTrapPalSaveScreen = 0xF5u;
+  static constexpr std::uint8_t kTrapPalRestoreScreen = 0xF6u;
+  static constexpr std::uint8_t kTrapPalRleNum = 0xF7u;
 
   void install_bios_rom();
   void scan_and_install_pal_hooks();
@@ -159,6 +162,9 @@ class X86Machine {
   void step_intro_skip();
   void handle_bios_int09_trap();
   void handle_pal_big5_glyph_trap();
+  void handle_pal_save_screen_trap();
+  void handle_pal_restore_screen_trap();
+  void handle_pal_rle_num_trap();
   void update_pit_period() noexcept;
   double current_pit_period_sec() const noexcept { return pit_period_sec_; }
   std::uint16_t current_pit_ch0_count() const;
@@ -230,6 +236,10 @@ class X86Machine {
   std::uint32_t pal_tick_b_lin_ = 0u;
   bool pal_glyph_hooked_ = false;
   std::uint32_t pal_glyph_fn_lin_ = 0u;
+  bool pal_screen_hooks_installed_ = false;
+  bool pal_rle_num_hooked_ = false;
+  std::uint16_t pal_rle_num_target_seg_ = 0u;
+  std::uint16_t pal_rle_num_target_off_ = 0u;
 
   int base_speed_mult_ = 1;
   bool turbo_held_ = false;

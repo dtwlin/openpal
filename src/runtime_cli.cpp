@@ -152,9 +152,12 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  --load-save <PATH|N>   Stage a bookmark save (e.g. 15 -> SAVES/15.rpg) as virtual 1.RPG\n"
       << "  --exe <NAME>           Launch specific DOS EXE (default: PAL!.EXE)\n"
       << "  --skip-intro           Skip intro splash screens cleanly to the title screen\n"
-      << "  --scale <MODE>         Upscaler: nearest | sharp2x | scale2x | xbr2x | xbr4x (default)\n"
+      << "  --scale <MODE>         Upscaler: nearest | sharp2x | sharp4x (default) | scale2x | xbr2x | xbr4x\n"
       << "  --aspect <4:3|16:10>   Display aspect ratio (default: 4:3 CRT)\n"
-      << "  --no-hd-font           Disable 4x Big5 high-DPI font hook (use classic 1x font)\n"
+      << "  --no-scale-font        Keep fonts crisp & unscaled over upscaled graphics (default)\n"
+      << "  --scale-font           Allow the active --scale upscaler to scale font pixels\n"
+      << "  --hd-font              Enable 4x EPX/anti-aliased Big5 high-DPI font overlay\n"
+      << "  --no-hd-font           Alias for --no-scale-font (disable 4x Big5 font overlay)\n"
       << "  --window-scale <1..8>  Initial window multiplier (default: 4 -> 1280x960 4:3)\n"
       << "  --speed <1|2|4>        Initial gameplay speed multiplier (default: 1)\n"
       << "  --music-vol <0..100>   OPL2 RIX music volume percent (default: 100)\n"
@@ -188,7 +191,7 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "In-Game Hotkeys:\n"
       << "  F4                     Cycle gameplay speed (1x / 2x / 4x, OPL2 music stays 1.0x)\n"
       << "  Hold Tab               16x Turbo fast-forward while held\n"
-      << "  F5                     Cycle upscaler (nearest / sharp2x / scale2x / xbr2x / xbr4x)\n"
+      << "  F5                     Cycle upscaler (nearest / sharp2x / sharp4x / scale2x / xbr2x / xbr4x)\n"
       << "  F7                     Toggle display aspect ratio (4:3 CRT / 16:10 square)\n"
       << "  F11 / Alt+Enter        Toggle borderless fullscreen\n";
 }
@@ -210,7 +213,6 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
     bool value;
   };
   const BoolFlag bool_flags[] = {
-      {"--no-hd-font", &out.opts.high_dpi_font, false},
       {"--wasd", &out.opts.wasd_movement, true},
       {"--skip-intro", &out.opts.skip_intro, true},
       {"--fullscreen", &out.opts.fullscreen, true},
@@ -236,6 +238,18 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
       print_runtime_usage(out_stream, prog_name);
       out.show_help = true;
       return 0;
+    }
+    if (arg == "--no-scale-font" || arg == "--no-hd-font") {
+      out.opts.font_scale_mode = FontScaleMode::Unscaled;
+      continue;
+    }
+    if (arg == "--scale-font") {
+      out.opts.font_scale_mode = FontScaleMode::Scaled;
+      continue;
+    }
+    if (arg == "--hd-font") {
+      out.opts.font_scale_mode = FontScaleMode::Hd4x;
+      continue;
     }
 
     bool matched_bool = false;
@@ -308,7 +322,7 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
       if (m < 0) return 2;
       if (!PixelUpscaler::parse_mode(opt_val, out.opts.upscale_mode)) {
         err_stream << "[pal] Unknown --scale mode: " << opt_val
-                   << " (expected nearest, sharp2x, scale2x, xbr2x, or xbr4x)\n";
+                   << " (expected nearest, sharp2x, sharp4x, scale2x, xbr2x, or xbr4x)\n";
         return 2;
       }
       out.explicit_scale = true;

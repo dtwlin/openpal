@@ -11,9 +11,9 @@ namespace pal::gpu {
 
 // Two-pass OpenGL 3.3 Core GPU renderer:
 //   Pass 1 (`prog_compose_`): Renders integer-exact 256-color Mode 13h
-//     Nearest/Sharp2x/Scale2x/Xbr2x/Xbr4x upscaling + optional 1280x800 4x Big5
-//     text compositing into `fbo_composed_` (`tex_composed_`), scissored
-//     strictly to dirty tile rects (+2 source-px xBR halo).
+//     Nearest/Sharp2x/Sharp4x/Scale2x/Xbr2x/Xbr4x upscaling + optional
+//     1280x800 4x Big5 text compositing into `fbo_composed_` (`tex_composed_`),
+//     scissored strictly to dirty tile rects (+2 source-px xBR halo).
 //   Pass 2 (`prog_present_`): Draws `tex_composed_` onto default framebuffer 0
 //     inside the aspect-fitted 4:3 CRT or 16:10 viewport.
 class GlRenderer {
@@ -74,6 +74,7 @@ class GlRenderer {
   GLint loc_comp_src_size_ = -1;
   GLint loc_comp_mode_ = -1;
   GLint loc_comp_scale_ = -1;
+  GLint loc_comp_glyph_active_ = -1;
   GLint loc_comp_text_active_ = -1;
 
   GLint loc_pres_flip_y_ = -1;
@@ -89,7 +90,7 @@ class GlRenderer {
   GLuint fbo_composed_ = 0;
   int composed_w_ = 0;
   int composed_h_ = 0;
-  UpscaleMode composed_mode_ = UpscaleMode::Xbr4x;
+  UpscaleMode composed_mode_ = UpscaleMode::Sharp4x;
 
   int uploaded_src_w_ = 0;
   int uploaded_src_h_ = 0;
@@ -105,6 +106,7 @@ class GlRenderer {
   int cached_u_src_h_ = -1;
   int cached_u_mode_ = -1;
   int cached_u_scale_ = -1;
+  int cached_u_glyph_active_ = -1;
   int cached_u_text_active_ = -1;
 
   std::vector<UpscaleDirtyRect> rect_buf_;

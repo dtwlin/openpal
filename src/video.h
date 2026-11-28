@@ -110,10 +110,14 @@ class VgaMode13Video {
                     std::uint16_t rom_font_seg, std::uint16_t rom_font_off,
                     x86emu_t* emu = nullptr);
 
-  // Glyph crispness mask management (marks tiles containing 4x Big5 text so
-  // xBR / Scale2x upscalers avoid smearing text backgrounds).
+  // Glyph crispness mask management (tracks exact 1x font/number pixels and
+  // coarse 16x16 active glyph tiles so xBR / Scale2x upscalers leave fonts
+  // razor-sharp and unscaled).
   void mark_glyph_rect(int x, int y, int w, int h) noexcept;
   void clear_glyph_rect(int x, int y, int w, int h) noexcept;
+  void set_glyph_tile_mask(int tx, int ty,
+                           std::span<const std::uint8_t> tile_mask_16x16,
+                           bool any_nonzero) noexcept;
   void clear_all_glyphs() noexcept;
   void sync_latched_glyph_tiles() noexcept;
   void mark_all_dirty() noexcept;
@@ -142,6 +146,17 @@ class VgaMode13Video {
   const std::array<std::uint8_t, kTileCount>& latched_glyph_tiles()
       const noexcept {
     return latched_glyph_tiles_;
+  }
+  const std::array<std::uint8_t, kVisibleBytes>& live_glyph_mask()
+      const noexcept {
+    return live_glyph_mask_;
+  }
+  const std::array<std::uint8_t, kVisibleBytes>& latched_glyph_mask()
+      const noexcept {
+    return latched_glyph_mask_;
+  }
+  bool latched_has_glyph_mask() const noexcept {
+    return latched_has_glyph_mask_;
   }
   const std::array<std::uint64_t, kTileCount>& latched_vram_tile_gen()
       const noexcept {
@@ -259,6 +274,9 @@ class VgaMode13Video {
   std::array<std::uint8_t, kTileCount> upscale_dirty_tiles_{};
   std::array<std::uint8_t, kTileCount> live_glyph_tiles_{};
   std::array<std::uint8_t, kTileCount> latched_glyph_tiles_{};
+  std::array<std::uint8_t, kVisibleBytes> live_glyph_mask_{};
+  std::array<std::uint8_t, kVisibleBytes> latched_glyph_mask_{};
+  bool latched_has_glyph_mask_ = false;
   bool live_vram_dirty_ = false;
   std::uint64_t live_vram_gen_ = 0u;
   std::array<std::uint64_t, kTileCount> latched_vram_tile_gen_{};

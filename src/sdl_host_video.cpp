@@ -62,6 +62,7 @@ void SdlHost::log_render_backend(std::string_view driver,
             << " profile=" << render_profile_name(render_profile_)
             << " vsync=" << (has_vsync_ ? 1 : 0)
             << " scale=" << PixelUpscaler::mode_name(active_mode)
+            << " font=" << font_scale_mode_name(opts_.font_scale_mode)
             << " aspect=" << aspect_mode_name(aspect_mode_)
             << " simd=" << simd::level_name(simd::active_level()) << "\n";
 }

@@ -138,7 +138,6 @@ bool GlRenderer::init(const GlProcs& procs, std::string* out_error) {
 
   std::vector<std::uint8_t> zero_vram(VgaMode13Video::kVisibleBytes, 0u);
   std::array<std::uint32_t, 256> zero_pal{};
-  std::array<std::uint8_t, VgaMode13Video::kTileCount> zero_glyph{};
   const std::uint32_t zero_u32 = 0u;
 
   while (gl_.GetError() != kGlNoError) {
@@ -149,9 +148,9 @@ bool GlRenderer::init(const GlProcs& procs, std::string* out_error) {
                zero_vram.data(), 1);
   init_int_tex(tex_palette_, static_cast<GLint>(kGlRgba8ui), 256, 1,
                kGlRgbaInteger, kGlUnsignedByte, zero_pal.data(), 4);
-  init_int_tex(tex_glyph_, static_cast<GLint>(kGlR8ui),
-               VgaMode13Video::kTilesX, VgaMode13Video::kTilesY, kGlRedInteger,
-               kGlUnsignedByte, zero_glyph.data(), 1);
+  init_int_tex(tex_glyph_, static_cast<GLint>(kGlR8ui), VgaMode13Video::kWidth,
+               VgaMode13Video::kHeight, kGlRedInteger, kGlUnsignedByte,
+               zero_vram.data(), 1);
   init_int_tex(tex_dummy_rgba8ui_, static_cast<GLint>(kGlRgba8ui), 1, 1,
                kGlRgbaInteger, kGlUnsignedByte, &zero_u32, 4);
   gl_.PixelStorei(kGlUnpackAlignment, 4);
@@ -174,6 +173,8 @@ bool GlRenderer::init(const GlProcs& procs, std::string* out_error) {
   loc_comp_src_size_ = gl_.GetUniformLocation(prog_compose_, "u_src_size");
   loc_comp_mode_ = gl_.GetUniformLocation(prog_compose_, "u_mode");
   loc_comp_scale_ = gl_.GetUniformLocation(prog_compose_, "u_scale");
+  loc_comp_glyph_active_ =
+      gl_.GetUniformLocation(prog_compose_, "u_glyph_active");
   loc_comp_text_active_ =
       gl_.GetUniformLocation(prog_compose_, "u_text_active");
 
@@ -209,6 +210,7 @@ void GlRenderer::reset_tracking() noexcept {
   cached_u_src_h_ = -1;
   cached_u_mode_ = -1;
   cached_u_scale_ = -1;
+  cached_u_glyph_active_ = -1;
   cached_u_text_active_ = -1;
 }
 
@@ -405,6 +407,7 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
     uploaded_src_w_ = slot.src_w;
     uploaded_src_h_ = slot.src_h;
     uploaded_vram_gen_ = 0u;
+    uploaded_glyph_gen_ = 0u;
     composed_gen_ = 0u;
   }
 
@@ -432,16 +435,17 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
     uploaded_palette_gen_ = slot.gen;
   }
 
-  // 3) 20x13 Glyph tile mask upload (GL_R8UI, 260 bytes when changed).
-  if (slot.glyph_gen > uploaded_glyph_gen_) {
-    gl_.BindTexture(kGlTexture2D, tex_glyph_);
-    gl_.PixelStorei(kGlUnpackAlignment, 1);
-    gl_.TexSubImage2D(kGlTexture2D, 0, 0, 0, VgaMode13Video::kTilesX,
-                      VgaMode13Video::kTilesY, kGlRedInteger, kGlUnsignedByte,
-                      slot.glyph_tiles.data());
-    gl_.PixelStorei(kGlUnpackAlignment, 4);
-    res.uploaded_texels += VgaMode13Video::kTileCount;
-    uploaded_glyph_gen_ = slot.gen;
+  // 3) Incremental 320x200 per-pixel glyph mask upload (GL_R8UI).
+  if (slot.glyph_active) {
+    const std::uint64_t glyph_px = GpuFrameMailbox::changed_tile_rects(
+        slot.glyph_tile_gen, uploaded_glyph_gen_, tiles_x, tiles_y,
+        VgaMode13Video::kTileSize, slot.src_w, slot.src_h, 0, rect_buf_);
+    if (!rect_buf_.empty()) {
+      res.uploaded_texels += upload_subrects_or_full(
+          tex_glyph_, 1, VgaMode13Video::kWidth, slot.src_w, slot.src_h,
+          kGlRedInteger, slot.glyph_mask.data(), glyph_px, rect_buf_);
+      uploaded_glyph_gen_ = slot.gen;
+    }
   }
 
   // 4) Optional 1280x800 4x Big5 text overlay upload (GL_RGBA8UI).
@@ -476,7 +480,8 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
   if (!need_full_compose) {
     const int out_tile_px = VgaMode13Video::kTileSize * slot.scale;
     const int halo_px = (slot.mode == UpscaleMode::Nearest ||
-                         slot.mode == UpscaleMode::Sharp2x)
+                         slot.mode == UpscaleMode::Sharp2x ||
+                         slot.mode == UpscaleMode::Sharp4x)
                             ? 0
                             : (2 * slot.scale);
     const std::uint64_t comp_px = GpuFrameMailbox::changed_tile_rects(
@@ -501,6 +506,7 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
   gl_.UseProgram(prog_compose_);
 
   const int mode_int = static_cast<int>(slot.mode);
+  const int glyph_active_int = slot.glyph_active ? 1 : 0;
   const int text_active_int = use_text ? 1 : 0;
   if (slot.src_w != cached_u_src_w_ || slot.src_h != cached_u_src_h_) {
     gl_.Uniform2i(loc_comp_src_size_, slot.src_w, slot.src_h);
@@ -514,6 +520,10 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
   if (slot.scale != cached_u_scale_) {
     gl_.Uniform1i(loc_comp_scale_, slot.scale);
     cached_u_scale_ = slot.scale;
+  }
+  if (glyph_active_int != cached_u_glyph_active_) {
+    gl_.Uniform1i(loc_comp_glyph_active_, glyph_active_int);
+    cached_u_glyph_active_ = glyph_active_int;
   }
   if (text_active_int != cached_u_text_active_) {
     gl_.Uniform1i(loc_comp_text_active_, text_active_int);

@@ -108,6 +108,7 @@ void VgaMode13Video::reset_mode(std::uint16_t mode, bool clear_vram) {
   init_default_mode13_dac();
 
   live_glyph_tiles_.fill(0u);
+  live_glyph_mask_.fill(0u);
   ++live_glyph_gen_;
   live_glyph_tile_gen_.fill(live_glyph_gen_);
   rebuild_live_palette();
@@ -466,10 +467,43 @@ void VgaMode13Video::set_glyph_rect(int x, int y, int w, int h,
   const int ty1 = y1 >> 4;
   bool any = false;
   for (int ty = ty0; ty <= ty1; ++ty) {
+    const int py0 = std::max(y0, ty * kTileSize);
+    const int py1 = std::min(y1, std::min(kHeight, (ty + 1) * kTileSize) - 1);
     for (int tx = tx0; tx <= tx1; ++tx) {
+      const int px0 = std::max(x0, tx * kTileSize);
+      const int px1 = std::min(x1, std::min(kWidth, (tx + 1) * kTileSize) - 1);
+      bool tile_changed = false;
+      for (int py = py0; py <= py1; ++py) {
+        std::uint8_t* const row = live_glyph_mask_.data() + py * kWidth;
+        for (int px = px0; px <= px1; ++px) {
+          if (row[px] != val) {
+            row[px] = val;
+            tile_changed = true;
+          }
+        }
+      }
       const std::size_t idx = static_cast<std::size_t>(ty * kTilesX + tx);
-      if (live_glyph_tiles_[idx] != val) {
-        live_glyph_tiles_[idx] = val;
+      std::uint8_t new_tile_flag = val;
+      if (val == 0u && tile_changed) {
+        const int ty_y0 = ty * kTileSize;
+        const int ty_y1 = std::min(kHeight, ty_y0 + kTileSize);
+        const int tx_x0 = tx * kTileSize;
+        const int tx_x1 = std::min(kWidth, tx_x0 + kTileSize);
+        for (int py = ty_y0; py < ty_y1 && new_tile_flag == 0u; ++py) {
+          const std::uint8_t* const row = live_glyph_mask_.data() + py * kWidth;
+          for (int px = tx_x0; px < tx_x1; ++px) {
+            if (row[px] != 0u) {
+              new_tile_flag = 1u;
+              break;
+            }
+          }
+        }
+      }
+      if (live_glyph_tiles_[idx] != new_tile_flag) {
+        live_glyph_tiles_[idx] = new_tile_flag;
+        tile_changed = true;
+      }
+      if (tile_changed) {
         live_dirty_tiles_[idx] = 1u;
         live_vram_dirty_ = true;
         any = true;
@@ -495,14 +529,63 @@ void VgaMode13Video::clear_glyph_rect(int x, int y, int w, int h) noexcept {
   set_glyph_rect(x, y, w, h, 0u);
 }
 
+void VgaMode13Video::set_glyph_tile_mask(
+    int tx, int ty, std::span<const std::uint8_t> tile_mask_16x16,
+    bool any_nonzero) noexcept {
+  if (tx < 0 || tx >= kTilesX || ty < 0 || ty >= kTilesY ||
+      tile_mask_16x16.size() < static_cast<std::size_t>(kTileSize * kTileSize)) {
+    return;
+  }
+  const int x0 = tx * kTileSize;
+  const int y0 = ty * kTileSize;
+  const int x1 = std::min(kWidth, x0 + kTileSize);
+  const int y1 = std::min(kHeight, y0 + kTileSize);
+  const std::size_t span = static_cast<std::size_t>(x1 - x0);
+  bool changed = false;
+  for (int ly = y0; ly < y1; ++ly) {
+    const std::uint8_t* const src =
+        tile_mask_16x16.data() + static_cast<std::size_t>((ly - y0) * kTileSize);
+    std::uint8_t* const dst =
+        live_glyph_mask_.data() + static_cast<std::size_t>(ly * kWidth + x0);
+    if (std::memcmp(dst, src, span) != 0) {
+      std::memcpy(dst, src, span);
+      changed = true;
+    }
+  }
+  const std::size_t idx = static_cast<std::size_t>(ty * kTilesX + tx);
+  const std::uint8_t flag = any_nonzero ? 1u : 0u;
+  if (live_glyph_tiles_[idx] != flag) {
+    live_glyph_tiles_[idx] = flag;
+    changed = true;
+  }
+  if (changed) {
+    ++live_glyph_gen_;
+    live_glyph_tile_gen_[idx] = live_glyph_gen_;
+    upscale_dirty_tiles_[idx] = 1u;
+  }
+}
+
 void VgaMode13Video::clear_all_glyphs() noexcept {
   bool any = false;
-  for (std::size_t i = 0; i < live_glyph_tiles_.size(); ++i) {
-    if (live_glyph_tiles_[i] != 0u) {
-      live_glyph_tiles_[i] = 0u;
-      live_dirty_tiles_[i] = 1u;
-      live_vram_dirty_ = true;
-      any = true;
+  for (int ty = 0; ty < kTilesY; ++ty) {
+    const int y0 = ty * kTileSize;
+    const int y1 = std::min(kHeight, y0 + kTileSize);
+    for (int tx = 0; tx < kTilesX; ++tx) {
+      const std::size_t idx = static_cast<std::size_t>(ty * kTilesX + tx);
+      if (live_glyph_tiles_[idx] != 0u) {
+        const int x0 = tx * kTileSize;
+        const std::size_t span =
+            static_cast<std::size_t>(std::min(kWidth, x0 + kTileSize) - x0);
+        for (int y = y0; y < y1; ++y) {
+          std::memset(
+              live_glyph_mask_.data() + static_cast<std::size_t>(y * kWidth + x0),
+              0, span);
+        }
+        live_glyph_tiles_[idx] = 0u;
+        live_dirty_tiles_[idx] = 1u;
+        live_vram_dirty_ = true;
+        any = true;
+      }
     }
   }
   if (any) {
@@ -515,14 +598,33 @@ void VgaMode13Video::sync_latched_glyph_tiles() noexcept {
   if (latched_glyph_gen_ == live_glyph_gen_) {
     return;
   }
-  for (std::size_t i = 0; i < kTileCount; ++i) {
-    if (latched_glyph_tiles_[i] != live_glyph_tiles_[i]) {
-      upscale_dirty_tiles_[i] = 1u;
+  bool any_active = false;
+  for (int ty = 0; ty < kTilesY; ++ty) {
+    const int y0 = ty * kTileSize;
+    const int y1 = std::min(kHeight, y0 + kTileSize);
+    for (int tx = 0; tx < kTilesX; ++tx) {
+      const std::size_t i = static_cast<std::size_t>(ty * kTilesX + tx);
+      if (latched_glyph_tile_gen_[i] != live_glyph_tile_gen_[i] ||
+          latched_glyph_tiles_[i] != live_glyph_tiles_[i]) {
+        const int x0 = tx * kTileSize;
+        const std::size_t span =
+            static_cast<std::size_t>(std::min(kWidth, x0 + kTileSize) - x0);
+        for (int y = y0; y < y1; ++y) {
+          const std::size_t off = static_cast<std::size_t>(y * kWidth + x0);
+          std::memcpy(latched_glyph_mask_.data() + off,
+                      live_glyph_mask_.data() + off, span);
+        }
+        upscale_dirty_tiles_[i] = 1u;
+      }
+      if (live_glyph_tiles_[i] != 0u) {
+        any_active = true;
+      }
     }
   }
   latched_glyph_tiles_ = live_glyph_tiles_;
   latched_glyph_tile_gen_ = live_glyph_tile_gen_;
   latched_glyph_gen_ = live_glyph_gen_;
+  latched_has_glyph_mask_ = any_active;
 }
 
 void VgaMode13Video::mark_all_dirty() noexcept {
@@ -600,9 +702,7 @@ void VgaMode13Video::latch_frame() {
   }
 
   if (latched_glyph_gen_ != live_glyph_gen_) {
-    latched_glyph_tiles_ = live_glyph_tiles_;
-    latched_glyph_tile_gen_ = live_glyph_tile_gen_;
-    latched_glyph_gen_ = live_glyph_gen_;
+    sync_latched_glyph_tiles();
   }
 
   if (latched_palette_gen_ != live_palette_gen_) {

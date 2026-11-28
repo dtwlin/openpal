@@ -133,10 +133,12 @@ void EmuSession::produce_gpu_frame(bool& force_full, GpuFrameMailbox& mailbox,
       .glyph_tiles = vid.latched_glyph_tiles().data(),
       .glyph_tile_gen = vid.latched_glyph_tile_gen().data(),
       .glyph_gen = vid.latched_glyph_generation(),
+      .glyph_mask = vid.latched_glyph_mask().data(),
+      .glyph_active = vid.latched_has_glyph_mask(),
   };
   const GpuTextInput gpu_txt{
-      .active = gl.has_active_glyphs(),
-      .text_4x_argb = gl.latched_argb().data(),
+      .active = gl.has_hd_overlay(),
+      .text_4x_argb = gl.has_hd_overlay() ? gl.latched_argb().data() : nullptr,
       .text_tile_gen = gl.latched_tile_gen().data(),
       .text_gen = gl.generation(),
   };

@@ -1592,7 +1592,9 @@ void test_machine_audio_video_xms_comprehensive() {
     ext_write_le16(m.guest_ram() + 0x08u * 4u + 0u, 0x0000u);
     ext_write_le16(m.guest_ram() + 0x08u * 4u + 2u, isr_seg);
 
-    // Place PAL's 0x286D0 prologue (`55 8B EC ... CA 1C 00`)
+    // Place PAL's 0x286D0 prologue (`55 8B EC ... CA 1C 00`), plus synthetic
+    // save_screen, restore_screen, and RLE number lcall sites so all 4 hooks
+    // (`0xF4`, `0xF5`, `0xF6`, `0xF7`) install and execute end-to-end!
     const std::uint32_t glyph_fn_lin = start_lin + 0x286D0u;
     static constexpr std::uint8_t kSynthGlyphFn[] = {
         0x55u, 0x8Bu, 0xECu,  // push bp; mov bp, sp (will be patched to CD F4 90!)
@@ -1601,6 +1603,44 @@ void test_machine_audio_video_xms_comprehensive() {
         0xCAu, 0x1Cu, 0x00u,  // retf 0x1C
     };
     std::memcpy(m.guest_ram() + glyph_fn_lin, kSynthGlyphFn, sizeof(kSynthGlyphFn));
+
+    const std::uint32_t save_fn_lin = start_lin + 0x285FDu;
+    static constexpr std::uint8_t kSynthSaveFn[] = {
+        0x55u, 0x8Bu, 0xECu, 0x1Eu, 0x06u, 0x56u, 0x57u, 0xFCu,
+        0xB8u, 0x00u, 0xA0u, 0x8Eu, 0xD8u, 0x33u, 0xF6u, 0xC4u,
+        0x7Eu, 0x06u, 0xB9u, 0x80u, 0x3Eu, 0xF3u, 0x66u, 0xA5u,
+        0x5Fu, 0x5Eu, 0x07u, 0x1Fu, 0x5Du, 0xCAu, 0x04u, 0x00u,
+    };
+    std::memcpy(m.guest_ram() + save_fn_lin, kSynthSaveFn, sizeof(kSynthSaveFn));
+
+    const std::uint32_t restore_fn_lin = start_lin + 0x2861Du;
+    static constexpr std::uint8_t kSynthRestoreFn[] = {
+        0x55u, 0x8Bu, 0xECu, 0x1Eu, 0x06u, 0x56u, 0x57u, 0xFCu,
+        0xB8u, 0x00u, 0xA0u, 0x8Eu, 0xC0u, 0x33u, 0xFFu, 0xC5u,
+        0x76u, 0x06u, 0x8Cu, 0xDAu, 0x8Bu, 0xC6u, 0xC1u, 0xE8u,
+        0x04u, 0x5Fu, 0x5Eu, 0x07u, 0x1Fu, 0x5Du, 0xCAu, 0x04u, 0x00u,
+    };
+    std::memcpy(m.guest_ram() + restore_fn_lin, kSynthRestoreFn,
+                sizeof(kSynthRestoreFn));
+
+    const std::uint32_t rle_site_lin = start_lin + 0x28740u;
+    const std::uint32_t rle_stub_lin = start_lin + 0x28780u;
+    const std::uint16_t rle_stub_seg = static_cast<std::uint16_t>(rle_stub_lin >> 4);
+    const std::uint16_t rle_stub_off = static_cast<std::uint16_t>(rle_stub_lin & 0x0Fu);
+    const std::uint8_t kSynthRleSite[] = {
+        0xD1u, 0xE0u, 0x8Bu, 0xD8u, 0x03u, 0x5Cu, 0x0Au, 0x8Eu, 0x44u, 0x02u,
+        0x06u, 0x53u, 0xBBu, 0xFEu, 0x0Du, 0x1Eu, 0x07u, 0x06u, 0x53u,
+        0x9Au,
+        static_cast<std::uint8_t>(rle_stub_off & 0xFFu),
+        static_cast<std::uint8_t>(rle_stub_off >> 8),
+        static_cast<std::uint8_t>(rle_stub_seg & 0xFFu),
+        static_cast<std::uint8_t>(rle_stub_seg >> 8),
+        0x83u, 0x6Eu, 0xE6u, 0x06u,
+        0xCBu,  // retf back to caller
+    };
+    std::memcpy(m.guest_ram() + rle_site_lin, kSynthRleSite, sizeof(kSynthRleSite));
+    static constexpr std::uint8_t kSynthRleStub[] = {0xCAu, 0x10u, 0x00u};  // retf 0x10
+    std::memcpy(m.guest_ram() + rle_stub_lin, kSynthRleStub, sizeof(kSynthRleStub));
 
     // Inject modifier-only key first to verify INT 09h modifier filter does NOT enqueue a key,
     // then shifted 'a' -> 'A', plus a 1-byte SB DMA probe so IRQ0, IRQ1, IRQ7 all fire!
@@ -1628,6 +1668,15 @@ void test_machine_audio_video_xms_comprehensive() {
     EXT_TRUE(m.irq7_count() >= 1u);
     EXT_EQ(m.guest_ram()[glyph_fn_lin + 0], 0xCDu);
     EXT_EQ(m.guest_ram()[glyph_fn_lin + 1], 0xF4u);
+    EXT_EQ(m.guest_ram()[save_fn_lin + 0], 0xCDu);
+    EXT_EQ(m.guest_ram()[save_fn_lin + 1], 0xF5u);
+    EXT_EQ(m.guest_ram()[restore_fn_lin + 0], 0xCDu);
+    EXT_EQ(m.guest_ram()[restore_fn_lin + 1], 0xF6u);
+    EXT_EQ(m.guest_ram()[rle_site_lin + 19u + 0u], 0xCDu);
+    EXT_EQ(m.guest_ram()[rle_site_lin + 19u + 1u], 0xF7u);
+    EXT_EQ(std::string(font_scale_mode_name(FontScaleMode::Unscaled)), "unscaled");
+    EXT_EQ(std::string(font_scale_mode_name(FontScaleMode::Scaled)), "scaled");
+    EXT_EQ(std::string(font_scale_mode_name(FontScaleMode::Hd4x)), "hd4x");
     EXT_TRUE(ext_read_le16(m.guest_ram() + isr_lin + 0x1599u) > 0u);
     // ROM at 0xF0000 must remain write-protected after M.COM's 0xEFFFE straddle write
     EXT_EQ(m.guest_ram()[0xF0000u], rom_orig[0]);
@@ -1699,6 +1748,74 @@ void test_machine_audio_video_xms_comprehensive() {
     call_glyph.push_back(static_cast<std::uint8_t>(fn_off >> 8));
     call_glyph.push_back(static_cast<std::uint8_t>(fn_seg & 0xFFu));
     call_glyph.push_back(static_cast<std::uint8_t>(fn_seg >> 8));
+
+    // Exercise Style 2 Big5 trap (with pre-write surface), save_screen (0xF5),
+    // restore_screen (0xF6), and RLE number trap (0xF7) in the same run!
+    ext_write_le16(m.guest_ram() + arg_base + 0x3Au, 2u);   // style=2
+    ext_write_le16(m.guest_ram() + arg_base + 0x3Cu, 48u);  // x=48
+    ext_write_le16(m.guest_ram() + arg_base + 0x3Eu, 48u);  // y=48
+    ext_write_le16(m.guest_ram() + arg_base + 0x60u, 80u);  // rle x=80
+    ext_write_le16(m.guest_ram() + arg_base + 0x62u, 80u);  // rle y=80
+    static constexpr std::uint8_t kRleDigit[] = {
+        2u, 0u, 2u, 0u,  // w=2, h=2
+        2u, 0x00u, 0x1Eu,
+        0x82u,
+    };
+    std::memcpy(m.guest_ram() + arg_base + 0x40u, kRleDigit, sizeof(kRleDigit));
+    for (int r = 0; r < 15; ++r) {
+      for (int c = 0; c < 15; ++c) {
+        // 0x40 -> dimmed low nibble (0 >> 1) == 0 -> exact match 0x40!
+        m.video().vram_write8(static_cast<std::uint32_t>((48 + r) * 320 + (48 + c)), 0x40u);
+      }
+    }
+    m.video().vram_write8(80u * 320u + 80u, 0x00u);
+    m.video().vram_write8(80u * 320u + 81u, 0x1Eu);
+
+    const std::uint16_t save_seg = static_cast<std::uint16_t>(save_fn_lin >> 4);
+    const std::uint16_t save_off = static_cast<std::uint16_t>(save_fn_lin & 0x0Fu);
+    const std::uint16_t rest_seg = static_cast<std::uint16_t>(restore_fn_lin >> 4);
+    const std::uint16_t rest_off = static_cast<std::uint16_t>(restore_fn_lin & 0x0Fu);
+    const std::uint32_t rle_call_lin = rle_site_lin + 19u;
+    const std::uint16_t rle_cseg = static_cast<std::uint16_t>(rle_call_lin >> 4);
+    const std::uint16_t rle_coff = static_cast<std::uint16_t>(rle_call_lin & 0x0Fu);
+
+    auto emit_lcall = [&](std::uint16_t seg, std::uint16_t off) {
+      call_glyph.push_back(0x9Au);
+      call_glyph.push_back(static_cast<std::uint8_t>(off & 0xFFu));
+      call_glyph.push_back(static_cast<std::uint8_t>(off >> 8));
+      call_glyph.push_back(static_cast<std::uint8_t>(seg & 0xFFu));
+      call_glyph.push_back(static_cast<std::uint8_t>(seg >> 8));
+    };
+    // Style 2 Big5 call targeting 0xA000 at (48, 48)
+    push_far(0x4000u, 0x003Cu);  // x=48
+    push_far(0x4000u, 0x003Eu);  // y=48
+    push_far(0x4000u, 0x0004u);  // glyph
+    push_far(0x4000u, 0x003Au);  // style=2
+    push_far(0x4000u, 0x0032u);  // fg
+    push_far(0x4000u, 0x0034u);  // bg
+    push_far(0x4000u, 0x0036u);  // dst_seg=0xA000
+    emit_lcall(fn_seg, fn_off);
+    // save_screen(0x6000:0000) -> saves front glyphs to 0x6000
+    push_far(0x6000u, 0x0000u);
+    emit_lcall(save_seg, save_off);
+    // restore_screen(0x6000:0000) -> restores glyphs from 0x6000
+    push_far(0x6000u, 0x0000u);
+    emit_lcall(rest_seg, rest_off);
+    // Jump directly to patched RLE number trap with args at [sp+0..15]
+    call_glyph.insert(call_glyph.end(), {0x89u, 0xE5u});  // mov bp, sp
+    const std::uint16_t ret_off =
+        static_cast<std::uint16_t>(0x0100u + call_glyph.size() + 35u);
+    push_far(0x4000u, ret_off);  // return addr for kSynthRleSite's trailing `retf`
+    push_far(0x4000u, 0x0060u);  // x=80
+    push_far(0x4000u, 0x0062u);  // y=80
+    push_far(0x4000u, 0x0040u);  // rle_ptr
+    push_far(0x4000u, 0x0036u);  // dst_seg_ptr -> 0xA000
+    call_glyph.push_back(0xEAu);  // jmp far rle_cseg:rle_coff
+    call_glyph.push_back(static_cast<std::uint8_t>(rle_coff & 0xFFu));
+    call_glyph.push_back(static_cast<std::uint8_t>(rle_coff >> 8));
+    call_glyph.push_back(static_cast<std::uint8_t>(rle_cseg & 0xFFu));
+    call_glyph.push_back(static_cast<std::uint8_t>(rle_cseg >> 8));
+    EXT_EQ(static_cast<std::uint16_t>(0x0100u + call_glyph.size()), ret_off);
     call_glyph.insert(call_glyph.end(), {0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u});
 
     // Paint matching 0x5F VRAM under (16,16) so hooked 0x286D0 glyph reconciles live
@@ -1710,11 +1827,16 @@ void test_machine_audio_video_xms_comprehensive() {
       }
     }
     m.load_synthetic_code(0x4000u, 0x0100u, call_glyph, 0x4000u, 0x0FFEu);
-    m.step_instructions(100);
+    m.step_instructions(30000);
     EXT_EQ(ext_read_le16(m.guest_ram() + 0x100010u), 0x1234u);
     m.video().latch_frame();
     m.glyph_layer().sync_and_latch(m.video());
     EXT_TRUE(m.glyph_layer().has_active_glyphs());
+    EXT_TRUE(!m.glyph_layer().has_hd_overlay());
+    EXT_TRUE(m.video().latched_has_glyph_mask());
+    EXT_EQ(m.video().latched_glyph_mask()[48u * 320u + 48u], 1u);
+    EXT_EQ(m.video().latched_glyph_mask()[80u * 320u + 80u], 1u);
+    EXT_EQ(m.video().latched_glyph_mask()[80u * 320u + 81u], 1u);
 
     // Direct real-mode hardware IRQ vectoring must NOT drop software INT 21h calls,
     // AND early --skip-intro termination must release Space (0x39)!
@@ -2132,8 +2254,8 @@ void test_vfs_manifest_cheats_gpu_upscaler_cli() {
     EXT_TRUE(!up.canvas_enabled());
     up.set_canvas_enabled(true);
     for (UpscaleMode mode : {UpscaleMode::Nearest, UpscaleMode::Sharp2x,
-                             UpscaleMode::Scale2x, UpscaleMode::Xbr2x,
-                             UpscaleMode::Xbr4x}) {
+                             UpscaleMode::Sharp4x, UpscaleMode::Scale2x,
+                             UpscaleMode::Xbr2x, UpscaleMode::Xbr4x}) {
       up.set_mode(mode);
       const auto dr = up.upscale_from_video(vid, &gl, true);
       EXT_TRUE(dr.has_changes);
@@ -2194,6 +2316,8 @@ void test_vfs_manifest_cheats_gpu_upscaler_cli() {
           .glyph_tiles = vid.latched_glyph_tiles().data(),
           .glyph_tile_gen = vid.latched_glyph_tile_gen().data(),
           .glyph_gen = vid.latched_glyph_generation(),
+          .glyph_mask = vid.latched_glyph_mask().data(),
+          .glyph_active = vid.latched_has_glyph_mask(),
       };
     };
     auto make_gti = [&](bool active) {
@@ -2271,6 +2395,8 @@ void test_vfs_manifest_cheats_gpu_upscaler_cli() {
 
     // Frame 4: deactivate text (bumps text_epoch_), then re-activate & switch mode to Nearest
     gfm.publish(make_gvi(UpscaleMode::Nearest), make_gti(false), false, HostStatus{}, FrameProfileRow{});
+    EXT_TRUE(rend.upload_and_compose(*gfm.acquire()).ok);
+    gfm.publish(make_gvi(UpscaleMode::Sharp4x), make_gti(false), false, HostStatus{}, FrameProfileRow{});
     EXT_TRUE(rend.upload_and_compose(*gfm.acquire()).ok);
     gfm.publish(make_gvi(UpscaleMode::Scale2x), make_gti(true), false, HostStatus{}, FrameProfileRow{});
     EXT_TRUE(rend.upload_and_compose(*gfm.acquire()).ok);

@@ -101,6 +101,66 @@ void GpuFrameMailbox::copy_vram_tiles(Slot& slot, const std::uint8_t* src_vram) 
   }
 }
 
+void GpuFrameMailbox::copy_glyph_mask_tiles(Slot& slot,
+                                            const std::uint8_t* src_mask,
+                                            const std::uint8_t* src_tiles) {
+  if (src_mask == nullptr && src_tiles == nullptr) {
+    return;
+  }
+  constexpr int kStride = VgaMode13Video::kWidth;
+  std::uint8_t* const dst = slot.glyph_mask.data();
+  for (int ty = 0; ty < kTilesY; ++ty) {
+    const std::uint64_t* master = master_glyph_tile_gen_.data() + ty * kTilesX;
+    const std::uint64_t* have = slot.glyph_tile_gen.data() + ty * kTilesX;
+    const int y0 = ty * kTileSize;
+    const int y1 = std::min(slot.src_h, y0 + kTileSize);
+    if (src_mask != nullptr) {
+      int tx = 0;
+      while (tx < kTilesX) {
+        if (master[tx] <= have[tx]) {
+          ++tx;
+          continue;
+        }
+        const int tx0 = tx;
+        while (tx < kTilesX && master[tx] > have[tx]) {
+          ++tx;
+        }
+        const int x0 = tx0 * kTileSize;
+        const int x1 = std::min(slot.src_w, tx * kTileSize);
+        if (x0 == 0 && x1 == kStride) {
+          const std::size_t off = static_cast<std::size_t>(y0) * kStride;
+          std::memcpy(dst + off, src_mask + off,
+                      static_cast<std::size_t>(y1 - y0) * kStride);
+        } else {
+          const auto n = static_cast<std::size_t>(x1 - x0);
+          for (int y = y0; y < y1; ++y) {
+            const std::size_t off = static_cast<std::size_t>(y) * kStride +
+                                    static_cast<std::size_t>(x0);
+            std::memcpy(dst + off, src_mask + off, n);
+          }
+        }
+      }
+    } else {
+      for (int tx = 0; tx < kTilesX; ++tx) {
+        if (master[tx] <= have[tx]) {
+          continue;
+        }
+        const int x0 = tx * kTileSize;
+        const int x1 = std::min(slot.src_w, x0 + kTileSize);
+        const std::uint8_t fill_v =
+            (src_tiles[static_cast<std::size_t>(ty * kTilesX + tx)] != 0u) ? 1u
+                                                                           : 0u;
+        const auto n = static_cast<std::size_t>(x1 - x0);
+        for (int y = y0; y < y1; ++y) {
+          const std::size_t off = static_cast<std::size_t>(y) * kStride +
+                                  static_cast<std::size_t>(x0);
+          std::memset(dst + off, fill_v, n);
+        }
+      }
+    }
+  }
+}
+
 void GpuFrameMailbox::copy_text_tiles(Slot& slot,
                                       const std::uint32_t* src_text) {
   if (src_text == nullptr) {
@@ -199,11 +259,24 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
   const bool geom_changed =
       (video.src_w != cur_src_w_ || video.src_h != cur_src_h_);
   const bool mode_changed = (video.mode != cur_mode_);
+  bool eff_glyph_active = false;
+  if (video.glyph_mask != nullptr) {
+    eff_glyph_active = video.glyph_active;
+  } else if (video.glyph_tiles != nullptr) {
+    for (int t = 0; t < kTileCount; ++t) {
+      if (video.glyph_tiles[t] != 0u) {
+        eff_glyph_active = true;
+        break;
+      }
+    }
+  }
+  const bool glyph_toggled = (eff_glyph_active != cur_glyph_active_);
   const bool text_toggled = (text.active != cur_text_active_);
 
   cur_src_w_ = video.src_w;
   cur_src_h_ = video.src_h;
   cur_mode_ = video.mode;
+  cur_glyph_active_ = eff_glyph_active;
   if (cur_text_active_ && !text.active) {
     ++text_epoch_;
   }
@@ -231,18 +304,22 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
     master_full_recompose_gen_ = gen_;
   }
 
-  if (force_full || master_glyph_gen_ == 0u ||
+  if (force_full || geom_changed || glyph_toggled || master_glyph_gen_ == 0u ||
       video.glyph_gen != seen_src_glyph_gen_) {
+    const bool first_glyph = (master_glyph_gen_ == 0u);
     seen_src_glyph_gen_ = video.glyph_gen;
     master_glyph_gen_ = gen_;
-    if (video.glyph_tile_gen != nullptr && !force_full) {
+    if (video.glyph_tile_gen != nullptr && !force_full && !geom_changed &&
+        !glyph_toggled && !first_glyph) {
       for (int t = 0; t < kTileCount; ++t) {
         if (video.glyph_tile_gen[t] != seen_src_glyph_tile_gen_[t]) {
           seen_src_glyph_tile_gen_[t] = video.glyph_tile_gen[t];
+          master_glyph_tile_gen_[t] = gen_;
           master_compose_tile_gen_[t] = gen_;
         }
       }
     } else {
+      master_glyph_tile_gen_.fill(gen_);
       if (video.glyph_tile_gen != nullptr) {
         std::copy_n(video.glyph_tile_gen, kTileCount,
                     seen_src_glyph_tile_gen_.begin());
@@ -251,7 +328,8 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
     }
   }
 
-  if (force_full || geom_changed || mode_changed || text_toggled) {
+  if (force_full || geom_changed || mode_changed || text_toggled ||
+      glyph_toggled) {
     master_full_recompose_gen_ = gen_;
   }
 
@@ -278,6 +356,7 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
     slot.src_w = video.src_w;
     slot.src_h = video.src_h;
     slot.vram_tile_gen.fill(0u);
+    slot.glyph_tile_gen.fill(0u);
   }
   slot.out_w = out_w;
   slot.out_h = out_h;
@@ -292,8 +371,13 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
   }
   slot.palette_gen = master_palette_gen_;
 
-  if (video.glyph_tiles != nullptr && slot.glyph_gen < master_glyph_gen_) {
-    std::copy_n(video.glyph_tiles, kTileCount, slot.glyph_tiles.begin());
+  slot.glyph_active = eff_glyph_active;
+  if (eff_glyph_active) {
+    if (video.glyph_tiles != nullptr && slot.glyph_gen < master_glyph_gen_) {
+      std::copy_n(video.glyph_tiles, kTileCount, slot.glyph_tiles.begin());
+    }
+    copy_glyph_mask_tiles(slot, video.glyph_mask, video.glyph_tiles);
+    slot.glyph_tile_gen = master_glyph_tile_gen_;
   }
   slot.glyph_gen = master_glyph_gen_;
 

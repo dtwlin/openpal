@@ -163,7 +163,7 @@ if (( ! NO_GAME )) && has_pal_exe "${GAME_DIR}"; then
   # Run 1: Boot PAL!.EXE -> title bamboo scroll -> New Game opening dialog
   # (exercises PKLITE+EXEPACK unpack, x86emu_run, OPL2 RIX, SB VOC, xBR4x, 4x Big5 font)
   NEWGAME_SCRIPT="frames:120;key:space;frames:340;key:space;frames:120;key:space;frames:240;key:space;frames:120;stats;quit"
-  for scale_mode in xbr4x xbr2x; do
+  for scale_mode in sharp4x xbr4x xbr2x; do
     log "Run 1 (${scale_mode}): Deterministic PAL!.EXE New Game replay (x86emu + DBOPL + 4x Big5 + ${scale_mode})"
     timeout 120s "${PAL_BIN}" \
       --deterministic --skip-intro \

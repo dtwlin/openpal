@@ -26,7 +26,7 @@ MachineConfig make_machine_config(const HostOptions& opts) {
   cfg.exe_name = opts.exe_name;
   cfg.skip_intro = opts.skip_intro;
   cfg.mouse_warp = opts.mouse_warp;
-  cfg.high_dpi_font = opts.high_dpi_font;
+  cfg.font_scale_mode = opts.font_scale_mode;
   cfg.speed_multiplier = opts.speed_multiplier;
   cfg.music_vol = opts.music_vol;
   cfg.sfx_vol = opts.sfx_vol;

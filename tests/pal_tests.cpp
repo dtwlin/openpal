@@ -1267,10 +1267,100 @@ void test_video_glyphs_audio() {
     EXPECT_EQ(video.latched_glyph_tiles()[0], 0u);
     glyphs.set_enabled(true);
 
-    // Style 2 skip must not leak dirty glyph tile marks onto video
+    // Style 2 skip must not leak dirty glyph tile marks onto video when no pre-write surface is supplied
     video.reset_mode(0x13u, true);
     glyphs.on_big5_glyph_15x15(0, 0, big5_cross, 0x0Fu, false, 2u, 0xA000u, video);
     EXPECT_EQ(video.live_glyph_tiles()[0], 0u);
+
+    // FontScaleMode::Unscaled: crisp per-pixel glyph mask without allocating 4x HD overlay,
+    // plus Style 2 darkening with surface snapshot, RLE digits, and offscreen save/restore
+    {
+      VgaMode13Video uv;
+      uv.reset_mode(0x13u, true);
+      GlyphLayer4x ugl;
+      ugl.set_mode(FontScaleMode::Unscaled);
+      EXPECT_TRUE(ugl.enabled());
+      EXPECT_TRUE(!ugl.hd_overlay_enabled());
+
+      // Style 0 Big5 glyph at (16,16)
+      for (int r = 0; r < 15; ++r) {
+        const std::uint16_t row_bits = (r == 7) ? 0xFFFEu : 0x0100u;
+        for (int c = 0; c < 15; ++c) {
+          if ((row_bits >> (15 - c)) & 1u) {
+            uv.vram_write8(static_cast<std::uint32_t>((16 + r) * 320 + (16 + c)), 0x2Eu);
+            uv.vram_write8(static_cast<std::uint32_t>((16 + r + 1) * 320 + (16 + c + 1)), 0u);
+          }
+        }
+      }
+      ugl.on_big5_glyph_15x15(16, 16, big5_cross, 0x2Eu, true, 0u, 0xA000u, uv);
+      uv.latch_frame();
+      ugl.sync_and_latch(uv);
+      EXPECT_TRUE(ugl.has_active_glyphs());
+      EXPECT_TRUE(!ugl.has_hd_overlay());
+      EXPECT_TRUE(ugl.latched_argb().empty());
+      EXPECT_TRUE(uv.latched_has_glyph_mask());
+      // Exact stroke pixel is masked; corner background pixel in the SAME 16x16 tile is NOT masked!
+      EXPECT_EQ(uv.latched_glyph_mask()[23u * 320u + 23u], 1u);
+      EXPECT_EQ(uv.latched_glyph_mask()[16u * 320u + 16u], 0u);
+
+      // Save front -> offscreen 0x6000, clear front, then restore from 0x6000
+      ugl.save_front_to_offscreen(0x6000u, uv);
+      ugl.promote_offscreen_to_front(0x7000u, uv);  // empty seg clears front
+      ugl.sync_and_latch(uv);
+      EXPECT_TRUE(!ugl.has_active_glyphs());
+      EXPECT_TRUE(!uv.latched_has_glyph_mask());
+      ugl.promote_offscreen_to_front(0x6000u, uv);
+      ugl.sync_and_latch(uv);
+      EXPECT_TRUE(ugl.has_active_glyphs());
+      EXPECT_EQ(uv.latched_glyph_mask()[23u * 320u + 23u], 1u);
+
+      // Style 2 dimmed Big5 glyph using pre-write surface snapshot
+      std::array<std::uint8_t, VgaMode13Video::kVramBytes> pre_surf{};
+      pre_surf.fill(0x4Cu);
+      for (int y = 48; y < 64; ++y) {
+        for (int x = 48; x < 64; ++x) {
+          uv.vram_write8(static_cast<std::uint32_t>(y * 320 + x), 0x4Cu);
+        }
+      }
+      ugl.on_big5_glyph_15x15(48, 48, big5_cross, 0x0Fu, false, 2u, 0xA000u, uv,
+                              pre_surf.data());
+      for (int r = 0; r < 15; ++r) {
+        const std::uint16_t row_bits = (r == 7) ? 0xFFFEu : 0x0100u;
+        for (int c = 0; c < 15; ++c) {
+          if ((row_bits >> (15 - c)) & 1u) {
+            uv.vram_write8(static_cast<std::uint32_t>((48 + r) * 320 + (48 + c)),
+                           static_cast<std::uint8_t>((0x4Cu & 0xF0u) | ((0x4Cu & 0x0Fu) >> 1)));
+          }
+        }
+      }
+      uv.latch_frame();
+      ugl.sync_and_latch(uv);
+      EXPECT_EQ(uv.latched_glyph_mask()[55u * 320u + 55u], 1u);
+      EXPECT_EQ(uv.latched_glyph_mask()[48u * 320u + 48u], 0u);
+
+      // RLE digit sprite (3x3: black outline at (0,1), bright digit core at (1,1))
+      const std::array<std::uint8_t, 12> rle_digit = {
+          3u, 0u, 3u, 0u,      // w=3, h=3
+          0x83u,               // skip row 0 (3 transparent px)
+          2u, 0x00u, 0x1Eu,    // row 1: black outline + bright pixel
+          0x84u,               // skip rest
+          0u, 0u, 0u,
+      };
+      uv.vram_write8(81u * 320u + 80u, 0x00u);
+      uv.vram_write8(81u * 320u + 81u, 0x1Eu);
+      ugl.on_rle_glyph(80, 80, rle_digit, 0xA000u, uv);
+      uv.latch_frame();
+      ugl.sync_and_latch(uv);
+      EXPECT_EQ(uv.latched_glyph_mask()[81u * 320u + 80u], 1u);
+      EXPECT_EQ(uv.latched_glyph_mask()[81u * 320u + 81u], 1u);
+      EXPECT_EQ(uv.latched_glyph_mask()[80u * 320u + 80u], 0u);
+      // Overwrite digit core -> both core AND dependent black outline clear!
+      uv.vram_write8(81u * 320u + 81u, 0x33u);
+      uv.latch_frame();
+      ugl.sync_and_latch(uv);
+      EXPECT_EQ(uv.latched_glyph_mask()[81u * 320u + 80u], 0u);
+      EXPECT_EQ(uv.latched_glyph_mask()[81u * 320u + 81u], 0u);
+    }
   }
 
   // MixedAudio: OPL2 Timers + FM synthesis, Sound Blaster DSP + DMA + IRQ 7, PC Speaker, SPSC ring
@@ -1939,7 +2029,7 @@ void test_upscaler_gpu_and_policy() {
   ThreadPool pool(4);
   PixelUpscaler up(4);
   up.set_thread_pool(&pool);
-  for (const char* name : {"nearest", "sharp2x", "scale2x", "xbr2x", "xbr4x"}) {
+  for (const char* name : {"nearest", "sharp2x", "sharp4x", "scale2x", "xbr2x", "xbr4x"}) {
     UpscaleMode m = UpscaleMode::Nearest;
     EXPECT_TRUE(PixelUpscaler::parse_mode(name, m));
     up.set_mode(m);
@@ -1960,6 +2050,40 @@ void test_upscaler_gpu_and_policy() {
   vid.latch_frame();
   EXPECT_TRUE(up.upscale_from_video(vid, nullptr, false).has_changes);
   EXPECT_EQ(up.cycle_mode(), UpscaleMode::Nearest);
+
+  // Per-pixel glyph exclusion: glyph pixels stay solid unscaled blocks while
+  // adjacent background pixels never bleed the glyph color outward.
+  {
+    std::array<std::uint8_t, VgaMode13Video::kVisibleBytes> src{};
+    src.fill(1u);  // blue background
+    // Draw a crisp 3-pixel diagonal white stroke (index 2) masked as glyph
+    std::array<std::uint8_t, VgaMode13Video::kVisibleBytes> gmask{};
+    for (int k = 0; k < 3; ++k) {
+      src[(32 + k) * 320 + (32 + k)] = 2u;
+      gmask[(32 + k) * 320 + (32 + k)] = 1u;
+    }
+    std::array<std::uint32_t, 256> pal{};
+    pal[1] = 0xFF102080u;
+    pal[2] = 0xFFFFFFFFu;
+    for (UpscaleMode mode : {UpscaleMode::Scale2x, UpscaleMode::Xbr2x,
+                             UpscaleMode::Xbr4x}) {
+      PixelUpscaler mup(2);
+      mup.set_mode(mode);
+      mup.upscale_full_buffer(src.data(), pal, nullptr, nullptr, gmask.data());
+      const int s = PixelUpscaler::scale_factor_for(mode);
+      const int ow = mup.output_width();
+      for (int y = 30; y <= 36; ++y) {
+        for (int x = 30; x <= 36; ++x) {
+          const std::uint32_t expect = pal[src[y * 320 + x]];
+          for (int sy = 0; sy < s; ++sy) {
+            for (int sx = 0; sx < s; ++sx) {
+              EXPECT_EQ(mup.output_argb()[(y * s + sy) * ow + (x * s + sx)], expect);
+            }
+          }
+        }
+      }
+    }
+  }
 
   // PresentTracker + FrameProfiler
   PresentTracker pt;
@@ -2189,40 +2313,54 @@ void test_upscaler_gpu_and_policy() {
                 .glyph_tiles = vid.latched_glyph_tiles().data(),
                 .glyph_tile_gen = vid.latched_glyph_tile_gen().data(),
                 .glyph_gen = vid.latched_glyph_generation(),
+                .glyph_mask = vid.latched_glyph_mask().data(),
+                .glyph_active = vid.latched_has_glyph_mask(),
             };
           };
           auto make_live_gti = [&]() {
             return GpuTextInput{
-                .active = gl_glyphs.has_active_glyphs(),
-                .text_4x_argb = gl_glyphs.latched_argb().data(),
+                .active = gl_glyphs.has_hd_overlay(),
+                .text_4x_argb =
+                    gl_glyphs.has_hd_overlay() ? gl_glyphs.latched_argb().data()
+                                               : nullptr,
                 .text_tile_gen = gl_glyphs.latched_tile_gen().data(),
                 .text_gen = gl_glyphs.generation(),
             };
           };
 
-          for (UpscaleMode mode : {UpscaleMode::Nearest, UpscaleMode::Sharp2x,
-                                   UpscaleMode::Scale2x, UpscaleMode::Xbr2x,
-                                   UpscaleMode::Xbr4x}) {
-            PixelUpscaler cpu_up(2);
-            cpu_up.set_mode(mode);
-            cpu_up.upscale_full_buffer(
-                vid.latched_vram().data(), vid.latched_palette_argb(),
-                &vid.latched_glyph_tiles(), gl_glyphs.latched_argb().data());
+          for (FontScaleMode fmode :
+               {FontScaleMode::Hd4x, FontScaleMode::Unscaled}) {
+            gl_glyphs.set_mode(fmode);
+            gl_glyphs.sync_and_latch(vid);
+            for (UpscaleMode mode : {UpscaleMode::Nearest, UpscaleMode::Sharp2x,
+                                     UpscaleMode::Sharp4x, UpscaleMode::Scale2x,
+                                     UpscaleMode::Xbr2x, UpscaleMode::Xbr4x}) {
+              PixelUpscaler cpu_up(2);
+              cpu_up.set_mode(mode);
+              cpu_up.upscale_full_buffer(
+                  vid.latched_vram().data(), vid.latched_palette_argb(),
+                  &vid.latched_glyph_tiles(),
+                  gl_glyphs.has_hd_overlay() ? gl_glyphs.latched_argb().data()
+                                             : nullptr,
+                  vid.latched_glyph_mask().data());
 
-            GpuFrameMailbox pm;
-            pm.publish(make_live_gvi(mode), make_live_gti(), true, HostStatus{},
-                       FrameProfileRow{});
-            const auto* ps = pm.acquire();
-            EXPECT_TRUE(gl_rend.upload_and_compose(*ps).ok);
-            std::vector<std::uint32_t> gpu_argb;
-            EXPECT_TRUE(gl_rend.readback_composed_argb(gpu_argb));
-            EXPECT_EQ(gpu_argb.size(), cpu_up.output_argb().size());
-            std::size_t diffs = 0;
-            for (std::size_t i = 0; i < gpu_argb.size(); ++i) {
-              if (gpu_argb[i] != cpu_up.output_argb()[i]) ++diffs;
+              GpuFrameMailbox pm;
+              pm.publish(make_live_gvi(mode), make_live_gti(), true, HostStatus{},
+                         FrameProfileRow{});
+              const auto* ps = pm.acquire();
+              EXPECT_TRUE(gl_rend.upload_and_compose(*ps).ok);
+              std::vector<std::uint32_t> gpu_argb;
+              EXPECT_TRUE(gl_rend.readback_composed_argb(gpu_argb));
+              EXPECT_EQ(gpu_argb.size(), cpu_up.output_argb().size());
+              std::size_t diffs = 0;
+              for (std::size_t i = 0; i < gpu_argb.size(); ++i) {
+                if (gpu_argb[i] != cpu_up.output_argb()[i]) ++diffs;
+              }
+              EXPECT_EQ(diffs, 0u);
             }
-            EXPECT_EQ(diffs, 0u);
           }
+          gl_glyphs.set_mode(FontScaleMode::Hd4x);
+          gl_glyphs.sync_and_latch(vid);
 
           // Incremental scissored dirty-tile parity check in Xbr4x mode
           {
@@ -2315,7 +2453,7 @@ void test_cli_session_and_host() {
     EXPECT_EQ(parse_runtime_cli(args, "pal-linux", p, out, err), 0);
     EXPECT_EQ(p.opts.upscale_mode, UpscaleMode::Xbr2x);
     EXPECT_EQ(p.opts.aspect_mode, AspectMode::Square16x10);
-    EXPECT_TRUE(!p.opts.high_dpi_font);
+    EXPECT_EQ(p.opts.font_scale_mode, FontScaleMode::Unscaled);
     EXPECT_EQ(p.opts.window_scale, 3);
     EXPECT_EQ(p.opts.speed_multiplier, 2);
     EXPECT_EQ(p.opts.music_vol, 80);
@@ -2326,6 +2464,40 @@ void test_cli_session_and_host() {
     EXPECT_EQ(p.opts.cheats.start_cash.value_or(0), 50000u);
     EXPECT_EQ(p.opts.cheats.xp_mult, 4);
     EXPECT_EQ(p.opts.cheats.gold_mult, 8);
+  }
+
+  // Default scale & font scaling CLI options
+  {
+    std::ostringstream out, err;
+    ParsedRuntimeCli p;
+    EXPECT_EQ(parse_runtime_cli({"pal-linux"}, "pal-linux", p, out, err), 0);
+    EXPECT_EQ(p.opts.upscale_mode, UpscaleMode::Sharp4x);
+    EXPECT_EQ(p.opts.font_scale_mode, FontScaleMode::Unscaled);
+
+    EXPECT_EQ(parse_runtime_cli({"pal-linux", "--scale", "sharp4x"},
+                                "pal-linux", p, out, err),
+              0);
+    EXPECT_EQ(p.opts.upscale_mode, UpscaleMode::Sharp4x);
+
+    EXPECT_EQ(parse_runtime_cli({"pal-linux", "--scale=sharp-4x"},
+                                "pal-linux", p, out, err),
+              0);
+    EXPECT_EQ(p.opts.upscale_mode, UpscaleMode::Sharp4x);
+
+    EXPECT_EQ(parse_runtime_cli({"pal-linux", "--scale-font"}, "pal-linux", p,
+                                out, err),
+              0);
+    EXPECT_EQ(p.opts.font_scale_mode, FontScaleMode::Scaled);
+
+    EXPECT_EQ(parse_runtime_cli({"pal-linux", "--hd-font"}, "pal-linux", p, out,
+                                err),
+              0);
+    EXPECT_EQ(p.opts.font_scale_mode, FontScaleMode::Hd4x);
+
+    EXPECT_EQ(parse_runtime_cli({"pal-linux", "--hd-font", "--no-scale-font"},
+                                "pal-linux", p, out, err),
+              0);
+    EXPECT_EQ(p.opts.font_scale_mode, FontScaleMode::Unscaled);
   }
 
   // Error branches

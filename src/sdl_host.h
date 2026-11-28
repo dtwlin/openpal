@@ -136,7 +136,7 @@ class SdlHost {
 
   int tex_w_ = 0;
   int tex_h_ = 0;
-  UpscaleMode tex_mode_ = UpscaleMode::Xbr4x;
+  UpscaleMode tex_mode_ = UpscaleMode::Sharp4x;
   AspectMode aspect_mode_ = AspectMode::Crt4x3;
   PresentTracker present_;
   std::vector<UpscaleDirtyRect> upload_rects_;

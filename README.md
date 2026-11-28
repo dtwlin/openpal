@@ -2,7 +2,7 @@
 
 **Language / 語言:** English | [繁體中文（臺灣）](README.zh-TW.md)
 
-**OpenPal** (`openpal` — `pal-linux` on Linux and `pal.exe` on Windows 11) is a clean-room, open-source (`GPL-2.0-or-later`) native `x86_64` Linux and Windows 11 runtime for the 1995 Traditional Chinese MS-DOS release of *The Legend of Sword and Fairy / Chinese Paladin* (`仙劍奇俠傳`, `PAL!.EXE`). It runs the original 16-bit DOS executable directly in a lightweight multithreaded C++20 process—without DOSBox—combining real-time OpenGL 3.3 Core GPU shaders (with automatic multi-threaded CPU/AVX2 fallback), crisp `4x` high-DPI Big5 Traditional Chinese font rendering, native OPL2 FM + Sound Blaster DMA PCM stereo audio, isolated saves, and launch-time CLI cheats and hacks.
+**OpenPal** (`openpal` — `pal-linux` on Linux and `pal.exe` on Windows 11) is a clean-room, open-source (`GPL-2.0-or-later`) native `x86_64` Linux and Windows 11 runtime for the 1995 Traditional Chinese MS-DOS release of *The Legend of Sword and Fairy / Chinese Paladin* (`仙劍奇俠傳`, `PAL!.EXE`). It runs the original 16-bit DOS executable directly in a lightweight multithreaded C++20 process—without DOSBox—combining real-time OpenGL 3.3 Core GPU shaders (with automatic multi-threaded CPU/AVX2 fallback), crisp unscaled pixel-exact Big5 Traditional Chinese fonts and UI numbers (with optional `--hd-font` / `--scale-font` modes), native OPL2 FM + Sound Blaster DMA PCM stereo audio, isolated saves, and launch-time CLI cheats and hacks.
 
 ## Legal & Bring-Your-Own-Game (BYOG) Notice
 
@@ -16,9 +16,9 @@
   - `libx86emu` 16-bit x86 execution with real-mode A20 wraparound, XMS 3.0 (`INT 2Fh` / `4300h` & `4310h`), zero-copy `x86emu_set_page()` 4 MB LIM EMS 4.0 (`INT 67h`) page-frame mapping, and a complete DOS `INT 21h` / BIOS / PIT / PIC / 8042 / `INT 33h` virtual environment capable of unpacking PKLITE 1.14 + Microsoft EXEPACK natively.
   - Native VGA Mode 13h (`320x200` 256-color linear framebuffer at `0xA0000`) with 6-bit DAC palette capture, atomic VSync/frame latching, and 60–144 Hz smooth fade pacing.
   - Case-insensitive virtual filesystem (`INT 21h`) with **isolated saves by default** (`$XDG_DATA_HOME/pal/saves` or `~/.local/share/pal/saves` on Linux; `%LOCALAPPDATA%\PAL\saves` on Windows 11) so your original DOS game folder stays 100% untouched.
-- **Real-Time OpenGL 3.3 Core GPU Pipeline, Multi-Threaded CPU/AVX2 Fallback & `4x` High-DPI Big5 Font**:
-  - Hardware OpenGL 3.3 Core GLSL `#version 330 core` fragment shaders (`256x1` `GL_RGBA8UI` palette texture + `320x200` indexed framebuffer) offload all 5 pixel upscalers (`nearest`, `sharp2x`, `scale2x`, `xbr2x`, and `xbr4x` default `1280x800`) directly to the GPU—with zero static OpenGL library dependencies (`SDL_GL_GetProcAddress` runtime loading) and automatic fallback to the multi-threaded CPU + AVX2 runtime-dispatched upscaler (`SDL_Renderer`) when no hardware GPU is available or under software rasterizers (`llvmpipe`, `softpipe`, `swrast`, `lavapipe`, `SVGA3D`, `GDI Generic`, `Microsoft Basic Render Driver`, `WARP`).
-  - Assembly-verified `WOR16.FON` / `WOR16.ASC` `4x` Big5 glyph rendering hook (`PAL!.EXE +0x286D0`) overlays razor-sharp `4x` Traditional Chinese dialogue, menu, and status text with exact PAL styles 0–5 (including vertical metallic row gradients and ghost-free drop shadows). Toggle off anytime with `--no-hd-font`.
+- **Real-Time OpenGL 3.3 Core GPU Pipeline, Multi-Threaded CPU/AVX2 Fallback & Crisp Unscaled Big5 Font**:
+  - Hardware OpenGL 3.3 Core GLSL `#version 330 core` fragment shaders (`256x1` `GL_RGBA8UI` palette texture + `320x200` indexed framebuffer) offload all 6 pixel upscalers (`nearest`, `sharp2x`, `sharp4x` default `1280x800`, `scale2x`, `xbr2x`, and `xbr4x`) directly to the GPU—with zero static OpenGL library dependencies (`SDL_GL_GetProcAddress` runtime loading) and automatic fallback to the multi-threaded CPU + AVX2 runtime-dispatched upscaler (`SDL_Renderer`) when no hardware GPU is available or under software rasterizers (`llvmpipe`, `softpipe`, `swrast`, `lavapipe`, `SVGA3D`, `GDI Generic`, `Microsoft Basic Render Driver`, `WARP`).
+  - Assembly-verified `WOR16.FON` / `WOR16.ASC` Big5 glyph, offscreen screen-copy, and RLE UI-number hooks track exact `1x` font and number pixels in a per-pixel mask so `--no-scale-font` (default) keeps all Traditional Chinese dialogue, menus, dimmed disabled spells, and HP/MP/gold digits razor-sharp and unscaled while surrounding artwork scales smoothly without seams. Pass `--scale-font` to let the active `--scale` upscaler filter font pixels too, or `--hd-font` to enable the `4x` EPX/anti-aliased high-DPI Big5 overlay.
   - Default `4:3` CRT aspect correction (`1280x960` at default `--window-scale 4`) with instant `F7` toggle between `4:3` CRT and `16:10` square pixels.
 - **Native OPL2 FM + Sound Blaster 2.0/Pro Stereo Audio**:
   - Sample-accurate `44.1 kHz` stereo mixer combining `DBOPL` YM3812 OPL2 FM synthesis (`MUS.MKF` 86 RIX tracks, zero SoundFonts required), Sound Blaster 2.0/Pro 8-bit DMA PCM (`VOC.MKF` 211 sound effects with IRQ 7 signaling), and PC Speaker, with independent `--music-vol` and `--sfx-vol` controls.
@@ -226,7 +226,7 @@ Native *Chinese Paladin* keyboard bindings are preserved by default so battle sh
 | **SDL2 Gamepad** | D-Pad / Left Stick movement, `A` / `Start` Confirm (`Space`/`Enter`), `B` Menu/Cancel (`Esc`), `X`/`Y`/`LB`/`RB` Battle shortcuts (`R`/`E`/`A`/`F`), `Back` Cycle speed |
 | **`F4`** | Cycle gameplay speed (`1x` / `2x` / `4x`; OPL2 FM music stays `1.0x`) |
 | **Hold `Tab`** | `16x` Turbo fast-forward while held |
-| **`F5`** | Cycle upscaler (`nearest` -> `sharp2x` -> `scale2x` -> `xbr2x` -> `xbr4x`) |
+| **`F5`** | Cycle upscaler (`nearest` -> `sharp2x` -> `sharp4x` -> `scale2x` -> `xbr2x` -> `xbr4x`) |
 | **`F7`** | Toggle display aspect ratio (`4:3` CRT <-> `16:10` square pixels) |
 | **`F11` / `Alt+Enter`** | Toggle borderless desktop fullscreen |
 
@@ -239,9 +239,12 @@ All value-taking flags accept both `--flag <VALUE>` and `--flag=<VALUE>`:
 - `--load-save <PATH|N>`: Stage any `.rpg` save file—or numeric bookmark index `0..48` from `SAVES/<N>.rpg`—as virtual `1.RPG` in `--save-dir` so you can load it immediately from the title screen.
 - `--exe <NAME>`: Launch a specific DOS executable in `--game-dir` (default: `PAL!.EXE`).
 - `--skip-intro`: Skip intro splash screens cleanly directly to the title screen.
-- `--scale <nearest|sharp2x|scale2x|xbr2x|xbr4x>`: Choose initial pixel upscaler (`xbr4x` default).
+- `--scale <nearest|sharp2x|sharp4x|scale2x|xbr2x|xbr4x>`: Choose initial pixel upscaler (`sharp4x` default).
 - `--aspect <4:3|16:10>`: Choose display aspect ratio (`4:3` CRT default).
-- `--no-hd-font`: Disable the `4x` `WOR16.FON` / `WOR16.ASC` Big5 high-DPI font hook and render the classic `1x` DOS bitmap font.
+- `--no-scale-font`: Keep Big5 fonts and UI numbers crisp and unscaled (`1x` pixel-exact) while pixel-art scalers (`xbr4x`, `xbr2x`, `scale2x`) upscale surrounding graphics (**default**).
+- `--scale-font`: Allow the active `--scale` upscaler to scale font and number pixels along with the rest of the frame.
+- `--hd-font`: Enable the `4x` EPX/anti-aliased `WOR16.FON` / `WOR16.ASC` Big5 high-DPI font overlay.
+- `--no-hd-font`: Backward-compatible alias for `--no-scale-font`.
 - `--window-scale <1..8>`: Choose initial window multiplier (`4` -> `1280x960` `4:3` default).
 - `--speed <1|2|4>`: Choose initial gameplay speed multiplier (`1` default).
 - `--music-vol <0..100>`: OPL2 RIX background music volume percent (`100` default).

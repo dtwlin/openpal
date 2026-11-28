@@ -12,7 +12,7 @@
 namespace pal {
 
 struct HostStatus {
-  UpscaleMode mode = UpscaleMode::Xbr4x;
+  UpscaleMode mode = UpscaleMode::Sharp4x;
   int speed_multiplier = 1;
   bool exited = false;
   int active_w = 320;

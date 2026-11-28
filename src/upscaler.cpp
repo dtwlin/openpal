@@ -250,6 +250,50 @@ inline void solve_border_px(
       sample_clamped(src, x + 1, y + 2, W, H), pal, dist, canvas, out_w);
 }
 
+template <bool kIs4x>
+inline void solve_masked_px(
+    int x, int y, int W, int H, const std::uint8_t* src,
+    const std::uint8_t* glyph_mask, const std::array<std::uint32_t, 256>& pal,
+    const int* dist, std::uint32_t* canvas, int out_w) noexcept {
+  constexpr int kStride = VgaMode13Video::kWidth;
+  const std::size_t center =
+      static_cast<std::size_t>(y) * kStride + static_cast<std::size_t>(x);
+  const std::uint8_t e = src[center];
+  const std::uint32_t pe = pal[e];
+  if (glyph_mask[center] != 0u) {
+    emit_solid_px<kIs4x>(canvas, out_w, x, y, pe);
+    return;
+  }
+  auto sample_bg = [&](int nx, int ny) noexcept -> std::uint8_t {
+    const int cx = std::clamp(nx, 0, W - 1);
+    const int cy = std::clamp(ny, 0, H - 1);
+    const std::size_t off =
+        static_cast<std::size_t>(cy) * kStride + static_cast<std::size_t>(cx);
+    return (glyph_mask[off] != 0u) ? e : src[off];
+  };
+  const std::uint8_t a = sample_bg(x - 1, y - 1);
+  const std::uint8_t b = sample_bg(x, y - 1);
+  const std::uint8_t c = sample_bg(x + 1, y - 1);
+  const std::uint8_t d_px = sample_bg(x - 1, y);
+  const std::uint8_t f = sample_bg(x + 1, y);
+  const std::uint8_t g = sample_bg(x - 1, y + 1);
+  const std::uint8_t h = sample_bg(x, y + 1);
+  const std::uint8_t i = sample_bg(x + 1, y + 1);
+  if ((a == e && b == e && c == e && d_px == e && f == e && g == e && h == e &&
+       i == e) ||
+      is_checkerboard_dither(a, b, c, d_px, e, f, g, h, i)) {
+    emit_solid_px<kIs4x>(canvas, out_w, x, y, pe);
+    return;
+  }
+  solve_xbr_pixel<kIs4x>(
+      x, y, e, pe, sample_bg(x - 1, y - 2), sample_bg(x, y - 2),
+      sample_bg(x + 1, y - 2), sample_bg(x - 2, y - 1), a, b, c,
+      sample_bg(x + 2, y - 1), sample_bg(x - 2, y), d_px, f,
+      sample_bg(x + 2, y), sample_bg(x - 2, y + 1), g, h, i,
+      sample_bg(x + 2, y + 1), sample_bg(x - 1, y + 2), sample_bg(x, y + 2),
+      sample_bg(x + 1, y + 2), pal, dist, canvas, out_w);
+}
+
 }  // namespace
 
 UpscaleDirtyRect normalize_dirty_rects(std::span<const UpscaleDirtyRect> rects,
@@ -388,6 +432,7 @@ int PixelUpscaler::scale_factor_for(UpscaleMode mode) noexcept {
     case UpscaleMode::Scale2x:
     case UpscaleMode::Xbr2x:
       return 2;
+    case UpscaleMode::Sharp4x:
     case UpscaleMode::Xbr4x:
       return 4;
   }
@@ -400,6 +445,8 @@ const char* PixelUpscaler::mode_name(UpscaleMode mode) noexcept {
       return "nearest";
     case UpscaleMode::Sharp2x:
       return "sharp2x";
+    case UpscaleMode::Sharp4x:
+      return "sharp4x";
     case UpscaleMode::Scale2x:
       return "scale2x";
     case UpscaleMode::Xbr2x:
@@ -407,7 +454,7 @@ const char* PixelUpscaler::mode_name(UpscaleMode mode) noexcept {
     case UpscaleMode::Xbr4x:
       return "xbr4x";
   }
-  return "xbr4x";
+  return "sharp4x";
 }
 
 bool PixelUpscaler::parse_mode(std::string_view text, UpscaleMode& out_mode) {
@@ -418,6 +465,10 @@ bool PixelUpscaler::parse_mode(std::string_view text, UpscaleMode& out_mode) {
   }
   if (lower == "sharp2x" || lower == "sharp" || lower == "sharp-bilinear") {
     out_mode = UpscaleMode::Sharp2x;
+    return true;
+  }
+  if (lower == "sharp4x" || lower == "sharp-4x") {
+    out_mode = UpscaleMode::Sharp4x;
     return true;
   }
   if (lower == "scale2x" || lower == "epx") {
@@ -471,7 +522,7 @@ void PixelUpscaler::set_mode(UpscaleMode mode) {
 }
 
 UpscaleMode PixelUpscaler::cycle_mode() {
-  const int next = (static_cast<int>(mode_) + 1) % 5;
+  const int next = (static_cast<int>(mode_) + 1) % 6;
   set_mode(static_cast<UpscaleMode>(next));
   return mode_;
 }
@@ -530,7 +581,8 @@ void PixelUpscaler::dispatch_rows(int sy0, int sy1, int est_src_px,
     }
     min_rows = 64;
     min_px = 16384;
-  } else if (mode_ == UpscaleMode::Sharp2x || mode_ == UpscaleMode::Scale2x) {
+  } else if (mode_ == UpscaleMode::Sharp2x || mode_ == UpscaleMode::Sharp4x ||
+             mode_ == UpscaleMode::Scale2x) {
     min_rows = 32;
     min_px = 16384;
   } else {
@@ -718,18 +770,23 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
 
   TextCompositeCtx text_ctx{};
   text_ctx.simd_level = simd::active_level();
-  if (glyph_layer != nullptr && glyph_layer->has_active_glyphs()) {
+  if (glyph_layer != nullptr && glyph_layer->has_hd_overlay()) {
     text_ctx.text_4x_argb = glyph_layer->latched_argb().data();
     text_ctx.active_tiles = glyph_layer->latched_active_tiles().data();
   }
 
   const std::uint8_t* src = video.latched_vram().data();
-  const auto* glyph_ptr = &video.latched_glyph_tiles();
+  const GlyphMaskCtx glyph_ctx =
+      (mode_ == UpscaleMode::Nearest || mode_ == UpscaleMode::Sharp2x ||
+       mode_ == UpscaleMode::Sharp4x || !video.latched_has_glyph_mask())
+          ? GlyphMaskCtx{}
+          : prepare_glyph_mask(&video.latched_glyph_tiles(),
+                               video.latched_glyph_mask().data());
   const int s = scale_factor_for(mode_);
   if (render_spans) {
     dispatch_rows(sy0, sy1, est_src_px, text_ctx.text_4x_argb != nullptr,
                   [&](int r0, int r1) {
-                    render_span_rows(r0, r1, src, pal, glyph_ptr, text_ctx);
+                    render_span_rows(r0, r1, src, pal, glyph_ctx, text_ctx);
                   });
     const std::size_t n_spans = static_cast<std::size_t>(
         span_row_begin_[static_cast<std::size_t>(tiles_y)]);
@@ -749,7 +806,7 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
     dispatch_rows(sy0, sy1, est_src_px, text_ctx.text_4x_argb != nullptr,
                   [&](int r0, int r1) {
                     render_rows_and_composite(r0, r1, sx0, sx1, src, pal,
-                                              glyph_ptr, text_ctx);
+                                              glyph_ctx, text_ctx);
                   });
   }
 
@@ -764,10 +821,106 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
   return rect;
 }
 
+PixelUpscaler::GlyphMaskCtx PixelUpscaler::prepare_glyph_mask(
+    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+    const std::uint8_t* glyph_mask) {
+  constexpr int kTilesX = VgaMode13Video::kTilesX;
+  constexpr int kTilesY = VgaMode13Video::kTilesY;
+  constexpr int kTile = VgaMode13Video::kTileSize;
+  std::array<std::uint8_t, VgaMode13Video::kTileCount> active_tiles{};
+  bool any = false;
+  if (glyph_tiles != nullptr) {
+    for (std::size_t i = 0; i < VgaMode13Video::kTileCount; ++i) {
+      if ((*glyph_tiles)[i] != 0u) {
+        active_tiles[i] = 1u;
+        any = true;
+      }
+    }
+  } else if (glyph_mask != nullptr) {
+    for (int ty = 0; ty < kTilesY; ++ty) {
+      const int y0 = ty * kTile;
+      const int y1 = std::min(src_h_, y0 + kTile);
+      for (int tx = 0; tx < kTilesX; ++tx) {
+        const int x0 = tx * kTile;
+        const int x1 = std::min(src_w_, x0 + kTile);
+        bool tile_any = false;
+        for (int y = y0; y < y1 && !tile_any; ++y) {
+          const std::uint8_t* const row =
+              glyph_mask + static_cast<std::size_t>(y) * VgaMode13Video::kWidth;
+          for (int x = x0; x < x1; ++x) {
+            if (row[x] != 0u) {
+              tile_any = true;
+              break;
+            }
+          }
+        }
+        if (tile_any) {
+          active_tiles[static_cast<std::size_t>(ty * kTilesX + tx)] = 1u;
+          any = true;
+        }
+      }
+    }
+  }
+  if (!any) {
+    return GlyphMaskCtx{};
+  }
+
+  const std::uint8_t* eff_mask = glyph_mask;
+  if (eff_mask == nullptr) {
+    if (expanded_glyph_mask_.size() != VgaMode13Video::kVisibleBytes) {
+      expanded_glyph_mask_.assign(VgaMode13Video::kVisibleBytes, 0u);
+    } else {
+      std::memset(expanded_glyph_mask_.data(), 0,
+                  VgaMode13Video::kVisibleBytes);
+    }
+    for (int ty = 0; ty < kTilesY; ++ty) {
+      const int y0 = ty * kTile;
+      const int y1 = std::min(VgaMode13Video::kHeight, y0 + kTile);
+      for (int tx = 0; tx < kTilesX; ++tx) {
+        if (active_tiles[static_cast<std::size_t>(ty * kTilesX + tx)] == 0u) {
+          continue;
+        }
+        const int x0 = tx * kTile;
+        const std::size_t span = static_cast<std::size_t>(
+            std::min(VgaMode13Video::kWidth, x0 + kTile) - x0);
+        for (int y = y0; y < y1; ++y) {
+          std::memset(expanded_glyph_mask_.data() +
+                          static_cast<std::size_t>(y * VgaMode13Video::kWidth +
+                                                   x0),
+                      1, span);
+        }
+      }
+    }
+    eff_mask = expanded_glyph_mask_.data();
+  }
+
+  glyph_halo_tiles_.fill(0u);
+  for (int ty = 0; ty < kTilesY; ++ty) {
+    for (int tx = 0; tx < kTilesX; ++tx) {
+      if (active_tiles[static_cast<std::size_t>(ty * kTilesX + tx)] == 0u) {
+        continue;
+      }
+      const int ny0 = std::max(0, ty - 1);
+      const int ny1 = std::min(kTilesY - 1, ty + 1);
+      const int nx0 = std::max(0, tx - 1);
+      const int nx1 = std::min(kTilesX - 1, tx + 1);
+      for (int ny = ny0; ny <= ny1; ++ny) {
+        for (int nx = nx0; nx <= nx1; ++nx) {
+          glyph_halo_tiles_[static_cast<std::size_t>(ny * kTilesX + nx)] = 1u;
+        }
+      }
+    }
+  }
+  return GlyphMaskCtx{
+      .mask = eff_mask,
+      .halo_tiles = glyph_halo_tiles_.data(),
+  };
+}
+
 void PixelUpscaler::render_span_rows(
     int sy0, int sy1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal,
-    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+    const GlyphMaskCtx& glyph_ctx,
     const TextCompositeCtx& text_ctx) {
   constexpr int kTile = VgaMode13Video::kTileSize;
   constexpr std::size_t kMaxRowIntervals =
@@ -806,12 +959,12 @@ void PixelUpscaler::render_span_rows(
           cur1 = std::max(cur1, iv[i].second);
         } else {
           render_rows_and_composite(y, band_end, cur0, cur1, src, pal,
-                                    glyph_tiles, text_ctx);
+                                    glyph_ctx, text_ctx);
           cur0 = iv[i].first;
           cur1 = iv[i].second;
         }
       }
-      render_rows_and_composite(y, band_end, cur0, cur1, src, pal, glyph_tiles,
+      render_rows_and_composite(y, band_end, cur0, cur1, src, pal, glyph_ctx,
                                 text_ctx);
     }
     y = band_end;
@@ -822,7 +975,7 @@ void PixelUpscaler::upscale_full_buffer(
     const std::uint8_t* src_indices,
     const std::array<std::uint32_t, 256>& palette_argb,
     const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
-    const std::uint32_t* text_4x_argb) {
+    const std::uint32_t* text_4x_argb, const std::uint8_t* glyph_mask) {
   const std::size_t needed_px =
       static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_);
   if (canvas_.size() != needed_px) {
@@ -835,10 +988,15 @@ void PixelUpscaler::upscale_full_buffer(
       .active_tiles = nullptr,
       .simd_level = simd::active_level(),
   };
+  const GlyphMaskCtx glyph_ctx =
+      (mode_ == UpscaleMode::Nearest || mode_ == UpscaleMode::Sharp2x ||
+       mode_ == UpscaleMode::Sharp4x)
+          ? GlyphMaskCtx{}
+          : prepare_glyph_mask(glyph_tiles, glyph_mask);
   dispatch_rows(0, src_h_, src_w_ * src_h_, text_4x_argb != nullptr,
                 [&](int r0, int r1) {
                   render_rows_and_composite(r0, r1, 0, src_w_, src_indices,
-                                            palette_argb, glyph_tiles,
+                                            palette_argb, glyph_ctx,
                                             text_ctx);
                 });
   const UpscaleDirtyRect full{.has_changes = true,
@@ -854,7 +1012,7 @@ void PixelUpscaler::upscale_full_buffer(
 void PixelUpscaler::render_rows_and_composite(
     int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal,
-    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+    const GlyphMaskCtx& glyph_ctx,
     const TextCompositeCtx& text_ctx) {
   switch (mode_) {
     case UpscaleMode::Nearest:
@@ -863,15 +1021,18 @@ void PixelUpscaler::render_rows_and_composite(
     case UpscaleMode::Sharp2x:
       render_rows_sharp2x(sy0, sy1, sx0, sx1, src, pal);
       break;
+    case UpscaleMode::Sharp4x:
+      render_rows_sharp4x(sy0, sy1, sx0, sx1, src, pal);
+      break;
     case UpscaleMode::Scale2x:
-      render_rows_scale2x(sy0, sy1, sx0, sx1, src, pal, glyph_tiles);
+      render_rows_scale2x(sy0, sy1, sx0, sx1, src, pal, glyph_ctx);
       break;
     case UpscaleMode::Xbr2x:
-      render_rows_xbr<false>(sy0, sy1, sx0, sx1, src, pal, glyph_tiles,
+      render_rows_xbr<false>(sy0, sy1, sx0, sx1, src, pal, glyph_ctx,
                              text_ctx.simd_level);
       break;
     case UpscaleMode::Xbr4x:
-      render_rows_xbr<true>(sy0, sy1, sx0, sx1, src, pal, glyph_tiles,
+      render_rows_xbr<true>(sy0, sy1, sx0, sx1, src, pal, glyph_ctx,
                             text_ctx.simd_level);
       break;
   }
@@ -912,10 +1073,38 @@ void PixelUpscaler::render_rows_sharp2x(
   }
 }
 
+void PixelUpscaler::render_rows_sharp4x(
+    int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
+    const std::array<std::uint32_t, 256>& pal) {
+  constexpr int kStride = VgaMode13Video::kWidth;
+  const std::size_t row_bytes =
+      static_cast<std::size_t>(sx1 - sx0) * 4u * sizeof(std::uint32_t);
+  const int dx0 = sx0 * 4;
+  for (int y = sy0; y < sy1; ++y) {
+    const std::uint8_t* srow = src + y * kStride;
+    std::uint32_t* drow0 = canvas_.data() + (y * 4) * out_w_;
+    for (int x = sx0; x < sx1; ++x) {
+      const std::uint32_t c = pal[srow[x]];
+#if defined(__SSE2__)
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(drow0 + x * 4),
+                       _mm_set1_epi32(static_cast<int>(c)));
+#else
+      drow0[x * 4 + 0] = c;
+      drow0[x * 4 + 1] = c;
+      drow0[x * 4 + 2] = c;
+      drow0[x * 4 + 3] = c;
+#endif
+    }
+    std::memcpy(drow0 + out_w_ + dx0, drow0 + dx0, row_bytes);
+    std::memcpy(drow0 + out_w_ * 2 + dx0, drow0 + dx0, row_bytes);
+    std::memcpy(drow0 + out_w_ * 3 + dx0, drow0 + dx0, row_bytes);
+  }
+}
+
 void PixelUpscaler::render_rows_scale2x(
     int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal,
-    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles) {
+    const GlyphMaskCtx& glyph_ctx) {
   constexpr int kStride = VgaMode13Video::kWidth;
   const int W = src_w_;
   const int H = src_h_;
@@ -926,31 +1115,58 @@ void PixelUpscaler::render_rows_scale2x(
     const std::uint8_t* row_p = src + std::min(H - 1, y + 1) * kStride;
     std::uint32_t* drow0 = canvas_.data() + (y * 2) * out_w_;
     std::uint32_t* drow1 = drow0 + out_w_;
-    const std::uint8_t* const glyph_row =
-        glyph_tiles ? (glyph_tiles->data() + (y >> 4) * VgaMode13Video::kTilesX)
-                    : nullptr;
+    const std::uint8_t* const halo_row =
+        glyph_ctx.halo_tiles
+            ? (glyph_ctx.halo_tiles + (y >> 4) * VgaMode13Video::kTilesX)
+            : nullptr;
 
     int x = sx0;
     while (x < sx1) {
-      if (glyph_row != nullptr && glyph_row[x >> 4] != 0u) {
+      if (halo_row != nullptr && halo_row[x >> 4] != 0u) {
         const int run_end = std::min(sx1, ((x >> 4) + 1) << 4);
-        const int run_x0 = x;
+        const std::uint8_t* const gmask = glyph_ctx.mask;
         for (; x < run_end; ++x) {
-          const std::uint32_t pe = pal[row_0[x]];
-          drow0[x * 2 + 0] = pe;
-          drow0[x * 2 + 1] = pe;
+          const std::size_t center =
+              static_cast<std::size_t>(y) * kStride + static_cast<std::size_t>(x);
+          const std::uint8_t E = row_0[x];
+          if (gmask[center] != 0u) {
+            const std::uint32_t pe = pal[E];
+            drow0[x * 2 + 0] = pe;
+            drow0[x * 2 + 1] = pe;
+            drow1[x * 2 + 0] = pe;
+            drow1[x * 2 + 1] = pe;
+            continue;
+          }
+          auto sample_bg = [&](int nx, int ny) noexcept -> std::uint8_t {
+            const int cx = std::clamp(nx, 0, W - 1);
+            const int cy = std::clamp(ny, 0, H - 1);
+            const std::size_t off = static_cast<std::size_t>(cy) * kStride +
+                                    static_cast<std::size_t>(cx);
+            return (gmask[off] != 0u) ? E : src[off];
+          };
+          const std::uint8_t B = sample_bg(x, y - 1);
+          const std::uint8_t D = sample_bg(x - 1, y);
+          const std::uint8_t F = sample_bg(x + 1, y);
+          const std::uint8_t Hh = sample_bg(x, y + 1);
+          std::uint8_t e0 = E, e1 = E, e2 = E, e3 = E;
+          if (B != Hh && D != F) {
+            if (D == B) e0 = D;
+            if (B == F) e1 = F;
+            if (D == Hh) e2 = D;
+            if (Hh == F) e3 = F;
+          }
+          drow0[x * 2 + 0] = pal[e0];
+          drow0[x * 2 + 1] = pal[e1];
+          drow1[x * 2 + 0] = pal[e2];
+          drow1[x * 2 + 1] = pal[e3];
         }
-        std::memcpy(
-            drow1 + run_x0 * 2, drow0 + run_x0 * 2,
-            static_cast<std::size_t>(run_end - run_x0) * 2u *
-                sizeof(std::uint32_t));
         continue;
       }
 
       int run_end = sx1;
-      if (glyph_row != nullptr) {
+      if (halo_row != nullptr) {
         int tx = x >> 4;
-        while ((tx << 4) < sx1 && glyph_row[tx] == 0u) {
+        while ((tx << 4) < sx1 && halo_row[tx] == 0u) {
           ++tx;
         }
         run_end = std::min(sx1, tx << 4);
@@ -993,7 +1209,7 @@ template <bool kIs4x>
 void PixelUpscaler::render_rows_xbr(
     int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal,
-    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+    const GlyphMaskCtx& glyph_ctx,
     simd::SimdLevel simd_level) {
   constexpr int kStride = VgaMode13Video::kWidth;
   const int W = src_w_;
@@ -1013,24 +1229,26 @@ void PixelUpscaler::render_rows_xbr(
         interior_y ? (src + (y + 1) * kStride) : nullptr;
     const std::uint8_t* const rp2 =
         interior_y ? (src + (y + 2) * kStride) : nullptr;
-    const std::uint8_t* const glyph_row =
-        glyph_tiles ? (glyph_tiles->data() + (y >> 4) * VgaMode13Video::kTilesX)
-                    : nullptr;
+    const std::uint8_t* const halo_row =
+        glyph_ctx.halo_tiles
+            ? (glyph_ctx.halo_tiles + (y >> 4) * VgaMode13Video::kTilesX)
+            : nullptr;
 
     int x = sx0;
     while (x < sx1) {
-      if (glyph_row != nullptr && glyph_row[x >> 4] != 0u) {
+      if (halo_row != nullptr && halo_row[x >> 4] != 0u) {
         const int run_end = std::min(sx1, ((x >> 4) + 1) << 4);
         for (; x < run_end; ++x) {
-          emit_solid_px<kIs4x>(canvas, out_w, x, y, pal[r0[x]]);
+          solve_masked_px<kIs4x>(x, y, W, H, src, glyph_ctx.mask, pal, dist,
+                                 canvas, out_w);
         }
         continue;
       }
 
       int run_end = sx1;
-      if (glyph_row != nullptr) {
+      if (halo_row != nullptr) {
         int tx = x >> 4;
-        while ((tx << 4) < sx1 && glyph_row[tx] == 0u) {
+        while ((tx << 4) < sx1 && halo_row[tx] == 0u) {
           ++tx;
         }
         run_end = std::min(sx1, tx << 4);

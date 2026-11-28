@@ -62,7 +62,7 @@ if [[ -n "${PAL_COV_CLI_DIR:-}" ]]; then
 fi
 
 # 1. pal-linux CLI flags, cheat options & BYOG verification gate
-expect_exit 0 "--headless-script" "pal-linux --help" "${RUNTIME_BIN}" --help
+expect_exit 0 "--no-scale-font" "pal-linux --help" "${RUNTIME_BIN}" --help
 expect_exit 0 "--cheat-preset" "pal-linux -h" "${RUNTIME_BIN}" -h
 expect_exit 2 "Unknown option" "pal-linux unknown flag" "${RUNTIME_BIN}" --not-a-real-flag
 expect_exit 2 "Missing argument for --scale" "pal-linux missing value" "${RUNTIME_BIN}" --scale

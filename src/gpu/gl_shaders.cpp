@@ -30,6 +30,7 @@ uniform usampler2D u_text_4x;
 uniform ivec2 u_src_size;
 uniform int u_mode;
 uniform int u_scale;
+uniform int u_glyph_active;
 uniform int u_text_active;
 
 in vec2 v_uv;
@@ -47,8 +48,23 @@ uvec3 fetch_palette(uint idx) {
   return texelFetch(u_palette_tex, ivec2(int(idx), 0), 0).bgr;
 }
 
-bool is_glyph_tile(int x, int y) {
-  return texelFetch(u_glyph, ivec2(x >> 4, y >> 4), 0).r != 0u;
+bool is_glyph_pixel(int x, int y) {
+  if (u_glyph_active == 0) {
+    return false;
+  }
+  int cx = clamp(x, 0, u_src_size.x - 1);
+  int cy = clamp(y, 0, u_src_size.y - 1);
+  return texelFetch(u_glyph, ivec2(cx, cy), 0).r != 0u;
+}
+
+uint sample_vram_bg(int x, int y, uint fallback_e) {
+  int cx = clamp(x, 0, u_src_size.x - 1);
+  int cy = clamp(y, 0, u_src_size.y - 1);
+  if (u_glyph_active != 0 &&
+      texelFetch(u_glyph, ivec2(cx, cy), 0).r != 0u) {
+    return fallback_e;
+  }
+  return texelFetch(u_vram, ivec2(cx, cy), 0).r;
 }
 
 int color_dist_rgb(ivec3 cp, ivec3 cq) {
@@ -144,37 +160,37 @@ bool eval_4x_corner_at(int corner, int lr, int lc, int sx, int sy, uint e,
   uint p_adj_v = 0u;
 
   if (corner == 0) {
-    uint a0 = sample_vram(sx - 2, sy - 1);
-    uint d0 = sample_vram(sx - 2, sy);
-    uint a1 = sample_vram(sx - 1, sy - 2);
-    uint b1 = sample_vram(sx, sy - 2);
+    uint a0 = sample_vram_bg(sx - 2, sy - 1, e);
+    uint d0 = sample_vram_bg(sx - 2, sy, e);
+    uint a1 = sample_vram_bg(sx - 1, sy - 2, e);
+    uint b1 = sample_vram_bg(sx, sy - 2, e);
     ed = xbr_corner_eval(e, ce, a, d_px, b, g, c, a0, d0, a1, b1, cc,
                          d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
     p_adj_h = c;
     p_adj_v = g;
   } else if (corner == 1) {
-    uint c4 = sample_vram(sx + 2, sy - 1);
-    uint f4 = sample_vram(sx + 2, sy);
-    uint c1 = sample_vram(sx + 1, sy - 2);
-    uint b1 = sample_vram(sx, sy - 2);
+    uint c4 = sample_vram_bg(sx + 2, sy - 1, e);
+    uint f4 = sample_vram_bg(sx + 2, sy, e);
+    uint c1 = sample_vram_bg(sx + 1, sy - 2, e);
+    uint b1 = sample_vram_bg(sx, sy - 2, e);
     ed = xbr_corner_eval(e, ce, c, f, b, i, a, c4, f4, c1, b1, cc,
                          d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
     p_adj_h = a;
     p_adj_v = i;
   } else if (corner == 2) {
-    uint g0 = sample_vram(sx - 2, sy + 1);
-    uint d0 = sample_vram(sx - 2, sy);
-    uint g5 = sample_vram(sx - 1, sy + 2);
-    uint h5 = sample_vram(sx, sy + 2);
+    uint g0 = sample_vram_bg(sx - 2, sy + 1, e);
+    uint d0 = sample_vram_bg(sx - 2, sy, e);
+    uint g5 = sample_vram_bg(sx - 1, sy + 2, e);
+    uint h5 = sample_vram_bg(sx, sy + 2, e);
     ed = xbr_corner_eval(e, ce, g, d_px, h, a, i, g0, d0, g5, h5, cc,
                          d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
     p_adj_h = i;
     p_adj_v = a;
   } else {
-    uint i4 = sample_vram(sx + 2, sy + 1);
-    uint f4 = sample_vram(sx + 2, sy);
-    uint i5 = sample_vram(sx + 1, sy + 2);
-    uint h5 = sample_vram(sx, sy + 2);
+    uint i4 = sample_vram_bg(sx + 2, sy + 1, e);
+    uint f4 = sample_vram_bg(sx + 2, sy, e);
+    uint i5 = sample_vram_bg(sx + 1, sy + 2, e);
+    uint h5 = sample_vram_bg(sx, sy + 2, e);
     ed = xbr_corner_eval(e, ce, i, f, h, c, g, i4, f4, i5, h5, cc,
                          d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
     p_adj_h = c;
@@ -243,18 +259,18 @@ uvec3 upscale_base_pixel(int sx, int sy, int sub_x, int sub_y) {
   uint e = sample_vram(sx, sy);
   uvec3 pe = fetch_palette(e);
 
-  if (u_mode == 0 || u_mode == 1) {
+  if (u_mode == 0 || u_mode == 1 || u_mode == 2) {
     return pe;
   }
-  if (is_glyph_tile(sx, sy)) {
+  if (is_glyph_pixel(sx, sy)) {
     return pe;
   }
 
-  if (u_mode == 2) {
-    uint B = sample_vram(sx, sy - 1);
-    uint D = sample_vram(sx - 1, sy);
-    uint F = sample_vram(sx + 1, sy);
-    uint Hh = sample_vram(sx, sy + 1);
+  if (u_mode == 3) {
+    uint B = sample_vram_bg(sx, sy - 1, e);
+    uint D = sample_vram_bg(sx - 1, sy, e);
+    uint F = sample_vram_bg(sx + 1, sy, e);
+    uint Hh = sample_vram_bg(sx, sy + 1, e);
     uint sel = e;
     if (B != Hh && D != F) {
       if (sub_y == 0) {
@@ -274,14 +290,14 @@ uvec3 upscale_base_pixel(int sx, int sy, int sub_x, int sub_y) {
     return fetch_palette(sel);
   }
 
-  uint a = sample_vram(sx - 1, sy - 1);
-  uint b = sample_vram(sx, sy - 1);
-  uint c = sample_vram(sx + 1, sy - 1);
-  uint d_px = sample_vram(sx - 1, sy);
-  uint f = sample_vram(sx + 1, sy);
-  uint g = sample_vram(sx - 1, sy + 1);
-  uint h = sample_vram(sx, sy + 1);
-  uint i = sample_vram(sx + 1, sy + 1);
+  uint a = sample_vram_bg(sx - 1, sy - 1, e);
+  uint b = sample_vram_bg(sx, sy - 1, e);
+  uint c = sample_vram_bg(sx + 1, sy - 1, e);
+  uint d_px = sample_vram_bg(sx - 1, sy, e);
+  uint f = sample_vram_bg(sx + 1, sy, e);
+  uint g = sample_vram_bg(sx - 1, sy + 1, e);
+  uint h = sample_vram_bg(sx, sy + 1, e);
+  uint i = sample_vram_bg(sx + 1, sy + 1, e);
 
   if (a == e && b == e && c == e && d_px == e &&
       f == e && g == e && h == e && i == e) {
@@ -292,7 +308,7 @@ uvec3 upscale_base_pixel(int sx, int sy, int sub_x, int sub_y) {
   }
 
   ivec3 ce = ivec3(pe);
-  if (u_mode == 3) {
+  if (u_mode == 4) {
     uvec3 cc = pe;
     int da, db;
     ivec3 c0, c1v, c2, c3;
@@ -300,33 +316,33 @@ uvec3 upscale_base_pixel(int sx, int sy, int sub_x, int sub_y) {
     if (sub_y == 0) {
       if (sub_x == 0) {
         ed = xbr_corner_eval(e, ce, a, d_px, b, g, c,
-                             sample_vram(sx - 2, sy - 1),
-                             sample_vram(sx - 2, sy),
-                             sample_vram(sx - 1, sy - 2),
-                             sample_vram(sx, sy - 2),
+                             sample_vram_bg(sx - 2, sy - 1, e),
+                             sample_vram_bg(sx - 2, sy, e),
+                             sample_vram_bg(sx - 1, sy - 2, e),
+                             sample_vram_bg(sx, sy - 2, e),
                              cc, da, db, c0, c1v, c2, c3);
       } else {
         ed = xbr_corner_eval(e, ce, c, f, b, i, a,
-                             sample_vram(sx + 2, sy - 1),
-                             sample_vram(sx + 2, sy),
-                             sample_vram(sx + 1, sy - 2),
-                             sample_vram(sx, sy - 2),
+                             sample_vram_bg(sx + 2, sy - 1, e),
+                             sample_vram_bg(sx + 2, sy, e),
+                             sample_vram_bg(sx + 1, sy - 2, e),
+                             sample_vram_bg(sx, sy - 2, e),
                              cc, da, db, c0, c1v, c2, c3);
       }
     } else {
       if (sub_x == 0) {
         ed = xbr_corner_eval(e, ce, g, d_px, h, a, i,
-                             sample_vram(sx - 2, sy + 1),
-                             sample_vram(sx - 2, sy),
-                             sample_vram(sx - 1, sy + 2),
-                             sample_vram(sx, sy + 2),
+                             sample_vram_bg(sx - 2, sy + 1, e),
+                             sample_vram_bg(sx - 2, sy, e),
+                             sample_vram_bg(sx - 1, sy + 2, e),
+                             sample_vram_bg(sx, sy + 2, e),
                              cc, da, db, c0, c1v, c2, c3);
       } else {
         ed = xbr_corner_eval(e, ce, i, f, h, c, g,
-                             sample_vram(sx + 2, sy + 1),
-                             sample_vram(sx + 2, sy),
-                             sample_vram(sx + 1, sy + 2),
-                             sample_vram(sx, sy + 2),
+                             sample_vram_bg(sx + 2, sy + 1, e),
+                             sample_vram_bg(sx + 2, sy, e),
+                             sample_vram_bg(sx + 1, sy + 2, e),
+                             sample_vram_bg(sx, sy + 2, e),
                              cc, da, db, c0, c1v, c2, c3);
       }
     }

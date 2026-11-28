@@ -19,7 +19,7 @@ class ThreadPool;
 struct GpuVideoInput {
   int src_w = VgaMode13Video::kWidth;
   int src_h = VgaMode13Video::kHeight;
-  UpscaleMode mode = UpscaleMode::Xbr4x;
+  UpscaleMode mode = UpscaleMode::Sharp4x;
   const std::uint8_t* vram = nullptr;            // 320x200
   const std::uint64_t* vram_tile_gen = nullptr;  // kTileCount
   const std::array<std::uint32_t, 256>* palette_argb = nullptr;
@@ -27,6 +27,8 @@ struct GpuVideoInput {
   const std::uint8_t* glyph_tiles = nullptr;      // kTileCount
   const std::uint64_t* glyph_tile_gen = nullptr;  // kTileCount
   std::uint64_t glyph_gen = 0;
+  const std::uint8_t* glyph_mask = nullptr;       // 320x200 per-pixel mask
+  bool glyph_active = false;
 };
 
 struct GpuTextInput {
@@ -51,7 +53,7 @@ class GpuFrameMailbox {
     int src_h = VgaMode13Video::kHeight;
     int out_w = VgaMode13Video::kWidth * 4;
     int out_h = VgaMode13Video::kHeight * 4;
-    UpscaleMode mode = UpscaleMode::Xbr4x;
+    UpscaleMode mode = UpscaleMode::Sharp4x;
     int scale = 4;
 
     std::array<std::uint8_t, VgaMode13Video::kVisibleBytes> vram{};
@@ -60,7 +62,10 @@ class GpuFrameMailbox {
     std::array<std::uint32_t, 256> palette_argb{};
     std::uint64_t palette_gen = 0;
 
+    bool glyph_active = false;
     std::array<std::uint8_t, kTileCount> glyph_tiles{};
+    std::array<std::uint8_t, VgaMode13Video::kVisibleBytes> glyph_mask{};
+    std::array<std::uint64_t, kTileCount> glyph_tile_gen{};
     std::uint64_t glyph_gen = 0;
 
     bool text_active = false;
@@ -102,6 +107,8 @@ class GpuFrameMailbox {
 
  private:
   void copy_vram_tiles(Slot& slot, const std::uint8_t* src_vram);
+  void copy_glyph_mask_tiles(Slot& slot, const std::uint8_t* src_mask,
+                             const std::uint8_t* src_tiles);
   void copy_text_tiles(Slot& slot, const std::uint32_t* src_text);
 
   TripleBufferState<Slot> tb_{};
@@ -109,7 +116,8 @@ class GpuFrameMailbox {
   std::uint64_t gen_ = 0;
   int cur_src_w_ = 0;
   int cur_src_h_ = 0;
-  UpscaleMode cur_mode_ = UpscaleMode::Xbr4x;
+  UpscaleMode cur_mode_ = UpscaleMode::Sharp4x;
+  bool cur_glyph_active_ = false;
   bool cur_text_active_ = false;
   std::uint64_t text_epoch_ = 1;
 
@@ -121,6 +129,7 @@ class GpuFrameMailbox {
 
   std::array<std::uint64_t, kTileCount> master_vram_tile_gen_{};
   std::uint64_t master_palette_gen_ = 0;
+  std::array<std::uint64_t, kTileCount> master_glyph_tile_gen_{};
   std::uint64_t master_glyph_gen_ = 0;
   std::array<std::uint64_t, kTileCount> master_text_tile_gen_{};
   std::array<std::uint64_t, kTileCount> master_compose_tile_gen_{};

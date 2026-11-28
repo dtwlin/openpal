@@ -2,7 +2,7 @@
 
 **Language / 語言:** [English](README.md) | 繁體中文（臺灣）
 
-**OpenPal**（`openpal` — Linux 版為 `pal-linux`、Windows 11 版為 `pal.exe`）是一套以無塵室（Clean-Room）方式全新開發、採開放原始碼（`GPL-2.0-or-later`）授權的原生 `x86_64` Linux 與 Windows 11 執行引擎，專為 1995 年 MS-DOS 繁體中文版《仙劍奇俠傳》（`PAL!.EXE`）打造。本專案無須透過 DOSBox，即可在輕量級多執行緒 C++20 行程中直接執行原版 16 位元 DOS 執行檔，同時結合即時 OpenGL 3.3 Core GPU 著色器（具備多執行緒 CPU／AVX2 自動備援）、銳利 `4x` 高解析度 Big5 繁體中文字型渲染、原生 OPL2 FM 音樂與 Sound Blaster DMA PCM 立體聲音效、獨立存檔隔離，以及啟動階段命令列（CLI）遊戲修改器／作弊功能。
+**OpenPal**（`openpal` — Linux 版為 `pal-linux`、Windows 11 版為 `pal.exe`）是一套以無塵室（Clean-Room）方式全新開發、採開放原始碼（`GPL-2.0-or-later`）授權的原生 `x86_64` Linux 與 Windows 11 執行引擎，專為 1995 年 MS-DOS 繁體中文版《仙劍奇俠傳》（`PAL!.EXE`）打造。本專案無須透過 DOSBox，即可在輕量級多執行緒 C++20 行程中直接執行原版 16 位元 DOS 執行檔，同時結合即時 OpenGL 3.3 Core GPU 著色器（具備多執行緒 CPU／AVX2 自動備援）、預設不經放大濾鏡失真的清晰原版 Big5 繁體中文字型與數字渲染（另提供 `--hd-font`／`--scale-font` 選項）、原生 OPL2 FM 音樂與 Sound Blaster DMA PCM 立體聲音效、獨立存檔隔離，以及啟動階段命令列（CLI）遊戲修改器／作弊功能。
 
 ## 法律聲明與自備遊戲檔案（BYOG）須知
 
@@ -16,9 +16,9 @@
   - 採用 `libx86emu` 16 位元 x86 指令模擬，支援真實模式（Real-Mode）A20 1 MB 記憶體位址迴繞、XMS 3.0（`INT 2Fh` `4300h`／`4310h`）、零複製（Zero-Copy）`x86emu_set_page()` 4 MB LIM EMS 4.0（`INT 67h`）頁框映射，以及完整的 DOS `INT 21h`／BIOS／PIT／PIC／8042／`INT 33h` 虛擬環境，可原生解壓並執行 PKLITE 1.14 + Microsoft EXEPACK 壓縮的 `PAL!.EXE`。
   - 原生 VGA Mode 13h（`0xA0000` `320x200` 256 色線性影格緩衝區）硬體模擬，完整捕捉 6 位元 DAC 調色盤、原子化垂直同步／影格鎖存，並提供 60–144 Hz 平滑畫面淡入淡出。
   - 不分大小寫的虛擬檔案系統（`INT 21h`），並**預設將遊戲存檔（`1.RPG`..`5.RPG`）完全隔離**至 `$XDG_DATA_HOME/pal/saves`（或 `~/.local/share/pal/saves`；Windows 11 為 `%LOCALAPPDATA%\PAL\saves`），確保您的原版 DOS 遊戲資料夾維持 100% 唯讀不變。
-- **即時 OpenGL 3.3 Core GPU 著色器、多執行緒 CPU／AVX2 備援與 `4x` 高解析度 Big5 中文字型**：
-  - 在具備硬體 OpenGL 3.3+ 顯示卡的 Linux 與 Windows 11 電腦上，自動以 GLSL `#version 330 core` 片段著色器（`256x1` `GL_RGBA8UI` 調色盤紋理搭配 `320x200` 索引影格緩衝區）即時執行全部 5 種像素放大演算法（`nearest`、`sharp2x`、`scale2x`、`xbr2x`，以及預設的 `xbr4x` `1280x800`）——執行檔零靜態連結 OpenGL 函式庫（執行期透過 `SDL_GL_GetProcAddress` 動態載入）；若無硬體 GPU 或偵測到軟體光柵化驅動程式（`llvmpipe`、`softpipe`、`swrast`、`lavapipe`、`SVGA3D`、`GDI Generic`、`Microsoft Basic Render Driver`、`WARP`），則自動退回多執行緒 CPU 搭配執行期 AVX2 分派之軟體放大器與 `SDL_Renderer`。
-  - 經反組譯驗證的 `WOR16.FON`／`WOR16.ASC` `4x` Big5 繁體中文字型繪製掛鉤（`PAL!.EXE +0x286D0`），於對話框、選單與狀態畫面即時疊加銳利平滑的 `4x` 中文字體，精確還原原版 0–5 號字體樣式（包含金屬垂直漸層色彩與無殘影陰影）。隨時可透過 `--no-hd-font` 切回經典 `1x` 點陣字體。
+- **即時 OpenGL 3.3 Core GPU 著色器、多執行緒 CPU／AVX2 備援與不放大清晰原版 Big5 中文字型**：
+  - 在具備硬體 OpenGL 3.3+ 顯示卡的 Linux 與 Windows 11 電腦上，自動以 GLSL `#version 330 core` 片段著色器（`256x1` `GL_RGBA8UI` 調色盤紋理搭配 `320x200` 索引影格緩衝區）即時執行全部 6 種像素放大演算法（`nearest`、`sharp2x`、預設的 `sharp4x` `1280x800`、`scale2x`、`xbr2x` 與 `xbr4x`）——執行檔零靜態連結 OpenGL 函式庫（執行期透過 `SDL_GL_GetProcAddress` 動態載入）；若無硬體 GPU 或偵測到軟體光柵化驅動程式（`llvmpipe`、`softpipe`、`swrast`、`lavapipe`、`SVGA3D`、`GDI Generic`、`Microsoft Basic Render Driver`、`WARP`），則自動退回多執行緒 CPU 搭配執行期 AVX2 分派之軟體放大器與 `SDL_Renderer`。
+  - 經反組譯驗證的 `WOR16.FON`／`WOR16.ASC` Big5 字型、離屏選單複製與 RLE 介面數字掛鉤會以逐像素遮罩追蹤所有 `1x` 文字與數字像素，讓預設的 `--no-scale-font` 模式完整保留原版點陣中文字體（含對話、仙術選單、灰階停用項目與金錢／體力／真氣數字）銳利清晰而不受 xBR／Scale2x 濾鏡扭曲，同時背景美術仍能無縫平滑放大。若想讓 `--scale` 演算法一併放大字型可加上 `--scale-font`，或使用 `--hd-font` 啟用 `4x` EPX／反鋸齒高解析度字型疊層。
   - 預設採用經典 `4:3` CRT 畫面比例（預設 `--window-scale 4` 為 `1280x960`），遊戲中按 `F7` 可隨時在 `4:3` CRT 與 `16:10` 正方像素之間切換。
 - **原生 OPL2 FM 音樂 + Sound Blaster 2.0/Pro 立體聲音效**：
   - 取樣精確的 `44.1 kHz` 立體聲混音器，原生整合 `DBOPL` YM3812 OPL2 FM 合成器（完整播放 `MUS.MKF` 內 86 首 RIX 配樂，無須任何 `.sf2` 音色庫）、Sound Blaster 2.0/Pro 8 位元 DMA PCM（播放 `VOC.MKF` 內 211 組音效並觸發 IRQ 7）以及 PC Speaker，並支援 `--music-vol` 與 `--sfx-vol` 獨立音量調整。
@@ -226,7 +226,7 @@ ctest --test-dir build-tsan --output-on-failure
 | **SDL2 遊戲手把** | 十字鍵／左類比搖桿移動、`A`／`Start` 確認（`Space`／`Enter`）、`B` 選單／取消（`Esc`）、`X`/`Y`/`LB`/`RB` 戰鬥快捷鍵（`R`/`E`/`A`/`F`）、`Back` 切換遊戲速度 |
 | **`F4`** | 循環切換遊戲速度（`1x`／`2x`／`4x`；OPL2 背景音樂維持 `1.0x` 原速） |
 | **按住 `Tab`** | 按住期間啟動 `16x` 極速快轉（Turbo） |
-| **`F5`** | 循環切換即時畫面放大演算法（`nearest` → `sharp2x` → `scale2x` → `xbr2x` → `xbr4x`） |
+| **`F5`** | 循環切換即時畫面放大演算法（`nearest` → `sharp2x` → `sharp4x` → `scale2x` → `xbr2x` → `xbr4x`） |
 | **`F7`** | 切換顯示比例（`4:3` CRT ↔ `16:10` 正方像素） |
 | **`F11`／`Alt+Enter`** | 切換無邊框桌面全螢幕／視窗模式 |
 
@@ -239,9 +239,12 @@ ctest --test-dir build-tsan --output-on-failure
 - `--load-save <PATH|N>`：將任意 `.rpg` 存檔（或輸入數字 `0..48` 對應 `SAVES/<N>.rpg` 章節書籤）載入至 `--save-dir` 作為虛擬 `1.RPG`，進入標題畫面即可直接讀取「舊的回憶」。
 - `--exe <NAME>`：指定要執行的 DOS 執行檔名稱（預設為 `PAL!.EXE`）。
 - `--skip-intro`：略過片頭開場動畫，直接進入標題選單。
-- `--scale <nearest|sharp2x|scale2x|xbr2x|xbr4x>`：設定初始像素放大演算法（預設為 `xbr4x`）。
+- `--scale <nearest|sharp2x|sharp4x|scale2x|xbr2x|xbr4x>`：設定初始像素放大演算法（預設為 `sharp4x`）。
 - `--aspect <4:3|16:10>`：設定顯示畫面比例（預設為 `4:3` CRT）。
-- `--no-hd-font`：停用 `4x` `WOR16.FON`／`WOR16.ASC` 高解析度 Big5 中文字型掛鉤，改用原版 `1x` 點陣字。
+- `--no-scale-font`：保持 Big5 中文字型與介面數字以原版 `1x` 銳利點陣呈現而不套用像素放大濾鏡，僅放大背景與場景美術（**預設值**）。
+- `--scale-font`：允許目前的 `--scale` 放大演算法一併處理字型與數字像素。
+- `--hd-font`：啟用 `4x` EPX／反鋸齒 `WOR16.FON`／`WOR16.ASC` 高解析度 Big5 中文字型疊層。
+- `--no-hd-font`：`--no-scale-font` 的向下相容別名。
 - `--window-scale <1..8>`：設定初始視窗縮放倍率（預設為 `4`，對應 `1280x960` `4:3`）。
 - `--speed <1|2|4>`：設定初始遊戲速度倍率（預設為 `1`）。
 - `--music-vol <0..100>`：設定 OPL2 RIX 背景音樂音量百分比（預設為 `100`）。
