@@ -1,0 +1,17 @@
+# ThreadSanitizer suppressions for third-party libraries (not OpenPal code).
+# Strictly limited to `deadlock:` (lock-order-inversion) — never `race:` — so
+# data races in OpenPal's own code cannot be masked.
+#
+# 1. libdbus takes its internal locks in different orders during SDL video
+#    init/quit (SDL_DBus_Init / SDL_DBus_Quit -> dbus_connection_close).
+#    Distro libdbus-1.so.3 is stripped (`<null>` internal frames verified via
+#    TSAN_OPTIONS=second_deadlock_stack=1), and OpenPal never calls libdbus.
+deadlock:libdbus-1.so
+# 2. Debian's sdl2-compat delegates to libSDL3.so.0, whose internal mutexes
+#    trigger a single-threaded lock-order-inversion report during SDL_Init /
+#    audio teardown. Verified via TSAN_OPTIONS=second_deadlock_stack=1 that
+#    distro libSDL3.so.0 is stripped (`<null>` frames with omitted frame
+#    pointers, no symbolicated SDL_* frames on stack), so module-level scoping
+#    is the narrowest possible suppression. OpenPal's `sdl_audio_callback` is
+#    lock-free (SPSC ring) and acquires no OpenPal mutexes inside SDL.
+deadlock:libSDL3.so

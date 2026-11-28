@@ -1,0 +1,2793 @@
+#include <SDL2/SDL.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <unordered_set>
+#include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "audio.h"
+#include "cheats.h"
+#include "dos/dos_kernel.h"
+#include "dos/embedded_vfs.h"
+#include "dos/ems.h"
+#include "dos/keyboard.h"
+#include "dos/mouse.h"
+#include "dos/vfs.h"
+#include "dos/xms.h"
+#include "emu_session.h"
+#include "frame_mailbox.h"
+#include "frame_profiler.h"
+#include "game_manifest.h"
+#include "glyph_layer.h"
+#include "gpu/gl_loader.h"
+#include "gpu/gl_renderer.h"
+#include "gpu/gl_shaders.h"
+#include "gpu/gpu_frame_mailbox.h"
+#include "host_channel.h"
+#include "machine.h"
+#include "present_tracker.h"
+#include "render_policy.h"
+#include "runtime_cli.h"
+#include "sdl_host.h"
+#include "upscaler.h"
+#include "util/png_io.h"
+#include "util/string_util.h"
+#include "util/thread_pool.h"
+#include "util/win32_platform.h"
+#include "video.h"
+
+namespace {
+
+int* g_ext_passed = nullptr;
+int* g_ext_failures = nullptr;
+
+#define EXT_TRUE(cond)                                                        \
+  do {                                                                        \
+    if (!(cond)) {                                                            \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " EXT_TRUE("   \
+                << #cond << ")\n";                                            \
+      ++(*g_ext_failures);                                                    \
+    } else {                                                                  \
+      ++(*g_ext_passed);                                                      \
+    }                                                                         \
+  } while (0)
+
+template <typename T>
+void ext_print_val(std::ostream& os, const T& v) {
+  if constexpr (std::is_enum_v<T>) {
+    os << static_cast<std::underlying_type_t<T>>(v);
+  } else {
+    os << v;
+  }
+}
+
+#define EXT_EQ(a, b)                                                          \
+  do {                                                                        \
+    const auto _va = (a);                                                     \
+    const auto _vb = (b);                                                     \
+    if (!(_va == _vb)) {                                                      \
+      std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " EXT_EQ("     \
+                << #a << ", " << #b << ") got ";                              \
+      ext_print_val(std::cerr, _va);                                          \
+      std::cerr << " vs ";                                                    \
+      ext_print_val(std::cerr, _vb);                                          \
+      std::cerr << "\n";                                                      \
+      ++(*g_ext_failures);                                                    \
+    } else {                                                                  \
+      ++(*g_ext_passed);                                                      \
+    }                                                                         \
+  } while (0)
+
+unsigned long ext_current_pid() noexcept {
+#ifdef _WIN32
+  return static_cast<unsigned long>(_getpid());
+#else
+  return static_cast<unsigned long>(getpid());
+#endif
+}
+
+struct ExtTempDir {
+  std::filesystem::path path;
+  explicit ExtTempDir(const char* prefix) {
+    static std::atomic<int> counter{0};
+    const auto tmp_root = std::filesystem::temp_directory_path();
+    const unsigned long pid = ext_current_pid();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+      const auto tick = static_cast<unsigned long long>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+      auto cand = tmp_root / (std::string(prefix) + "_" + std::to_string(pid) +
+                              "_" + std::to_string(tick) + "_" +
+                              std::to_string(counter.fetch_add(1)));
+      std::error_code ec;
+      if (std::filesystem::create_directory(cand, ec) && !ec) {
+        path = std::move(cand);
+        return;
+      }
+    }
+    throw std::runtime_error("Failed to create unique ExtTempDir");
+  }
+  ~ExtTempDir() {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  }
+};
+
+void ext_write_bytes(const std::filesystem::path& p,
+                     const std::vector<std::uint8_t>& data) {
+  std::filesystem::create_directories(p.parent_path());
+  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+  if (!data.empty()) {
+    ofs.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+  }
+  ofs.flush();
+  EXT_TRUE(ofs.good());
+}
+
+void ext_write_le16(std::uint8_t* p, std::uint16_t v) {
+  p[0] = static_cast<std::uint8_t>(v & 0xFFu);
+  p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+}
+
+std::uint16_t ext_read_le16(const std::uint8_t* p) {
+  return static_cast<std::uint16_t>(p[0]) |
+         (static_cast<std::uint16_t>(p[1]) << 8);
+}
+
+void ext_write_le32(std::uint8_t* p, std::uint32_t v) {
+  ext_write_le16(p, static_cast<std::uint16_t>(v & 0xFFFFu));
+  ext_write_le16(p + 2, static_cast<std::uint16_t>((v >> 16) & 0xFFFFu));
+}
+
+std::uint32_t ext_read_le32(const std::uint8_t* p) {
+  return static_cast<std::uint32_t>(ext_read_le16(p)) |
+         (static_cast<std::uint32_t>(ext_read_le16(p + 2)) << 16);
+}
+
+void write_guest_str(std::uint8_t* ram, std::uint16_t seg, std::uint16_t off,
+                     std::string_view s) {
+  const std::uint32_t lin = (static_cast<std::uint32_t>(seg) << 4) + off;
+  std::memcpy(ram + lin, s.data(), s.size());
+  ram[lin + s.size()] = 0u;
+}
+
+// Builds a minimal valid DOS MZ executable with optional relocation entry.
+std::vector<std::uint8_t> build_synthetic_mz_exe(
+    const std::vector<std::uint8_t>& code, bool with_reloc,
+    std::uint16_t reloc_off = 0u, bool corrupt_reloc = false) {
+  std::vector<std::uint8_t> exe(0x200u + code.size(), 0u);
+  exe[0] = 'M';
+  exe[1] = 'Z';
+  const std::size_t total = exe.size();
+  const auto pages = static_cast<std::uint16_t>((total + 511u) / 512u);
+  const auto rem = static_cast<std::uint16_t>(total % 512u);
+  ext_write_le16(exe.data() + 0x02u, rem);
+  ext_write_le16(exe.data() + 0x04u, pages);
+  ext_write_le16(exe.data() + 0x06u, with_reloc ? 1u : 0u);  // e_crlc
+  ext_write_le16(exe.data() + 0x08u, 0x0020u);               // e_cparhdr = 512B
+  ext_write_le16(exe.data() + 0x0Au, 0x0040u);               // e_minalloc
+  ext_write_le16(exe.data() + 0x0Cu, 0x0100u);               // e_maxalloc
+  ext_write_le16(exe.data() + 0x0Eu, 0x0020u);               // e_ss
+  ext_write_le16(exe.data() + 0x10u, 0x0200u);               // e_sp
+  ext_write_le16(exe.data() + 0x14u, 0x0000u);               // e_ip
+  ext_write_le16(exe.data() + 0x16u, 0x0000u);               // e_cs
+  ext_write_le16(exe.data() + 0x18u, 0x0040u);               // e_lfarlc
+  if (with_reloc) {
+    ext_write_le16(exe.data() + 0x40u, reloc_off);
+    ext_write_le16(exe.data() + 0x42u, corrupt_reloc ? 0x9000u : 0x0000u);
+  }
+  std::memcpy(exe.data() + 0x200u, code.data(), code.size());
+  return exe;
+}
+
+// ============================================================================
+// 1. Exhaustive DosKernel INT 21h / INT 20h / INT 16h / MCB / MZ EXEC tests
+// ============================================================================
+void test_dos_kernel_comprehensive() {
+  using namespace pal;
+
+  ExtTempDir td("pal_dos_cov");
+  const auto gdir = td.path / "game";
+  const auto sdir = td.path / "save";
+  std::filesystem::create_directories(gdir);
+  std::filesystem::create_directories(sdir);
+  ext_write_bytes(gdir / "ALPHA.DAT", {'A', 'L', 'P', 'H', 'A', '1', '2', '3'});
+  ext_write_bytes(gdir / "BETA.DAT", {'B', 'E', 'T', 'A'});
+
+  // Build an embedded VFS with two files (one regular, one .RPG)
+  std::vector<EmbeddedRawFile> emb_files = {
+      {"EMB.DAT", {'E', 'M', 'B', 'E', 'D'}},
+      {"9.RPG", {'S', 'A', 'V', 'E'}},
+  };
+  std::string err;
+  auto evfs = EmbeddedGameVfs::from_raw_files(emb_files, &err);
+  EXT_TRUE(evfs != nullptr);
+
+  // Child COM (returns via INT 20h), Child TSR (returns via AH=31h), Child MZ
+  // EXE (with relocation and returns via AH=4Ch with code 0x37).
+  const std::vector<std::uint8_t> child_com = {0xCDu, 0x20u};
+  ext_write_bytes(gdir / "CHILD.COM", child_com);
+
+  const std::vector<std::uint8_t> tsr_com = {
+      0xBAu, 0x20u, 0x00u,  // mov dx, 0x20 paras
+      0xB8u, 0x05u, 0x31u,  // mov ax, 3105h (TSR)
+      0xCDu, 0x21u,
+  };
+  ext_write_bytes(gdir / "TSR.COM", tsr_com);
+
+  // Verify MZ relocation fixup actually patched word at +1 to match CS (load_seg):
+  // returns exit code 0x37 on match, 0x99 on mismatch!
+  const std::vector<std::uint8_t> mz_code = {
+      0xB8u, 0x00u, 0x00u,  // mov ax, <relocated seg> (reloc at +1 -> load_seg)
+      0x8Cu, 0xCBu,         // mov bx, cs
+      0x39u, 0xD8u,         // cmp ax, bx
+      0x75u, 0x05u,         // jne fail (+5)
+      0xB8u, 0x37u, 0x4Cu,  // mov ax, 4C37h
+      0xCDu, 0x21u,         // int 21h
+      0xB8u, 0x99u, 0x4Cu,  // fail: mov ax, 4C99h
+      0xCDu, 0x21u,         // int 21h
+  };
+  ext_write_bytes(gdir / "CHILD.EXE",
+                  build_synthetic_mz_exe(mz_code, true, 1u, false));
+  ext_write_bytes(gdir / "BADREL.EXE",
+                  build_synthetic_mz_exe(mz_code, true, 1u, true));
+  ext_write_bytes(gdir / "SHORT.EXE", {'M', 'Z', 1, 2});
+  ext_write_bytes(gdir / "EMPTY.EXE", {});
+  {
+    // Malformed MZ variants: e_cp == 0, hdr_bytes >= size, huge COM > 0xFE00
+    std::vector<std::uint8_t> zcp(64, 0);
+    zcp[0] = 'M'; zcp[1] = 'Z';
+    ext_write_le16(zcp.data() + 4, 0u);  // e_cp == 0
+    ext_write_bytes(gdir / "ZCP.EXE", zcp);
+    std::vector<std::uint8_t> bighdr(64, 0);
+    bighdr[0] = 'Z'; bighdr[1] = 'M';    // ZM magic
+    ext_write_le16(bighdr.data() + 4, 1u);
+    ext_write_le16(bighdr.data() + 8, 100u);  // hdr_bytes = 1600 >= 64
+    ext_write_bytes(gdir / "BIGHDR.EXE", bighdr);
+    std::vector<std::uint8_t> bigcom(0xFE10u, 0x90u);
+    ext_write_bytes(gdir / "BIG.COM", bigcom);
+  }
+
+  // Root COM program that stays alive while we call INT 21h / INT 16h directly
+  const std::vector<std::uint8_t> root_com = {0x90u, 0xEBu, 0xFEu};
+  ext_write_bytes(gdir / "ROOT.COM", root_com);
+
+  MachineConfig cfg;
+  cfg.game_dir = gdir;
+  cfg.save_dir = sdir;
+  cfg.embedded_vfs = evfs;
+  cfg.deterministic = true;
+  X86Machine m(cfg);
+  EXT_TRUE(m.boot("ROOT.COM", "arg1"));
+  auto* e = m.emu();
+  auto* ram = m.guest_ram();
+  auto& dos = m.dos();
+  EXT_TRUE(dos.root_psp() != 0u);
+  EXT_EQ(dos.root_exe_upper(), "ROOT.COM");
+
+  // Shrink root PSP via INT 21h AH=4Ah so plenty of free MCB space exists
+  x86emu_set_seg_register(e, e->x86.R_ES_SEL, dos.current_psp());
+  e->x86.R_AX = 0x4A00u;
+  e->x86.R_BX = 0x0400u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+
+  // Allocation strategies: FirstFit (0), BestFit (1), LastFit (2) + UMB link
+  e->x86.R_AX = 0x5801u;
+  e->x86.R_BX = 0x0002u;  // LastFit
+  dos.handle_int21(e);
+  EXT_EQ(dos.allocation_strategy(), 2u);
+  e->x86.R_AX = 0x5800u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 2u);
+  e->x86.R_AX = 0x5803u;
+  e->x86.R_BX = 1u;
+  dos.handle_int21(e);
+  e->x86.R_AX = 0x5802u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 1u);
+  e->x86.R_AX = 0x5899u;  // Invalid subfunction
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  // Allocate with LastFit, then BestFit with holes, then OOM & invalid free/resize
+  e->x86.R_AH = 0x48u;
+  e->x86.R_BX = 0x0040u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  const std::uint16_t last_seg = e->x86.R_AX;
+
+  e->x86.R_AX = 0x5801u;
+  e->x86.R_BX = 0x0000u;  // FirstFit
+  dos.handle_int21(e);
+  auto s1 = dos.mcb_alloc(0x0080u, dos.current_psp());
+  auto s2 = dos.mcb_alloc(0x0020u, dos.current_psp());
+  auto s3 = dos.mcb_alloc(0x0030u, dos.current_psp());
+  auto s4 = dos.mcb_alloc(0x0020u, dos.current_psp());
+  EXT_TRUE(s1 && s2 && s3 && s4);
+  EXT_TRUE(dos.mcb_free(*s1));
+  EXT_TRUE(dos.mcb_free(*s3));  // Smaller hole (0x30) vs larger hole (0x80)
+  e->x86.R_AX = 0x5801u;
+  e->x86.R_BX = 0x0001u;  // BestFit should pick 0x30 hole!
+  dos.handle_int21(e);
+  auto s_best = dos.mcb_alloc(0x0028u, dos.current_psp());
+  EXT_TRUE(s_best.has_value());
+  EXT_EQ(*s_best, *s3);
+
+  // OOM alloc via INT 21h AH=48h
+  e->x86.R_AH = 0x48u;
+  e->x86.R_BX = 0xFFFFu;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  EXT_EQ(e->x86.R_AX, 8u);
+
+  // Invalid free / resize via INT 21h AH=49h / 4Ah
+  x86emu_set_seg_register(e, e->x86.R_ES_SEL, 0x0010u);
+  e->x86.R_AH = 0x49u;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  e->x86.R_AH = 0x4Au;
+  e->x86.R_BX = 0x0010u;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  // Grow failure on blocked MCB (*s2 is followed by allocated *s_best)
+  x86emu_set_seg_register(e, e->x86.R_ES_SEL, *s2);
+  e->x86.R_AH = 0x4Au;
+  e->x86.R_BX = 0x0200u;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  // Free all temp blocks and reset FirstFit
+  EXT_TRUE(dos.mcb_free(last_seg));
+  EXT_TRUE(dos.mcb_free(*s2));
+  EXT_TRUE(dos.mcb_free(*s_best));
+  EXT_TRUE(dos.mcb_free(*s4));
+  e->x86.R_AX = 0x5801u;
+  e->x86.R_BX = 0x0000u;
+  dos.handle_int21(e);
+
+  // Console I/O (AH=01,02,06,07,08,09,0A,0B,0C) & INT 16h (00,01,02,03,05,10,11,12)
+  dos.clear_keys();
+  bool was_poll = false;
+  e->x86.R_IP = 0x0200u;
+  e->x86.R_AH = 0x00u;
+  dos.handle_int16(e, was_poll);
+  EXT_TRUE(was_poll);
+  EXT_EQ(e->x86.R_IP, 0x01FEu);  // Rewound 2 bytes when empty
+
+  e->x86.R_AH = 0x01u;
+  dos.handle_int16(e, was_poll);
+  EXT_TRUE(was_poll && (e->x86.R_EFLG & FB_ZF) != 0u);
+
+  // Stuff key via INT 16h AH=05h, peek via AH=11h, pop via AH=10h
+  e->x86.R_AH = 0x05u;
+  e->x86.R_CL = 'Z';
+  e->x86.R_CH = 0x2Cu;
+  dos.handle_int16(e, was_poll);
+  EXT_EQ(e->x86.R_AL, 0u);
+  e->x86.R_AH = 0x11u;
+  dos.handle_int16(e, was_poll);
+  EXT_EQ(e->x86.R_EFLG & FB_ZF, 0u);
+  EXT_EQ(e->x86.R_AL, 'Z');
+  e->x86.R_AH = 0x10u;
+  dos.handle_int16(e, was_poll);
+  EXT_EQ(e->x86.R_AL, 'Z');
+  EXT_EQ(e->x86.R_AH, 0x2Cu);
+
+  // Shift flags & typematic & unknown INT 16h
+  dos.set_shift_flags(0x03u);
+  e->x86.R_AH = 0x02u;
+  dos.handle_int16(e, was_poll);
+  EXT_EQ(e->x86.R_AL, 0x03u);
+  e->x86.R_AH = 0x12u;
+  dos.handle_int16(e, was_poll);
+  EXT_EQ(e->x86.R_AL, 0x03u);
+  e->x86.R_AH = 0x03u;
+  dos.handle_int16(e, was_poll);
+  e->x86.R_AH = 0x77u;
+  dos.handle_int16(e, was_poll);
+
+  // Bad BDA head recovery + ring wraparound
+  ext_write_le16(ram + 0x041Au, 0x001Fu);  // misaligned odd head
+  ext_write_le16(ram + 0x041Cu, 0x001Fu);
+  dos.push_key('A', 0x1Eu);
+  EXT_TRUE(dos.bda_has_key());
+  ext_write_le16(ram + 0x041Au, 0x003Cu);  // tail end of BDA buffer -> wrap!
+  ext_write_le16(ram + 0x041Cu, 0x003Cu);
+  dos.push_key('B', 0x30u);
+  EXT_EQ(ext_read_le16(ram + 0x041Cu), 0x001Eu);
+
+  // INT 21h console I/O empty and populated
+  dos.clear_keys();
+  e->x86.R_IP = 0x0200u;
+  e->x86.R_AH = 0x01u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_IP, 0x01FEu);
+  e->x86.R_AH = 0x0Bu;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 0x00u);
+  e->x86.R_AH = 0x06u;
+  e->x86.R_DL = 0xFFu;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_ZF) != 0u);
+  e->x86.R_AH = 0x06u;
+  e->x86.R_DL = 'X';
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 'X');
+  e->x86.R_AH = 0x02u;
+  e->x86.R_DL = 'Y';
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 'Y');
+  e->x86.R_AH = 0x09u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, '$');
+
+  dos.push_key('Q', 0x10u);
+  dos.push_key('W', 0x11u);
+  e->x86.R_AH = 0x0Bu;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 0xFFu);
+  e->x86.R_AH = 0x07u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 'Q');
+  e->x86.R_AH = 0x06u;
+  e->x86.R_DL = 0xFFu;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 'W');
+
+  // Buffered input AH=0Ah (empty, zero max_chars, backspace + enter)
+  const std::uint16_t scratch_seg = 0x3000u;
+  x86emu_set_seg_register(e, e->x86.R_DS_SEL, scratch_seg);
+  e->x86.R_DX = 0x0000u;
+  ram[(scratch_seg << 4) + 0] = 0u;
+  e->x86.R_AH = 0x0Au;
+  dos.handle_int21(e);
+
+  ram[(scratch_seg << 4) + 0] = 8u;
+  e->x86.R_IP = 0x0200u;
+  e->x86.R_AH = 0x0Au;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_IP, 0x01FEu);
+
+  dos.push_key('H', 0x23u);
+  dos.push_key('X', 0x2Du);
+  dos.push_key(0x08u, 0x0Eu);  // Backspace removes 'X'
+  dos.push_key('I', 0x17u);
+  dos.push_key('\r', 0x1Cu);
+  e->x86.R_AH = 0x0Au;
+  dos.handle_int21(e);
+  EXT_EQ(ram[(scratch_seg << 4) + 1], 2u);
+  EXT_EQ(ram[(scratch_seg << 4) + 2], 'H');
+  EXT_EQ(ram[(scratch_seg << 4) + 3], 'I');
+  EXT_EQ(ram[(scratch_seg << 4) + 4], 0x0Du);
+
+  // AH=0Ch flush + subfunction 06h
+  dos.push_key('K', 0x25u);
+  e->x86.R_AX = 0x0C06u;
+  e->x86.R_DL = 0xFFu;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_ZF) != 0u);
+
+  // Misc INT 21h functions
+  e->x86.R_AH = 0x0Du; dos.handle_int21(e);
+  e->x86.R_AH = 0x0Eu; e->x86.R_DL = 2u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 26u);
+  e->x86.R_AH = 0x19u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 2u);
+  x86emu_set_seg_register(e, e->x86.R_DS_SEL, 0x3100u);
+  e->x86.R_DX = 0x0080u;
+  e->x86.R_AH = 0x1Au; dos.handle_int21(e);
+  e->x86.R_AH = 0x2Fu; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_ES, 0x3100u);
+  EXT_EQ(e->x86.R_BX, 0x0080u);
+  e->x86.R_AX = 0x2560u; e->x86.R_DX = 0x1234u; dos.handle_int21(e);
+  e->x86.R_AX = 0x3560u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_ES, 0x3100u);
+  EXT_EQ(e->x86.R_BX, 0x1234u);
+  e->x86.R_AH = 0x2Au; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_CX, 1995u);
+  e->x86.R_AH = 0x2Cu; dos.handle_int21(e);
+  dos.set_deterministic_clock(false);
+  e->x86.R_AH = 0x2Cu; dos.handle_int21(e);
+  dos.set_deterministic_clock(true);
+  e->x86.R_AH = 0x30u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 5u);
+  e->x86.R_AX = 0x3300u; dos.handle_int21(e);
+  e->x86.R_AX = 0x3306u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_BL, 5u);
+  e->x86.R_AH = 0x36u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_CX, 512u);
+  x86emu_set_seg_register(e, e->x86.R_DS_SEL, scratch_seg);
+  e->x86.R_DX = 0x0100u;
+  e->x86.R_AX = 0x3800u; dos.handle_int21(e);
+  e->x86.R_AX = 0x38FFu; dos.handle_int21(e);
+  e->x86.R_AH = 0x3Bu; dos.handle_int21(e);
+  e->x86.R_SI = 0x0140u; e->x86.R_AH = 0x47u; dos.handle_int21(e);
+  EXT_EQ(ram[(scratch_seg << 4) + 0x0140u], 0u);
+  const std::uint16_t saved_psp = dos.current_psp();
+  e->x86.R_AH = 0x50u; e->x86.R_BX = saved_psp; dos.handle_int21(e);
+  e->x86.R_AH = 0x51u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_BX, saved_psp);
+  e->x86.R_AH = 0x62u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_BX, saved_psp);
+  e->x86.R_AX = 0x5700u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_DX, 0x1EEBu);
+  e->x86.R_AX = 0x5701u; dos.handle_int21(e);
+  e->x86.R_AH = 0x67u; dos.handle_int21(e);
+  e->x86.R_AH = 0x99u; dos.handle_int21(e);  // default
+
+  // Device opens (COM1 rejected, EMMXXXX0, NUL), IOCTL, read/write/seek/close
+  auto open_str = [&](std::uint8_t ah, std::uint8_t al, std::string_view name) {
+    write_guest_str(ram, scratch_seg, 0x0200u, name);
+    x86emu_set_seg_register(e, e->x86.R_DS_SEL, scratch_seg);
+    e->x86.R_DX = 0x0200u;
+    e->x86.R_AH = ah;
+    e->x86.R_AL = al;
+    e->x86.R_CX = 0u;
+    dos.handle_int21(e);
+  };
+
+  open_str(0x3Du, 0x00u, "COM1");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  open_str(0x3Du, 0x00u, "EMMXXXX0");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  const std::uint16_t h_emm = e->x86.R_AX;
+  e->x86.R_BX = h_emm; e->x86.R_AX = 0x4400u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_DX, 0x0080u);
+  e->x86.R_BX = h_emm; e->x86.R_AH = 0x3Eu; dos.handle_int21(e);
+
+  open_str(0x3Du, 0x02u, "NUL");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  const std::uint16_t h_nul = e->x86.R_AX;
+  e->x86.R_BX = h_nul; e->x86.R_CX = 4u; e->x86.R_DX = 0x0300u;
+  e->x86.R_AH = 0x3Fu; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 0u);
+  e->x86.R_AH = 0x40u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 4u);
+  e->x86.R_AX = 0x4200u; e->x86.R_CX = 0u; e->x86.R_DX = 0u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 0u);
+  e->x86.R_AH = 0x3Eu; dos.handle_int21(e);
+
+  // Memory override file: open, read, seek (0/1/2/invalid), IOCTL 06h, unlink
+  m.vfs().set_memory_override("MEM.DAT", {'M', 'E', 'M', '1', '2'});
+  open_str(0x3Du, 0x00u, "MEM.DAT");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  const std::uint16_t h_mem = e->x86.R_AX;
+  e->x86.R_BX = h_mem; e->x86.R_AX = 0x4406u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 0xFFu);
+  e->x86.R_BX = h_mem; e->x86.R_CX = 2u; e->x86.R_DX = 0x0300u;
+  e->x86.R_AH = 0x3Fu; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 2u);
+  e->x86.R_BX = h_mem; e->x86.R_CX = 2u; e->x86.R_AH = 0x40u;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);  // RO write -> error 5
+  // Seek beg/cur/end/bad
+  e->x86.R_BX = h_mem; e->x86.R_CX = 0u; e->x86.R_DX = 1u;
+  e->x86.R_AX = 0x4201u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 3u);
+  e->x86.R_CX = 0u; e->x86.R_DX = 0u;
+  e->x86.R_AX = 0x4202u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 5u);
+  e->x86.R_AX = 0x4406u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AL, 0x00u);  // At EOF
+  e->x86.R_AX = 0x4200u; e->x86.R_DX = 0u; dos.handle_int21(e);
+  e->x86.R_AX = 0x4203u; dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  e->x86.R_AH = 0x3Eu; dos.handle_int21(e);
+
+  // Unlink memory override + attr check
+  open_str(0x43u, 0x00u, "MEM.DAT");
+  EXT_EQ(e->x86.R_CX, 0x0020u);
+  open_str(0x41u, 0x00u, "MEM.DAT");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+
+  // Embedded file open, RO fallback, attributes (AL=00 & AL=01 error)
+  open_str(0x3Du, 0x00u, "EMB.DAT");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  const std::uint16_t h_emb = e->x86.R_AX;
+  e->x86.R_BX = h_emb; e->x86.R_AH = 0x3Eu; dos.handle_int21(e);
+  open_str(0x43u, 0x00u, "EMB.DAT");
+  EXT_EQ(e->x86.R_CX, 0x0001u);
+  open_str(0x43u, 0x00u, "9.RPG");
+  EXT_EQ(e->x86.R_CX, 0x0020u);
+  open_str(0x43u, 0x01u, "EMB.DAT");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  open_str(0x43u, 0x00u, "MISSING.BIN");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  // Disk file: create, write, write->read switch, read->write switch, seek
+  // beg/cur/end, zero-byte truncate, flush (68h/6Ah), IOCTL (00/06/07/08/09),
+  // rename (56h), unlink (41h) with open handle auto-close!
+  open_str(0x3Cu, 0x00u, "WORK.SAV");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  const std::uint16_t h_disk = e->x86.R_AX;
+  write_guest_str(ram, scratch_seg, 0x0300u, "ABCDEFGH");
+  e->x86.R_BX = h_disk; e->x86.R_CX = 8u; e->x86.R_DX = 0x0300u;
+  e->x86.R_AH = 0x40u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 8u);
+  // Immediately SEEK_CUR +0 right after write must report 8 (tellp() sync regression)
+  e->x86.R_AX = 0x4201u; e->x86.R_CX = 0u; e->x86.R_DX = 0u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  EXT_EQ(e->x86.R_AX, 8u);
+  EXT_EQ(e->x86.R_DX, 0u);
+  // Negative seek before start of file -> CF=1, AX=25; invalid AL=03 -> CF=1
+  e->x86.R_AX = 0x4201u; e->x86.R_CX = 0xFFFFu; e->x86.R_DX = 0xFFE0u;  // -32
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  EXT_EQ(e->x86.R_AX, 25u);
+  e->x86.R_AX = 0x4203u; e->x86.R_CX = 0u; e->x86.R_DX = 0u;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  // Seek to 2, read 2 (write -> read), then write 2 (read -> write)
+  e->x86.R_AX = 0x4200u; e->x86.R_CX = 0u; e->x86.R_DX = 2u;
+  dos.handle_int21(e);
+  e->x86.R_CX = 2u; e->x86.R_DX = 0x0320u; e->x86.R_AH = 0x3Fu;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 2u);
+  e->x86.R_CX = 2u; e->x86.R_DX = 0x0300u; e->x86.R_AH = 0x40u;
+  dos.handle_int21(e);
+  // Direct write -> read switch without seek
+  e->x86.R_CX = 2u; e->x86.R_DX = 0x0320u; e->x86.R_AH = 0x3Fu;
+  dos.handle_int21(e);
+  // Seek cur & end
+  e->x86.R_AX = 0x4201u; e->x86.R_CX = 0u; e->x86.R_DX = 0u; dos.handle_int21(e);
+  e->x86.R_AX = 0x4202u; e->x86.R_CX = 0u; e->x86.R_DX = 0u; dos.handle_int21(e);
+  // Seek to 4 and zero-byte truncate (CX=0)
+  e->x86.R_AX = 0x4200u; e->x86.R_CX = 0u; e->x86.R_DX = 4u; dos.handle_int21(e);
+  e->x86.R_CX = 0u; e->x86.R_AH = 0x40u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 0u);
+  // Flush 68h & 6Ah + IOCTLs
+  e->x86.R_AH = 0x68u; dos.handle_int21(e);
+  e->x86.R_AH = 0x6Au; dos.handle_int21(e);
+  e->x86.R_AX = 0x4400u; dos.handle_int21(e);
+  EXT_EQ(e->x86.R_DX, 0x0002u);
+  e->x86.R_AX = 0x4406u; dos.handle_int21(e);
+  e->x86.R_AX = 0x4407u; dos.handle_int21(e);
+  e->x86.R_AX = 0x4408u; dos.handle_int21(e);
+  e->x86.R_AX = 0x4409u; dos.handle_int21(e);
+
+  // Bad handle error checks (3E/3F/40/42/44/68)
+  e->x86.R_BX = 99u;
+  for (std::uint16_t ax_bad : {0x3E00u, 0x3F00u, 0x4000u, 0x4200u, 0x4400u,
+                               0x4406u, 0x6800u}) {
+    e->x86.R_AX = ax_bad;
+    dos.handle_int21(e);
+    EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  }
+
+  // Rename WORK.SAV -> REN.SAV (also auto-closes h_disk!)
+  write_guest_str(ram, scratch_seg, 0x0200u, "WORK.SAV");
+  write_guest_str(ram, scratch_seg, 0x0240u, "REN.SAV");
+  x86emu_set_seg_register(e, e->x86.R_DS_SEL, scratch_seg);
+  x86emu_set_seg_register(e, e->x86.R_ES_SEL, scratch_seg);
+  e->x86.R_DX = 0x0200u;
+  e->x86.R_DI = 0x0240u;
+  e->x86.R_AH = 0x56u;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  // Fail rename missing
+  e->x86.R_AH = 0x56u;
+  dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  // Rename to an already-existing target must fail (CF=1, AX=5) without overwriting it
+  ext_write_bytes(sdir / "EXIST.SAV", {'O', 'K'});
+  write_guest_str(ram, scratch_seg, 0x0200u, "REN.SAV");
+  write_guest_str(ram, scratch_seg, 0x0240u, "EXIST.SAV");
+  e->x86.R_DX = 0x0200u; e->x86.R_DI = 0x0240u;
+  e->x86.R_AH = 0x56u; dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  EXT_EQ(e->x86.R_AX, 5u);
+  EXT_TRUE(std::filesystem::exists(sdir / "REN.SAV"));
+  // AH=41h (Delete) & AH=56h (Rename) against read-only game_dir file must NEVER mutate game_dir
+  open_str(0x41u, 0x00u, "ALPHA.DAT");
+  EXT_TRUE(std::filesystem::exists(gdir / "ALPHA.DAT"));
+  write_guest_str(ram, scratch_seg, 0x0200u, "ALPHA.DAT");
+  write_guest_str(ram, scratch_seg, 0x0240u, "MOVED.DAT");
+  e->x86.R_DX = 0x0200u; e->x86.R_DI = 0x0240u;
+  e->x86.R_AH = 0x56u; dos.handle_int21(e);
+  EXT_TRUE(std::filesystem::exists(gdir / "ALPHA.DAT"));
+  // AH=41h on a file present as BOTH memory override and save_dir file removes BOTH
+  ext_write_bytes(sdir / "BOTH.SAV", {1, 2});
+  m.vfs().set_memory_override("BOTH.SAV", {3, 4});
+  open_str(0x41u, 0x00u, "BOTH.SAV");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  EXT_TRUE(!m.vfs().resolve_memory_override("BOTH.SAV").has_value());
+  EXT_TRUE(!std::filesystem::exists(sdir / "BOTH.SAV"));
+  // MCB 16-bit wrap guard
+  std::uint16_t max_free_out = 0;
+  EXT_TRUE(!dos.mcb_alloc(0xFFFFu, saved_psp, &max_free_out).has_value());
+  EXT_TRUE(!dos.mcb_free(0xFFFFu));
+  EXT_TRUE(!dos.mcb_resize(0xFFFFu, 0xFFFFu));
+
+  // Extended open (AH=6Ch): all branches (fail-exists, open, truncate, fail-missing, create)
+  write_guest_str(ram, scratch_seg, 0x0260u, "REN.SAV");
+  x86emu_set_seg_register(e, e->x86.R_DS_SEL, scratch_seg);
+  e->x86.R_SI = 0x0260u; e->x86.R_BX = 2u; e->x86.R_DX = 0x0010u;  // low=0 -> fail 80
+  e->x86.R_AH = 0x6Cu; dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  EXT_EQ(e->x86.R_AX, 80u);
+  e->x86.R_DX = 0x0011u; e->x86.R_AH = 0x6Cu; dos.handle_int21(e);  // open
+  EXT_EQ(e->x86.R_CX, 1u);
+  e->x86.R_BX = e->x86.R_AX; e->x86.R_AH = 0x3Eu; dos.handle_int21(e);
+  e->x86.R_BX = 2u; e->x86.R_DX = 0x0012u; e->x86.R_AH = 0x6Cu; dos.handle_int21(e);  // trunc
+  EXT_EQ(e->x86.R_CX, 3u);
+  e->x86.R_BX = e->x86.R_AX; e->x86.R_AH = 0x3Eu; dos.handle_int21(e);
+
+  write_guest_str(ram, scratch_seg, 0x0260u, "NEWEXT.SAV");
+  e->x86.R_SI = 0x0260u; e->x86.R_BX = 2u; e->x86.R_DX = 0x0001u;  // high=0 -> fail 2
+  e->x86.R_AH = 0x6Cu; dos.handle_int21(e);
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  e->x86.R_DX = 0x0011u; e->x86.R_AH = 0x6Cu; dos.handle_int21(e);  // create
+  EXT_EQ(e->x86.R_CX, 2u);
+  // Keep NEWEXT.SAV open and unlink it to hit close_handles_for_host_path
+  open_str(0x41u, 0x00u, "NEWEXT.SAV");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  open_str(0x41u, 0x00u, "NEWEXT.SAV");  // Already gone -> fail 2
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  // FindFirst (4Eh) / FindNext (4Fh) including exhaustion and 65-DTA eviction
+  open_str(0x4Eu, 0x00u, "*.DAT");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  int found_dat = 1;
+  while (true) {
+    e->x86.R_AH = 0x4Fu;
+    dos.handle_int21(e);
+    if ((e->x86.R_EFLG & FB_CF) != 0u) break;
+    ++found_dat;
+  }
+  EXT_TRUE(found_dat >= 3);
+  open_str(0x4Eu, 0x00u, "*.NOPE");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  for (int i = 0; i < 66; ++i) {
+    x86emu_set_seg_register(e, e->x86.R_DS_SEL, 0x3200u);
+    e->x86.R_DX = static_cast<std::uint16_t>(i * 0x40u);
+    e->x86.R_AH = 0x1Au;
+    dos.handle_int21(e);
+    open_str(0x4Eu, 0x00u, "ALPHA.DAT");
+  }
+
+  // EXEC (4Bh): invalid AL=1, missing EXE, bad reloc EXE, short EXE, valid COM
+  // (INT 20h), valid TSR (AH=31h), valid MZ EXE (reloc + AH=4Ch + AH=4Dh)!
+  auto run_exec = [&](std::uint8_t al, std::string_view prog) {
+    write_guest_str(ram, scratch_seg, 0x0400u, prog);
+    const std::uint32_t pb = (static_cast<std::uint32_t>(scratch_seg) << 4) + 0x0440u;
+    const std::uint32_t tail = (static_cast<std::uint32_t>(scratch_seg) << 4) + 0x0460u;
+    ram[tail + 0] = 2u;
+    ram[tail + 1] = ' ';
+    ram[tail + 2] = '1';
+    ram[tail + 3] = '\r';
+    ext_write_le16(ram + pb + 0u, 0u);
+    ext_write_le16(ram + pb + 2u, 0x0460u);
+    ext_write_le16(ram + pb + 4u, scratch_seg);
+    x86emu_set_seg_register(e, e->x86.R_DS_SEL, scratch_seg);
+    x86emu_set_seg_register(e, e->x86.R_ES_SEL, scratch_seg);
+    e->x86.R_DX = 0x0400u;
+    e->x86.R_BX = 0x0440u;
+    e->x86.R_AX = static_cast<std::uint16_t>(0x4B00u | al);
+    dos.handle_int21(e);
+  };
+
+  run_exec(0x01u, "CHILD.COM");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  run_exec(0x00u, "NOPE.EXE");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  run_exec(0x00u, "SHORT.EXE");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  run_exec(0x00u, "BADREL.EXE");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  run_exec(0x00u, "EMPTY.EXE");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  run_exec(0x00u, "ZCP.EXE");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  run_exec(0x00u, "BIGHDR.EXE");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+  run_exec(0x00u, "BIG.COM");
+  EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+
+  // Valid COM child -> runs INT 20h -> returns cleanly to parent!
+  run_exec(0x00u, "CHILD.COM");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  m.step_instructions(5);
+  EXT_EQ(dos.current_psp(), saved_psp);
+
+  // Valid TSR child -> runs AH=31h -> returns to parent with return code 0x0305
+  run_exec(0x00u, "TSR.COM");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  m.step_instructions(10);
+  EXT_EQ(dos.current_psp(), saved_psp);
+  e->x86.R_AH = 0x4Du;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 0x0305u);
+
+  // Valid MZ EXE child with relocation -> exits with 0x37 -> AH=4Dh returns 0x37
+  run_exec(0x00u, "CHILD.EXE");
+  EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+  m.step_instructions(10);
+  EXT_EQ(dos.current_psp(), saved_psp);
+  e->x86.R_AH = 0x4Du;
+  dos.handle_int21(e);
+  EXT_EQ(e->x86.R_AX, 0x0037u);
+
+  // Terminate root process via AH=00h
+  e->x86.R_AH = 0x00u;
+  dos.handle_int21(e);
+  EXT_TRUE(dos.program_exited());
+}
+
+// ============================================================================
+// 2. Exhaustive LIM EMS 4.0 INT 67h tests
+// ============================================================================
+void test_ems_comprehensive() {
+  using namespace pal;
+
+  X86Machine m;
+  auto* e = m.emu();
+  auto* ram = m.guest_ram();
+  auto& ems = m.ems();
+
+  // 46h version, 4Bh handle count, 43h error cases
+  e->x86.R_AH = 0x46u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  EXT_EQ(e->x86.R_AL, 0x40u);
+  e->x86.R_AH = 0x4Bu; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_BX, 1u);  // Handle 0 reserved
+
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 0u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x89u);
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 300u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x88u);
+
+  // Exhaust all 63 user handles -> 85h, then free them
+  std::vector<std::uint16_t> allocs;
+  for (int i = 0; i < 63; ++i) {
+    e->x86.R_AH = 0x43u; e->x86.R_BX = 1u; ems.handle_int67(e);
+    EXT_EQ(e->x86.R_AH, 0x00u);
+    allocs.push_back(e->x86.R_DX);
+  }
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 1u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x85u);
+  for (std::uint16_t h : allocs) {
+    e->x86.R_AH = 0x45u; e->x86.R_DX = h; ems.handle_int67(e);
+    EXT_EQ(e->x86.R_AH, 0x00u);
+  }
+  EXT_EQ(ems.free_pages(), EmsManager::kTotalLogicalPages);
+
+  // Allocate h1 (4 pages) and h2 (2 pages)
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 4u; ems.handle_int67(e);
+  const std::uint16_t h1 = e->x86.R_DX;
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 2u; ems.handle_int67(e);
+  const std::uint16_t h2 = e->x86.R_DX;
+
+  // 44h map errors & unmap 0xFFFF
+  e->x86.R_AX = 0x4404u; e->x86.R_DX = h1; e->x86.R_BX = 0u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x8Bu);
+  e->x86.R_AX = 0x4400u; e->x86.R_DX = 99u; e->x86.R_BX = 0u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x83u);
+  e->x86.R_AX = 0x4400u; e->x86.R_DX = h1; e->x86.R_BX = 9u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x8Au);
+  e->x86.R_AX = 0x4400u; e->x86.R_DX = h1; e->x86.R_BX = 0u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_AX = 0x4400u; e->x86.R_DX = h1; e->x86.R_BX = 0xFFFFu; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+
+  // 47h/48h double save (8Dh), restore without save (8Eu), invalid handle (83h)
+  e->x86.R_AH = 0x47u; e->x86.R_DX = 99u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x83u);
+  e->x86.R_AH = 0x47u; e->x86.R_DX = h1; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_AH = 0x47u; e->x86.R_DX = h1; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x8Du);
+  e->x86.R_AH = 0x48u; e->x86.R_DX = h1; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_AH = 0x48u; e->x86.R_DX = h1; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x8Eu);
+  e->x86.R_AH = 0x48u; e->x86.R_DX = 99u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x83u);
+
+  // 4Ch / 4Dh / 52h / 53h / 58h / default
+  e->x86.R_AH = 0x4Cu; e->x86.R_DX = h1; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_BX, 4u);
+  e->x86.R_AH = 0x4Cu; e->x86.R_DX = 99u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x83u);
+
+  x86emu_set_seg_register(e, e->x86.R_ES_SEL, 0x2000u);
+  x86emu_set_seg_register(e, e->x86.R_DS_SEL, 0x2000u);
+  e->x86.R_DI = 0x0000u;
+  e->x86.R_AH = 0x4Du; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_BX, 3u);
+
+  // 4Eh page map save/restore/get+set/size/corrupt/invalid
+  e->x86.R_AX = 0x4E03u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AL, 16u);
+  e->x86.R_AX = 0x4E04u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x8Fu);
+  e->x86.R_AX = 0x4400u; e->x86.R_DX = h1; e->x86.R_BX = 0u; ems.handle_int67(e);
+  e->x86.R_DI = 0x0100u; e->x86.R_AX = 0x4E00u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_SI = 0x0100u; e->x86.R_DI = 0x0120u; e->x86.R_AX = 0x4E02u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_SI = 0x0120u; e->x86.R_AX = 0x4E01u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  ext_write_le32(ram + 0x20140u, 250u);  // Unallocated pool page -> A3h
+  e->x86.R_SI = 0x0140u; e->x86.R_AX = 0x4E01u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0xA3u);
+
+  // 50h map multiple (AL=00 slot, AL=01 segment, + errors)
+  ext_write_le16(ram + 0x20200u, 0u);
+  ext_write_le16(ram + 0x20202u, 0u);
+  ext_write_le16(ram + 0x20204u, 1u);
+  ext_write_le16(ram + 0x20206u, 1u);
+  e->x86.R_SI = 0x0200u; e->x86.R_CX = 2u; e->x86.R_DX = h1;
+  e->x86.R_AX = 0x5000u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+
+  ext_write_le16(ram + 0x20202u, 0xD000u);
+  ext_write_le16(ram + 0x20206u, 0xD400u);
+  e->x86.R_AX = 0x5001u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  // Error paths in 50h
+  e->x86.R_AX = 0x5002u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x8Fu);
+  e->x86.R_AX = 0x5000u; e->x86.R_DX = 99u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x83u);
+  e->x86.R_DX = h1; e->x86.R_CX = 1u;
+  ext_write_le16(ram + 0x20202u, 9u);
+  e->x86.R_AX = 0x5000u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x8Bu);
+  ext_write_le16(ram + 0x20202u, 0xD100u);
+  e->x86.R_AX = 0x5001u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x8Bu);
+  ext_write_le16(ram + 0x20202u, 0xE000u);
+  e->x86.R_AX = 0x5001u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x8Bu);
+  ext_write_le16(ram + 0x20200u, 99u);
+  ext_write_le16(ram + 0x20202u, 0xD000u);
+  e->x86.R_AX = 0x5001u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x8Au);
+  // 50h atomic pre-validation: valid entry 0 + invalid entry 1 must NOT mutate slot 0!
+  ram[0xD0000u] = 0xA5u;  // Marker on h1 logical page 0 (currently mapped at slot 0)
+  ext_write_le16(ram + 0x20200u, 2u);  // Entry 0: valid logical page 2 -> slot 0
+  ext_write_le16(ram + 0x20202u, 0u);
+  ext_write_le16(ram + 0x20204u, 99u); // Entry 1: invalid logical page 99 -> slot 1
+  ext_write_le16(ram + 0x20206u, 1u);
+  e->x86.R_SI = 0x0200u; e->x86.R_CX = 2u; e->x86.R_DX = h1;
+  e->x86.R_AX = 0x5000u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x8Au);
+  EXT_EQ(ram[0xD0000u], 0xA5u);  // Slot 0 untouched!
+
+  // 52h, 53h, 58h, unknown
+  e->x86.R_AX = 0x5200u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_AX = 0x5201u; e->x86.R_BL = 0u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_AX = 0x5201u; e->x86.R_BL = 1u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x91u);
+
+  std::memcpy(ram + 0x20300u, "PAL_EMS!", 8);
+  e->x86.R_SI = 0x0300u; e->x86.R_DX = h1; e->x86.R_AX = 0x5301u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_DI = 0x0310u; e->x86.R_AX = 0x5300u; ems.handle_int67(e);
+  EXT_EQ(std::memcmp(ram + 0x20310u, "PAL_EMS!", 8), 0);
+  e->x86.R_AX = 0x5302u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x8Fu);
+  e->x86.R_DX = 99u; e->x86.R_AX = 0x5300u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x83u);
+
+  e->x86.R_DI = 0x0340u; e->x86.R_AX = 0x5800u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_CX, 4u);
+  e->x86.R_AX = 0x5801u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x00u);
+  e->x86.R_AX = 0x5802u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x8Fu);
+  e->x86.R_AH = 0x70u; ems.handle_int67(e); EXT_EQ(e->x86.R_AH, 0x84u);
+
+  // 57h move/exchange across all 4 region pairs + overlaps + errors
+  auto call_57 = [&](std::uint8_t al, std::uint32_t len, std::uint8_t st,
+                     std::uint16_t sh, std::uint16_t soff, std::uint16_t sseg,
+                     std::uint8_t dt, std::uint16_t dh, std::uint16_t doff,
+                     std::uint16_t dseg) -> std::uint8_t {
+    std::uint8_t* d = ram + 0x20400u;
+    ext_write_le32(d + 0x00u, len);
+    d[0x04u] = st;
+    ext_write_le16(d + 0x05u, sh);
+    ext_write_le16(d + 0x07u, soff);
+    ext_write_le16(d + 0x09u, sseg);
+    d[0x0Bu] = dt;
+    ext_write_le16(d + 0x0Cu, dh);
+    ext_write_le16(d + 0x0Eu, doff);
+    ext_write_le16(d + 0x10u, dseg);
+    x86emu_set_seg_register(e, e->x86.R_DS_SEL, 0x2000u);
+    e->x86.R_SI = 0x0400u;
+    e->x86.R_AX = static_cast<std::uint16_t>(0x5700u | al);
+    ems.handle_int67(e);
+    return e->x86.R_AH;
+  };
+
+  for (int i = 0; i < 64; ++i) ram[0x21000u + i] = static_cast<std::uint8_t>(i + 1);
+  // Error codes
+  EXT_EQ(call_57(2u, 16u, 0, 0, 0, 0x2100u, 0, 0, 0, 0x2200u), 0x8Fu);
+  EXT_EQ(call_57(0u, 0u, 0, 0, 0, 0x2100u, 0, 0, 0, 0x2200u), 0x00u);
+  EXT_EQ(call_57(0u, 0x100004u, 0, 0, 0, 0x2100u, 0, 0, 0, 0x2200u), 0x96u);
+  EXT_EQ(call_57(0u, 16u, 2, 0, 0, 0x2100u, 0, 0, 0, 0x2200u), 0x98u);
+  EXT_EQ(call_57(0u, 64u, 0, 0, 0xFFE0u, 0xFFFFu, 0, 0, 0, 0x2200u), 0xA2u);
+  EXT_EQ(call_57(0u, 16u, 1, 99u, 0, 0, 0, 0, 0, 0x2200u), 0x83u);
+  EXT_EQ(call_57(0u, 16u, 1, h1, 16384u, 0, 0, 0, 0, 0x2200u), 0x95u);
+  EXT_EQ(call_57(0u, 16u, 1, h1, 16380u, 3u, 0, 0, 0, 0x2200u), 0x93u);
+
+  // Conv <-> Conv (disjoint + payload verification + overlap move 92h + overlap exchange 97h)
+  for (int i = 0; i < 32; ++i) {
+    ram[0x21000u + i] = static_cast<std::uint8_t>(0x10u + i);
+    ram[0x22000u + i] = static_cast<std::uint8_t>(0x80u + i);
+  }
+  EXT_EQ(call_57(0u, 32u, 0, 0, 0, 0x2100u, 0, 0, 0, 0x2200u), 0x00u);
+  for (int i = 0; i < 32; ++i) {
+    EXT_EQ(ram[0x22000u + i], static_cast<std::uint8_t>(0x10u + i));
+  }
+  for (int i = 0; i < 32; ++i) ram[0x22000u + i] = static_cast<std::uint8_t>(0x90u + i);
+  EXT_EQ(call_57(1u, 32u, 0, 0, 0, 0x2100u, 0, 0, 0, 0x2200u), 0x00u);
+  for (int i = 0; i < 32; ++i) {
+    EXT_EQ(ram[0x21000u + i], static_cast<std::uint8_t>(0x90u + i));
+    EXT_EQ(ram[0x22000u + i], static_cast<std::uint8_t>(0x10u + i));
+  }
+  EXT_EQ(call_57(0u, 32u, 0, 0, 0, 0x2100u, 0, 0, 16u, 0x2100u), 0x92u);
+  EXT_EQ(call_57(1u, 32u, 0, 0, 0, 0x2100u, 0, 0, 16u, 0x2100u), 0x97u);
+
+  // Conv -> EMS (crossing 16 KB page boundary!) -> EMS -> Conv + payload verify + EMS overlap
+  for (int i = 0; i < 32; ++i) {
+    ram[0x21000u + i] = static_cast<std::uint8_t>(0x40u + i);
+    ram[0x23000u + i] = 0xEEu;
+  }
+  EXT_EQ(call_57(0u, 32u, 0, 0, 0, 0x2100u, 1, h1, 16370u, 0), 0x00u);
+  EXT_EQ(call_57(0u, 32u, 1, h1, 16370u, 0, 1, h2, 16370u, 0), 0x00u);
+  EXT_EQ(call_57(0u, 32u, 1, h1, 0, 0, 1, h1, 16u, 0), 0x92u);
+  EXT_EQ(call_57(1u, 32u, 1, h1, 0, 0, 1, h1, 16u, 0), 0x97u);
+  EXT_EQ(call_57(1u, 32u, 1, h2, 16370u, 0, 0, 0, 0, 0x2300u), 0x00u);
+  for (int i = 0; i < 32; ++i) {
+    EXT_EQ(ram[0x23000u + i], static_cast<std::uint8_t>(0x40u + i));
+  }
+
+  // Page-frame (0xD000) <-> mapped EMS overlap detection (both directions!)
+  // plus conv <-> conv page-frame aliasing (same pool page mapped into slot 0 and slot 1)
+  e->x86.R_AX = 0x4400u; e->x86.R_DX = h1; e->x86.R_BX = 0u; ems.handle_int67(e);
+  e->x86.R_AX = 0x4401u; e->x86.R_DX = h1; e->x86.R_BX = 0u; ems.handle_int67(e);
+  EXT_EQ(call_57(0u, 32u, 0, 0, 0, 0xD000u, 1, h1, 16u, 0), 0x92u);
+  EXT_EQ(call_57(1u, 32u, 1, h1, 16u, 0, 0, 0, 0, 0xD000u), 0x97u);
+  EXT_EQ(call_57(0u, 32u, 0, 0, 0, 0xD000u, 0, 0, 16u, 0xD400u), 0x92u);
+  EXT_EQ(call_57(1u, 32u, 0, 0, 0, 0xD000u, 0, 0, 16u, 0xD400u), 0x97u);
+  // Non-overlapping page-frame vs different handle h2
+  EXT_EQ(call_57(0u, 32u, 0, 0, 0, 0xD000u, 1, h2, 0, 0), 0x00u);
+
+  // Per-PSP handle ownership, invalid dealloc 0, TSR watermark + reset_above_tsr
+  e->x86.R_AH = 0x45u; e->x86.R_DX = 0u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x83u);
+  // Free h2 (keep h1 as TSR), test per-PSP allocation & free_handles_owned_by
+  e->x86.R_AH = 0x45u; e->x86.R_DX = h2; ems.handle_int67(e);
+  ems.set_current_psp(0x1111u);
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 2u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  const std::uint16_t hp_a = e->x86.R_DX;
+  ems.set_current_psp(0x2222u);
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 3u; ems.handle_int67(e);
+  EXT_EQ(e->x86.R_AH, 0x00u);
+  ems.free_handles_owned_by(0x2222u);
+  EXT_EQ(ems.free_pages(), EmsManager::kTotalLogicalPages - 6u);
+  ems.mark_tsr_watermark();
+  ems.set_current_psp(0x3333u);
+  e->x86.R_AH = 0x43u; e->x86.R_BX = 3u; ems.handle_int67(e);
+  ems.reset_above_tsr();
+  EXT_EQ(ems.free_pages(), EmsManager::kTotalLogicalPages - 6u);
+  e->x86.R_AH = 0x45u; e->x86.R_DX = hp_a; ems.handle_int67(e);
+  e->x86.R_AH = 0x45u; e->x86.R_DX = h1; ems.handle_int67(e);
+  EXT_EQ(ems.free_pages(), EmsManager::kTotalLogicalPages);
+}
+
+// ============================================================================
+// 3. Machine, Audio, Video, XMS, Keyboard, Mouse exhaustive tests
+// ============================================================================
+void test_machine_audio_video_xms_comprehensive() {
+  using namespace pal;
+
+  // Guest yield reason names
+  EXT_EQ(std::string(guest_yield_reason_name(GuestYieldReason::None)), "none");
+  EXT_EQ(std::string(guest_yield_reason_name(GuestYieldReason::Budget)), "budget");
+  EXT_EQ(std::string(guest_yield_reason_name(GuestYieldReason::Idle)), "idle");
+  EXT_EQ(std::string(guest_yield_reason_name(GuestYieldReason::Stalled)), "stalled");
+  EXT_EQ(std::string(guest_yield_reason_name(GuestYieldReason::Exited)), "exited");
+
+  // XmsManager error paths + XMS 3.0 (88h/89h/8Eh/8Fh) + EMB helpers
+  {
+    X86Machine xm;
+    auto* e = xm.emu();
+    auto& xms = xm.xms();
+    EXT_TRUE(!xms.handle_int2f(nullptr));
+    xms.handle_xms_call(nullptr);
+    // Double HMA request / double release
+    e->x86.R_AH = 0x01u; xms.handle_xms_call(e); EXT_EQ(e->x86.R_AX, 1u);
+    e->x86.R_AH = 0x01u; xms.handle_xms_call(e); EXT_EQ(e->x86.R_BL, 0x91u);
+    e->x86.R_AH = 0x02u; xms.handle_xms_call(e); EXT_EQ(e->x86.R_AX, 1u);
+    e->x86.R_AH = 0x02u; xms.handle_xms_call(e); EXT_EQ(e->x86.R_BL, 0x93u);
+    // XMS 3.0 88h / 89h / 8Eh / 8Fh + OOM + invalid handle + locked errors
+    e->x86.R_AH = 0x88u; xms.handle_xms_call(e); EXT_EQ(e->x86.R_EAX, 16384u);
+    e->x86.R_AH = 0x89u; e->x86.R_EDX = 99999u; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0xA0u);
+    e->x86.R_AH = 0x89u; e->x86.R_EDX = 16u; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    const std::uint16_t h = e->x86.R_DX;
+    EXT_EQ(xms.mutable_emb(h).size(), 16u * 1024u);
+    EXT_EQ(xms.emb(h).size(), 16u * 1024u);
+    EXT_TRUE(xms.mutable_emb(999u).empty());
+    EXT_TRUE(xms.emb(999u).empty());
+    int emb_seen = 0;
+    xms.for_each_emb([&](std::uint16_t, std::span<std::uint8_t>) { ++emb_seen; });
+    EXT_EQ(emb_seen, 1);
+
+    e->x86.R_AH = 0x8Eu; e->x86.R_DX = h; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_EDX, 16u);
+    e->x86.R_AH = 0x8Fu; e->x86.R_DX = h; e->x86.R_EBX = 32u; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    e->x86.R_AH = 0x8Fu; e->x86.R_DX = h; e->x86.R_EBX = 99999u; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0xA0u);
+    // Lock/unlock/free/realloc error cases
+    e->x86.R_AH = 0x0Du; e->x86.R_DX = h; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0xAAu);  // Not locked
+    e->x86.R_AH = 0x0Cu; e->x86.R_DX = h; xms.handle_xms_call(e);
+    e->x86.R_AH = 0x0Au; e->x86.R_DX = h; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0xABu);  // Locked
+    e->x86.R_AH = 0x0Fu; e->x86.R_DX = h; e->x86.R_BX = 8u; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0xABu);
+    for (int i = 0; i < 254; ++i) {
+      e->x86.R_AH = 0x0Cu; e->x86.R_DX = h; xms.handle_xms_call(e);
+    }
+    e->x86.R_AH = 0x0Cu; e->x86.R_DX = h; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0xACu);  // Lock count overflow
+    // Invalid handle checks
+    for (std::uint8_t ah : {0x0Au, 0x0Cu, 0x0Du, 0x0Eu, 0x0Fu}) {
+      e->x86.R_AH = ah; e->x86.R_DX = 99u; xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_BL, 0xA2u);
+    }
+    e->x86.R_AH = 0x55u; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0x80u);
+
+    // Move 0Bh error paths
+    auto move_x = [&](std::uint32_t len, std::uint16_t sh, std::uint32_t soff,
+                      std::uint16_t dh, std::uint32_t doff) -> std::uint8_t {
+      std::uint8_t* p = xm.guest_ram() + 0x22000u;
+      ext_write_le32(p + 0, len);
+      ext_write_le16(p + 4, sh);
+      ext_write_le32(p + 6, soff);
+      ext_write_le16(p + 10, dh);
+      ext_write_le32(p + 12, doff);
+      x86emu_set_seg_register(e, e->x86.R_DS_SEL, 0x2200u);
+      e->x86.R_SI = 0u;
+      e->x86.R_AH = 0x0Bu;
+      xms.handle_xms_call(e);
+      return e->x86.R_BL;
+    };
+    EXT_EQ(move_x(0u, 0, 0, 0, 0), 0x00u);
+    EXT_EQ(move_x(3u, 0, 0, 0, 0), 0xA7u);
+    EXT_EQ(move_x(4u, 99u, 0, h, 0), 0xA3u);
+    EXT_EQ(move_x(4u, h, 0xFFFFFFu, h, 0), 0xA4u);
+    EXT_EQ(move_x(32u, 0u, 0xFFFFFFFFu, h, 0), 0xA4u);
+    EXT_EQ(move_x(4u, h, 0, 99u, 0), 0xA5u);
+    EXT_EQ(move_x(4u, h, 0, h, 0xFFFFFFu), 0xA6u);
+    EXT_EQ(move_x(32u, h, 0, 0u, 0xFFFFFFFFu), 0xA6u);
+    // uint32 offset+len wrap guard & same-handle overlapping EMB move data integrity
+    EXT_EQ(move_x(32u, h, 0xFFFFFFF0u, h, 0u), 0xA4u);
+    {
+      auto buf = xms.mutable_emb(h);
+      for (std::size_t i = 0; i < 32u; ++i) buf[i] = static_cast<std::uint8_t>(0x20u + i);
+      EXT_EQ(move_x(16u, h, 0u, h, 8u), 0x00u);  // Forward overlap (src < dst)
+      for (std::size_t i = 0; i < 16u; ++i) {
+        EXT_EQ(buf[8u + i], static_cast<std::uint8_t>(0x20u + i));
+      }
+      EXT_EQ(move_x(16u, h, 8u, h, 4u), 0x00u);  // Backward overlap (src > dst)
+      for (std::size_t i = 0; i < 16u; ++i) {
+        EXT_EQ(buf[4u + i], static_cast<std::uint8_t>(0x20u + i));
+      }
+    }
+    // Nested local A20 refcount (AH=05h twice -> first AH=06h keeps A20 on -> second turns off)
+    e->x86.R_AH = 0x05u; xms.handle_xms_call(e); EXT_TRUE(xms.a20_enabled());
+    e->x86.R_AH = 0x05u; xms.handle_xms_call(e); EXT_TRUE(xms.a20_enabled());
+    e->x86.R_AH = 0x06u; xms.handle_xms_call(e); EXT_TRUE(xms.a20_enabled());
+    e->x86.R_AH = 0x06u; xms.handle_xms_call(e); EXT_TRUE(!xms.a20_enabled());
+
+    // MouseHle hide callback regression (0->1 on AX=0002h and AX=0010h)
+    {
+      int cb_count = 0;
+      bool last_vis = false;
+      xm.mouse().set_cursor_callback([&](const DosCursorShape&, bool vis) {
+        ++cb_count;
+        last_vis = vis;
+      });
+      bool wp = false;
+      e->x86.R_AX = 0x0001u; xm.mouse().handle_int33(e, wp);  // Show: -1 -> 0
+      EXT_EQ(cb_count, 1);
+      EXT_TRUE(last_vis);
+      e->x86.R_AX = 0x0002u; xm.mouse().handle_int33(e, wp);  // Hide: 0 -> -1
+      EXT_EQ(cb_count, 2);
+      EXT_TRUE(!last_vis);
+      e->x86.R_AX = 0x0002u; xm.mouse().handle_int33(e, wp);  // Already hidden: no dup cb
+      EXT_EQ(cb_count, 2);
+      e->x86.R_AX = 0x0001u; xm.mouse().handle_int33(e, wp);  // -2 -> -1
+      EXT_EQ(cb_count, 2);
+      e->x86.R_AX = 0x0001u; xm.mouse().handle_int33(e, wp);  // -1 -> 0 (visible)
+      EXT_EQ(cb_count, 3);
+      EXT_TRUE(last_vis);
+      e->x86.R_AX = 0x0010u; xm.mouse().handle_int33(e, wp);  // Conditional hide -> hidden
+      EXT_EQ(cb_count, 4);
+      EXT_TRUE(!last_vis);
+    }
+
+    // Handle exhaustion (64 handles)
+    xms.reset();
+    for (int i = 0; i < XmsManager::kMaxHandles; ++i) {
+      e->x86.R_AH = 0x09u; e->x86.R_DX = 1u; xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+    }
+    e->x86.R_AH = 0x09u; e->x86.R_DX = 1u; xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_BL, 0xA1u);
+  }
+
+  // Keyboard8042 port writes, overflow & reset
+  {
+    Keyboard8042 kbd;
+    kbd.port_out8(0x0060u, 0xEEu);
+    EXT_EQ(kbd.port_in8(0x0060u), 0xEEu);
+    kbd.port_out8(0x0060u, 0xEDu);
+    EXT_EQ(kbd.port_in8(0x0060u), 0xFAu);
+    kbd.port_out8(0x0064u, 0xAAu);
+    EXT_EQ(kbd.port_in8(0x0060u), 0x55u);
+    EXT_EQ(kbd.port_in8(0x0065u), 0xFFu);
+    kbd.push_scancode(0u, true);  // ignored
+    for (int i = 0; i < 140; ++i) kbd.push_scancode(0x1Eu, true);
+    kbd.reset();
+    std::uint8_t dummy = 0u;
+    EXT_TRUE(!kbd.pop_for_irq1(dummy));
+  }
+
+  // MouseHle remaining INT 33h functions (0005/0006 invalid btn, 0007/0008, 0009, 000B, 0010, default)
+  {
+    X86Machine mm;
+    auto* e = mm.emu();
+    auto& mouse = mm.mouse();
+    bool poll = false;
+    mouse.set_button(-1, true);
+    mouse.set_button(5, true);
+    e->x86.R_AX = 0x0005u; e->x86.R_BX = 9u; mouse.handle_int33(e, poll);
+    EXT_EQ(e->x86.R_BX, 0u);
+    e->x86.R_AX = 0x0006u; e->x86.R_BX = 9u; mouse.handle_int33(e, poll);
+    EXT_EQ(e->x86.R_BX, 0u);
+    // Bounds with swapped lo > hi
+    e->x86.R_AX = 0x0007u; e->x86.R_CX = 400u; e->x86.R_DX = 100u;
+    mouse.handle_int33(e, poll);
+    e->x86.R_AX = 0x0008u; e->x86.R_CX = 150u; e->x86.R_DX = 20u;
+    mouse.handle_int33(e, poll);
+    // Custom 16x16 cursor (0009h)
+    for (unsigned r = 0; r < 16u; ++r) {
+      ext_write_le16(mm.guest_ram() + 0x20000u + r * 2u, 0xFFFFu);
+      ext_write_le16(mm.guest_ram() + 0x20020u + r * 2u, 0xFFFFu);
+    }
+    x86emu_set_seg_register(e, e->x86.R_ES_SEL, 0x2000u);
+    e->x86.R_DX = 0u; e->x86.R_BX = 4u; e->x86.R_CX = 5u; e->x86.R_AX = 0x0009u;
+    mouse.handle_int33(e, poll);
+    EXT_TRUE(mouse.cursor_visible());
+    // Mickeys (000Bh), conditional hide (0010h), latch expiry over 2 polls
+    mouse.set_position(200, 80);
+    e->x86.R_AX = 0x000Bu; mouse.handle_int33(e, poll);
+    mouse.set_button(0, true);
+    mouse.set_button(0, false);
+    e->x86.R_AX = 0x0003u; mouse.handle_int33(e, poll);
+    e->x86.R_AX = 0x0003u; mouse.handle_int33(e, poll);
+    e->x86.R_AX = 0x0003u; mouse.handle_int33(e, poll);
+    EXT_EQ(e->x86.R_BX, 0u);
+    e->x86.R_AX = 0x0010u; mouse.handle_int33(e, poll);
+    e->x86.R_AX = 0x0099u; mouse.handle_int33(e, poll);
+  }
+
+  // VgaMode13Video: all ports, wrap R/W, INT 10h block DAC & attrs, CRTC shake
+  {
+    X86Machine vm;
+    auto& v = vm.video();
+    v.vram_write16(0xFFFFu, 0xABCDu);
+    EXT_EQ(v.vram_read16(0xFFFFu), 0xABCDu);
+    v.vram_write32(0xFFFEu, 0x11223344u);
+    EXT_EQ(v.vram_read32(0xFFFEu), 0x11223344u);
+    // Attribute / Sequencer / GC / PEL / CRTC / 3BA ports
+    (void)v.port_in8(0x03BAu);
+    v.port_out8(0x03C0u, 0x05u);
+    v.port_out8(0x03C0u, 0x12u);
+    EXT_EQ(v.port_in8(0x03C0u), 0x05u);
+    EXT_EQ(v.port_in8(0x03C1u), 0x12u);
+    v.port_out8(0x03C4u, 0x02u);
+    v.port_out8(0x03C5u, 0x0Fu);
+    EXT_EQ(v.port_in8(0x03C4u), 0x02u);
+    EXT_EQ(v.port_in8(0x03C5u), 0x0Fu);
+    v.port_out8(0x03C6u, 0xFEu);
+    EXT_EQ(v.port_in8(0x03C6u), 0xFEu);
+    v.port_out8(0x03C6u, 0xFFu);
+    EXT_EQ(v.port_in8(0x03C7u), 0x03u);
+    EXT_EQ(v.port_in8(0x03C8u), 0x00u);
+    v.port_out8(0x03CEu, 0x04u);
+    v.port_out8(0x03CFu, 0x01u);
+    EXT_EQ(v.port_in8(0x03CEu), 0x04u);
+    EXT_EQ(v.port_in8(0x03CFu), 0x01u);
+    v.port_out8(0x03D4u, 0x0Cu);
+    v.port_out8(0x03D5u, 0x01u);
+    EXT_EQ(v.port_in8(0x03D4u), 0x0Cu);
+    EXT_EQ(v.port_in8(0x03D5u), 0x01u);
+    v.latch_frame();  // Non-zero crtc_start_addr_ path!
+    v.port_out8(0x03D4u, 0x0Cu);
+    v.port_out8(0x03D5u, 0x00u);
+    EXT_EQ(v.port_in8(0x03C2u), 0x00u);
+    v.port_out8(0x03C2u, 0x00u);
+
+    // INT 10h 00h/03h/1000h/1007h/1012h/1017h/12h/1Ah/default
+    std::span<std::uint8_t> ram_sp(vm.guest_ram(), X86Machine::kGuestRamBytes);
+    std::uint16_t ax = 0x0003u, bx = 0, cx = 0, dx = 0, es = 0x2000u, bp = 0;
+    v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u, vm.emu());
+    EXT_EQ(v.current_mode(), 0x03u);
+    ax = 0x0093u;  // Mode 13h with bit 7 no-clear
+    v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u, vm.emu());
+    ax = 0x0300u; v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u);
+    ax = 0x1000u; bx = 0x1503u; v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u);
+    ax = 0x1007u; bx = 0x0003u; v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u);
+    EXT_EQ(bx >> 8, 0x15u);
+    // Block DAC write (1012h) & read (1017h) in conv RAM AND via emu low-mem path
+    vm.guest_ram()[0x20000u] = 63u; vm.guest_ram()[0x20001u] = 31u; vm.guest_ram()[0x20002u] = 15u;
+    ax = 0x1012u; bx = 5u; cx = 1u; es = 0x2000u; dx = 0u;
+    v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u, vm.emu());
+    ax = 0x1017u; dx = 0x0010u;
+    v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u, vm.emu());
+    EXT_EQ(vm.guest_ram()[0x20010u], 63u);
+    // Low-RAM (<0x400) emu-routed read/write
+    ax = 0x1017u; es = 0x0000u; dx = 0x0380u; cx = 1u;
+    v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u, vm.emu());
+    ax = 0x1012u;
+    v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u, vm.emu());
+    ax = 0x1200u; bx = 0x0010u;
+    v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u);
+    EXT_EQ(bx, 0x0003u);
+    ax = 0x1A00u; v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u);
+    EXT_EQ(bx, 0x0008u);
+    ax = 0x9900u; v.handle_int10(ax, bx, cx, dx, es, bp, 0, ram_sp, 0xF000u, 0xB000u);
+
+    v.mark_glyph_rect(0, 0, 32, 32);
+    v.clear_glyph_rect(0, 0, 16, 16);
+    v.clear_all_glyphs();
+    std::array<std::uint8_t, VgaMode13Video::kTileCount> dirty_m{};
+    dirty_m[0] = 1u;
+    v.mark_upscale_tiles_dirty(dirty_m);
+  }
+
+  // MixedAudio: OPL2 Timer 2 + OPL3, SB Pro Mixer, auto-init/HS/silence/direct
+  // DAC/ADC/halt/continue/F2, DMA ports, PC speaker modes 1/2/3 + latch, underflow
+  {
+    MixedAudio a;
+    std::vector<std::uint8_t> dmaram(65536, 0xA0u);
+    a.attach_guest_ram(dmaram.data(), dmaram.size());
+    int irqs = 0;
+    a.set_sb_irq_callback([&]() { ++irqs; });
+
+    // OPL2 Timer 2 + OPL3 register bank 0x222/0x223 -> GenerateBlock3
+    a.port_out8(0x0220u, 0x03u);
+    a.port_out8(0x0221u, 0xFFu);
+    a.port_out8(0x0220u, 0x04u);
+    a.port_out8(0x0221u, 0x42u);  // start timer 2
+    a.advance_seconds(0.002);
+    EXT_TRUE((a.port_in8(0x0220u) & 0xA0u) == 0xA0u);
+    a.port_out8(0x0222u, 0x05u);
+    a.port_out8(0x0223u, 0x01u);  // Enable OPL3 mode!
+    a.advance_seconds(0.005);
+
+    // SB Pro Mixer
+    a.port_out8(0x0224u, 0x22u);
+    a.port_out8(0x0225u, 0xCCu);
+    EXT_EQ(a.port_in8(0x0225u), 0xCCu);
+
+    // DSP reset, direct DAC (0x10) high & low decay, ADC (0x20), speaker off/on
+    a.port_out8(0x0226u, 1u);
+    a.port_out8(0x0226u, 0u);
+    EXT_EQ(a.port_in8(0x022Au), 0xAAu);
+    EXT_EQ(a.port_in8(0x022Cu), 0x7Fu);
+    a.port_out8(0x022Cu, 0xD1u);
+    a.port_out8(0x022Cu, 0x10u);
+    a.port_out8(0x022Cu, 0xF0u);
+    a.advance_seconds(0.002);
+    a.port_out8(0x022Cu, 0x10u);
+    a.port_out8(0x022Cu, 0x10u);
+    a.advance_seconds(0.002);
+    a.port_out8(0x022Cu, 0x20u);
+    EXT_EQ(a.port_in8(0x022Au), 0x80u);
+    a.port_out8(0x022Cu, 0xD3u);
+    a.port_out8(0x022Cu, 0xD8u);
+    EXT_EQ(a.port_in8(0x022Au), 0x00u);
+    a.port_out8(0x022Cu, 0xD1u);
+
+    // DMA controller ports (0x0D reset, 0x0B autoinit, 0x02/0x03/0x08/0x83 reads)
+    a.port_out8(0x000Du, 0u);
+    a.port_out8(0x000Bu, 0x59u);  // ch1 auto-init
+    a.port_out8(0x0002u, 0x00u); a.port_out8(0x0002u, 0x10u);
+    a.port_out8(0x0003u, 0x0Fu); a.port_out8(0x0003u, 0x00u);
+    a.port_out8(0x0083u, 0x00u);
+    a.port_out8(0x000Au, 0x01u);  // unmask
+    a.port_out8(0x000Fu, 0x00u);
+    (void)a.port_in8(0x0002u); (void)a.port_in8(0x0002u);
+    (void)a.port_in8(0x0003u); (void)a.port_in8(0x0003u);
+    EXT_EQ(a.port_in8(0x0083u), 0x00u);
+    EXT_EQ(a.port_in8(0x0005u), 0x00u);
+
+    // 0x48 block size + 0x1C auto-init + 0xD0 halt + 0xD4 continue + 0xDA exit
+    a.port_out8(0x022Cu, 0x40u); a.port_out8(0x022Cu, 0xA6u);
+    a.port_out8(0x022Cu, 0x48u); a.port_out8(0x022Cu, 0x0Fu); a.port_out8(0x022Cu, 0x00u);
+    a.port_out8(0x022Cu, 0x1Cu);
+    a.port_out8(0x022Cu, 0xD0u);
+    a.port_out8(0x022Cu, 0xD4u);
+    (void)a.port_in8(0x0003u);
+    (void)a.port_in8(0x022Eu);
+    a.advance_seconds(0.01);
+    EXT_TRUE((a.port_in8(0x0008u) & 0x02u) != 0u);
+    a.port_out8(0x022Cu, 0xDAu);
+    a.advance_seconds(0.01);
+
+    // 0x90 HS auto-init, 0x91 HS single-cycle, 0x80 silence DAC, 0xF2 immediate IRQ, unknown
+    a.port_out8(0x022Cu, 0x90u);
+    a.port_out8(0x022Cu, 0xDAu);
+    a.advance_seconds(0.005);
+    a.port_out8(0x022Cu, 0x91u);
+    a.advance_seconds(0.005);
+    a.port_out8(0x022Cu, 0x80u); a.port_out8(0x022Cu, 0x04u); a.port_out8(0x022Cu, 0x00u);
+    a.advance_seconds(0.005);
+    const int before_f2 = irqs;
+    a.port_out8(0x022Cu, 0xF2u);
+    EXT_EQ(irqs, before_f2 + 1);
+    a.port_out8(0x022Cu, 0x33u);  // unknown cmd
+    EXT_EQ(a.port_in8(0x022Fu), 0xFFu);
+
+    // PC speaker: PIT ch2 modes 1, 2, 3, latch + port 0x61 on/off ramp
+    a.on_pit_control(0x00u);  // ch0 ignored
+    a.on_pit_control(0x90u);  // ch2 mode 1 (LSB)
+    a.port_out8(0x0042u, 0x80u);
+    EXT_EQ(a.port_in8(0x0042u), 0x80u);
+    a.on_pit_control(0xA0u);  // ch2 mode 2 (MSB)
+    a.port_out8(0x0042u, 0x04u);
+    EXT_EQ(a.port_in8(0x0042u), 0x04u);
+    a.on_pit_control(0xB6u);  // ch2 mode 3 (LSB/MSB)
+    a.port_out8(0x0042u, 0xA9u);
+    a.port_out8(0x0042u, 0x04u);
+    a.on_pit_control(0x80u);  // latch ch2
+    EXT_EQ(a.port_in8(0x0042u), 0xA9u);
+    EXT_EQ(a.port_in8(0x0042u), 0x04u);
+    a.port_out8(0x0061u, 0x03u);  // speaker on
+    (void)a.port_in8(0x0061u);
+    a.advance_seconds(0.01);
+    a.port_out8(0x0061u, 0x00u);  // speaker off (decay)
+    a.advance_seconds(0.01);
+    a.advance_seconds(-1.0);
+    a.advance_seconds(std::numeric_limits<double>::quiet_NaN());
+    EXT_TRUE(a.buffered_frames() > 0u);
+
+    // Pull more frames than buffered -> exercises gentle underflow decay!
+    std::vector<std::int16_t> pcm(65536 * 2);
+    const std::uint32_t pulled = a.pull_stereo_s16(pcm.data(), 65536);
+    EXT_TRUE(pulled > 0u && pulled < 65536u);
+  }
+
+  // X86Machine: A20 wraparound & HMA, cross-boundary memio, guest I/O ports
+  // (PIT/PIC/KBD/Gameport), INT 13h/15h/1Ah/2Fh/33h, hardware IRQs 0/1/7,
+  // dynamic PAL hooks (`kTickSig` + `0x286D0` Big5 trap), speed counters, --skip-intro!
+  {
+    ExtTempDir td("pal_mach_cov");
+    const auto gdir = td.path / "g";
+    const auto sdir = td.path / "s";
+    std::filesystem::create_directories(gdir);
+    std::filesystem::create_directories(sdir);
+
+    // Synthetic COM that exercises:
+    //  - INT 13h, INT 15h (88h + 87h), INT 1Ah (00h), INT 2Fh (150Bh + 1510h)
+    //  - PIT ch0 modes 1/2/3 + latch + ch2 control via OUT/IN (8-bit & 16-bit)
+    //  - PIC IMR/EOI/specific EOI, gameport 0x201, KBD 0x60/0x64
+    //  - Cross-boundary writes/reads at 0x00FFE, 0x9FFFE, 0xEFFFE (ROM protect), 0xFFFFE (A20 off & on)
+    //  - INT 10h AX=0013h (triggers scan_and_install_pal_hooks!)
+    //  - Far call to hooked 0x286D0 Big5 glyph blitter
+    //  - Idle loop allowing IRQ 0, IRQ 1 (BIOS trap), and IRQ 7 to fire!
+    std::vector<std::uint8_t> com = {
+        0xCDu, 0x13u,                    // int 13h
+        0xB4u, 0x88u, 0xCDu, 0x15u,      // int 15h AH=88h
+        0xB4u, 0x87u, 0xCDu, 0x15u,      // int 15h AH=87h (CF=1)
+        0xB4u, 0x00u, 0xCDu, 0x1Au,      // int 1Ah AH=00h
+        0xB8u, 0x0Bu, 0x15u, 0xCDu, 0x2Fu,  // int 2Fh 150Bh
+        0xB8u, 0x10u, 0x15u, 0xCDu, 0x2Fu,  // int 2Fh 1510h
+        0xB8u, 0x99u, 0x99u, 0xCDu, 0x2Fu,  // int 2Fh unknown
+        0x31u, 0xC0u, 0xCDu, 0x33u,      // int 33h AX=0000h
+        // PIT ch0 mode 1/2/3 + latch + ch2
+        0xB0u, 0x14u, 0xE6u, 0x43u,      // out 43h, 14h (ch0 LSB)
+        0xB0u, 0x55u, 0xE6u, 0x40u,      // out 40h, 55h
+        0xE4u, 0x40u,                    // in al, 40h
+        0xB0u, 0x24u, 0xE6u, 0x43u,      // out 43h, 24h (ch0 MSB)
+        0xB0u, 0x20u, 0xE6u, 0x40u,      // out 40h, 20h
+        0xE4u, 0x40u,                    // in al, 40h
+        0xB0u, 0x36u, 0xE6u, 0x43u,      // out 43h, 36h (ch0 LSB/MSB)
+        0xB0u, 0x9Cu, 0xE6u, 0x40u,      // divisor = 0x2E9C (~100 Hz)
+        0xB0u, 0x2Eu, 0xE6u, 0x40u,
+        0xB0u, 0x00u, 0xE6u, 0x43u,      // latch ch0
+        0xE4u, 0x40u, 0xE4u, 0x40u,      // read latched LSB/MSB
+        0xE4u, 0x40u, 0xE4u, 0x40u,      // read unlatched LSB/MSB
+        0xB0u, 0xB6u, 0xE6u, 0x43u,      // ch2 control -> audio
+        // PIC, Gameport, KBD, unknown port (plus 16-bit IN/OUT)
+        0xE4u, 0x20u, 0xE4u, 0x21u,      // in 20h, 21h
+        0xB0u, 0x00u, 0xE6u, 0x21u,      // unmask all IRQs
+        0xB0u, 0x60u, 0xE6u, 0x20u,      // specific EOI IRQ0
+        0xB0u, 0x20u, 0xE6u, 0x20u,      // non-specific EOI
+        0xBAu, 0x01u, 0x02u, 0xECu,      // in al, 201h (gameport)
+        0xBAu, 0xFFu, 0x03u, 0xECu,      // in al, 3FFh (unknown)
+        0xB0u, 0xEEu, 0xE6u, 0x60u,      // kbd echo
+        0xE4u, 0x60u,
+        // Cross-boundary 32-bit straddles across 0x01000, 0xA0000, 0xF0000
+        0xB8u, 0xFFu, 0x00u, 0x8Eu, 0xC0u,  // mov es, 0x00FF -> 0x00FF0 + 0x0E = 0x00FFE
+        0x66u, 0xB8u, 0x11u, 0x22u, 0x33u, 0x44u,
+        0x26u, 0x66u, 0xA3u, 0x0Eu, 0x00u,  // mov es:[000Eh], eax
+        0x26u, 0x66u, 0xA1u, 0x0Eu, 0x00u,  // mov eax, es:[000Eh]
+        0xB8u, 0xFFu, 0x9Fu, 0x8Eu, 0xC0u,  // 0x9FFFE straddle into VRAM
+        0x26u, 0x66u, 0xA3u, 0x0Eu, 0x00u,
+        0x26u, 0x66u, 0xA1u, 0x0Eu, 0x00u,
+        0xB8u, 0xFFu, 0xEFu, 0x8Eu, 0xC0u,  // 0xEFFFE straddle into ROM
+        0x26u, 0x66u, 0xA3u, 0x0Eu, 0x00u,
+        0x26u, 0x66u, 0xA1u, 0x0Eu, 0x00u,
+        0xB8u, 0xFFu, 0xFFu, 0x8Eu, 0xC0u,  // 0xFFFF0 + 0x20 = 0x100010 (A20 off wrap!)
+        0x26u, 0xA1u, 0x20u, 0x00u,
+        // Trigger Mode 13h & busy-wait loop with STI so IRQs fire
+        0xB8u, 0x13u, 0x00u, 0xCDu, 0x10u,
+        0xFBu,                           // sti
+        0x90u, 0xEBu, 0xFDu,             // loop: nop; jmp loop
+    };
+    ext_write_bytes(gdir / "M.COM", com);
+
+    MachineConfig cfg;
+    cfg.game_dir = gdir;
+    cfg.save_dir = sdir;
+    cfg.skip_intro = true;
+    cfg.speed_multiplier = 4;
+    cfg.deterministic = true;
+    cfg.cheats.god_mode = true;
+    X86Machine m(cfg);
+    EXT_TRUE(m.boot("M.COM"));
+    EXT_TRUE(!m.guest_hooked_int09());
+    const std::array<std::uint8_t, 4> rom_orig = {
+        m.guest_ram()[0xF0000u], m.guest_ram()[0xF0001u],
+        m.guest_ram()[0xF0002u], m.guest_ram()[0xF0003u]};
+
+    // Place synthetic PAL INT 08h tick signature AND 0x286D0 Big5 glyph blitter
+    // in RAM, and point IVT[0x08] at our synthetic INT 08h handler that sends EOI!
+    const std::uint16_t load_seg = m.dos().root_load_seg();
+    const std::uint32_t start_lin = static_cast<std::uint32_t>(load_seg) << 4;
+    const std::uint16_t isr_seg = static_cast<std::uint16_t>(load_seg + 0x0400u);
+    const std::uint32_t isr_lin = static_cast<std::uint32_t>(isr_seg) << 4;
+    static constexpr std::uint8_t kSynthInt08[] = {
+        0x50u,  // push ax
+        0x2Eu, 0xFFu, 0x06u, 0x99u, 0x15u,  // inc word cs:[1599h]
+        0x2Eu, 0xA1u, 0x9Bu, 0x15u,         // mov ax, cs:[159Bh]
+        0x40u,                              // inc ax
+        0x2Eu, 0xA3u, 0x9Bu, 0x15u,         // mov cs:[159Bh], ax
+        0xB0u, 0x20u, 0xE6u, 0x20u,         // mov al, 20h; out 20h, al
+        0x58u, 0xCFu,                       // pop ax; iret
+    };
+    std::memcpy(m.guest_ram() + isr_lin, kSynthInt08, sizeof(kSynthInt08));
+    ext_write_le16(m.guest_ram() + 0x08u * 4u + 0u, 0x0000u);
+    ext_write_le16(m.guest_ram() + 0x08u * 4u + 2u, isr_seg);
+
+    // Place PAL's 0x286D0 prologue (`55 8B EC ... CA 1C 00`)
+    const std::uint32_t glyph_fn_lin = start_lin + 0x286D0u;
+    static constexpr std::uint8_t kSynthGlyphFn[] = {
+        0x55u, 0x8Bu, 0xECu,  // push bp; mov bp, sp (will be patched to CD F4 90!)
+        0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u,
+        0x5Du,                // pop bp
+        0xCAu, 0x1Cu, 0x00u,  // retf 0x1C
+    };
+    std::memcpy(m.guest_ram() + glyph_fn_lin, kSynthGlyphFn, sizeof(kSynthGlyphFn));
+
+    // Inject modifier-only key first to verify INT 09h modifier filter does NOT enqueue a key,
+    // then shifted 'a' -> 'A', plus a 1-byte SB DMA probe so IRQ0, IRQ1, IRQ7 all fire!
+    m.inject_key_scancode(0x2Au, true);   // Left Shift (make)
+    m.run_frame(1.0 / 60.0, 0.002);
+    // Modifier-only scancode must not queue a phantom BIOS key
+    EXT_TRUE(!m.dos().has_keys());
+    m.inject_key_scancode(0x1Eu, true);   // 'a' -> 'A' via BIOS INT 09h trap
+    m.inject_key_scancode(0x1Eu, false);  // break code ignored by BIOS trap
+    m.release_all_keys();
+    // Program a 1-byte SB DMA probe so sb_dma_short_probe() triggers IRQ 7
+    m.audio().port_out8(0x022Cu, 0x40u);
+    m.audio().port_out8(0x022Cu, 0xA6u);
+    m.audio().port_out8(0x022Cu, 0x14u);
+    m.audio().port_out8(0x022Cu, 0x00u);
+    m.audio().port_out8(0x022Cu, 0x00u);
+
+    // Run frames -> hooks discovered, IRQs 0/1/7 fire, speed counters advance, --skip-intro runs!
+    for (int f = 0; f < 30; ++f) {
+      m.run_frame(1.0 / 60.0, 0.002);
+    }
+    EXT_TRUE(m.pal_hooks_installed());
+    EXT_TRUE(m.irq0_count() >= 1u);
+    EXT_TRUE(m.irq1_count() >= 1u);
+    EXT_TRUE(m.irq7_count() >= 1u);
+    EXT_EQ(m.guest_ram()[glyph_fn_lin + 0], 0xCDu);
+    EXT_EQ(m.guest_ram()[glyph_fn_lin + 1], 0xF4u);
+    EXT_TRUE(ext_read_le16(m.guest_ram() + isr_lin + 0x1599u) > 0u);
+    // ROM at 0xF0000 must remain write-protected after M.COM's 0xEFFFE straddle write
+    EXT_EQ(m.guest_ram()[0xF0000u], rom_orig[0]);
+    EXT_EQ(m.guest_ram()[0xF0001u], rom_orig[1]);
+    EXT_EQ(m.guest_ram()[0xF0002u], rom_orig[2]);
+    EXT_EQ(m.guest_ram()[0xF0003u], rom_orig[3]);
+
+    // Enable A20 and read/write HMA (0x100000..0x10FFFF) via synthetic x86,
+    // AND far-call the hooked 0x286D0 glyph blitter with 7 far-pointer args!
+    m.emu()->x86.R_AH = 0x03u;
+    m.xms().handle_xms_call(m.emu());
+    EXT_TRUE(m.xms().a20_enabled());
+
+    // Populate arguments in segment 0x4000:
+    //  +0x00: x = 16, +0x02: y = 16, +0x04: 30B bitmap, +0x30: style = 1,
+    //  +0x32: fg = 0x5F, +0x34: bg = 0, +0x36: dst_seg = 0xA000
+    const std::uint32_t arg_base = 0x40000u;
+    ext_write_le16(m.guest_ram() + arg_base + 0x00u, 16u);
+    ext_write_le16(m.guest_ram() + arg_base + 0x02u, 16u);
+    std::memset(m.guest_ram() + arg_base + 0x04u, 0xFF, 30);
+    ext_write_le16(m.guest_ram() + arg_base + 0x30u, 1u);
+    ext_write_le16(m.guest_ram() + arg_base + 0x32u, 0x5Fu);
+    ext_write_le16(m.guest_ram() + arg_base + 0x34u, 0u);
+    ext_write_le16(m.guest_ram() + arg_base + 0x36u, 0xA000u);
+
+    const std::uint16_t fn_seg = static_cast<std::uint16_t>(glyph_fn_lin >> 4);
+    const std::uint16_t fn_off = static_cast<std::uint16_t>(glyph_fn_lin & 0x0Fu);
+    std::vector<std::uint8_t> call_glyph;
+    auto push_far = [&](std::uint16_t seg, std::uint16_t off) {
+      call_glyph.push_back(0x68u);
+      call_glyph.push_back(static_cast<std::uint8_t>(seg & 0xFFu));
+      call_glyph.push_back(static_cast<std::uint8_t>(seg >> 8));
+      call_glyph.push_back(0x68u);
+      call_glyph.push_back(static_cast<std::uint8_t>(off & 0xFFu));
+      call_glyph.push_back(static_cast<std::uint8_t>(off >> 8));
+    };
+    // HMA write/read with A20 enabled (0xFFFF:0x0020 -> 0x100010)
+    call_glyph.insert(call_glyph.end(), {
+        0xB8u, 0xFFu, 0xFFu, 0x8Eu, 0xC0u,  // mov es, 0xFFFF
+        0xB8u, 0x34u, 0x12u,
+        0x26u, 0xA3u, 0x20u, 0x00u,         // mov es:[0020h], ax
+        0x26u, 0xA1u, 0x20u, 0x00u,         // mov ax, es:[0020h]
+    });
+    // Push 7 far pointers (x, y, glyph, style, fg, bg, dst_seg) + call far
+    push_far(0x4000u, 0x0000u);  // x
+    push_far(0x4000u, 0x0002u);  // y
+    push_far(0x4000u, 0x0004u);  // glyph
+    push_far(0x4000u, 0x0030u);  // style
+    push_far(0x4000u, 0x0032u);  // fg
+    push_far(0x4000u, 0x0034u);  // bg
+    push_far(0x4000u, 0x0036u);  // dst_seg
+    call_glyph.push_back(0x9Au);
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_off & 0xFFu));
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_off >> 8));
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_seg & 0xFFu));
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_seg >> 8));
+    // Also test out-of-bounds x (at +0x38, without clobbering Call #1's x=16 at +0x00)
+    // and near-ptr fallback (seg=0) -> cleanly ignored without erasing Call #1's glyph!
+    ext_write_le16(m.guest_ram() + arg_base + 0x38u, 500u);
+    push_far(0x4000u, 0x0038u);
+    push_far(0x0000u, 0x0002u);
+    push_far(0x4000u, 0x0004u);
+    push_far(0x4000u, 0x0030u);
+    push_far(0x4000u, 0x0032u);
+    push_far(0x4000u, 0x0034u);
+    push_far(0x4000u, 0x0036u);
+    call_glyph.push_back(0x9Au);
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_off & 0xFFu));
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_off >> 8));
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_seg & 0xFFu));
+    call_glyph.push_back(static_cast<std::uint8_t>(fn_seg >> 8));
+    call_glyph.insert(call_glyph.end(), {0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u});
+
+    // Paint matching 0x5F VRAM under (16,16) so hooked 0x286D0 glyph reconciles live
+    for (int r = 0; r < 15; ++r) {
+      const std::uint8_t row_fg =
+          (r >= 6) ? static_cast<std::uint8_t>(0x5Fu - (r - 5)) : 0x5Fu;
+      for (int c = 0; c < 15; ++c) {
+        m.video().vram_write8(static_cast<std::uint32_t>((16 + r) * 320 + (16 + c)), row_fg);
+      }
+    }
+    m.load_synthetic_code(0x4000u, 0x0100u, call_glyph, 0x4000u, 0x0FFEu);
+    m.step_instructions(100);
+    EXT_EQ(ext_read_le16(m.guest_ram() + 0x100010u), 0x1234u);
+    m.video().latch_frame();
+    m.glyph_layer().sync_and_latch(m.video());
+    EXT_TRUE(m.glyph_layer().has_active_glyphs());
+
+    // Direct real-mode hardware IRQ vectoring must NOT drop software INT 21h calls,
+    // AND early --skip-intro termination must release Space (0x39)!
+    {
+      // Loop calling INT 21h AH=30h (get DOS version -> AL=5); if AL!=5 exit 0xEE,
+      // wait until BDA [0x046C] advances by >= 2 ticks, then exit 0x00!
+      const std::vector<std::uint8_t> prog = {
+          0xFBu,                       // 0: sti
+          0xB4u, 0x00u, 0xCDu, 0x1Au,  // 1..4: int 1Ah -> dx
+          0x89u, 0xD3u,                // 5..6: mov bx, dx
+          // 7: loop
+          0xB4u, 0x30u, 0xCDu, 0x21u,  // 7..10: int 21h AH=30h (AL=5)
+          0x3Cu, 0x05u,                // 11..12: cmp al, 5
+          0x75u, 0x10u,                // 13..14: jne fail (+16 -> 15+16 = 31)
+          0xB4u, 0x00u, 0xCDu, 0x1Au,  // 15..18: int 1Ah
+          0x29u, 0xDAu,                // 19..20: sub dx, bx
+          0x83u, 0xFAu, 0x02u,         // 21..23: cmp dx, 2
+          0x72u, 0xEDu,                // 24..25: jb loop (-19 -> 26-19 = 7)
+          0xB8u, 0x00u, 0x4Cu,         // 26..28: mov ax, 4C00h
+          0xCDu, 0x21u,                // 29..30: int 21h
+          // 31: fail
+          0xB8u, 0xEEu, 0x4Cu,         // 31..33: mov ax, 4CEEh
+          0xCDu, 0x21u,                // 34..35: int 21h
+      };
+      ext_write_bytes(gdir / "IRQSW.COM", prog);
+      MachineConfig icfg;
+      icfg.game_dir = gdir;
+      icfg.save_dir = sdir;
+      icfg.deterministic = true;
+      X86Machine im(icfg);
+      EXT_TRUE(im.boot("IRQSW.COM"));
+      for (int f = 0; f < 40 && !im.exited(); ++f) {
+        im.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(im.exited());
+      EXT_EQ(im.exit_code(), 0u);
+      EXT_TRUE(im.irq0_count() >= 2u);
+    }
+
+    // Early --skip-intro termination while Space is held (countdown==430) must release Space!
+    {
+      MachineConfig scfg;
+      scfg.game_dir = gdir;
+      scfg.save_dir = sdir;
+      scfg.skip_intro = true;
+      scfg.deterministic = true;
+      X86Machine sm(scfg);
+      EXT_TRUE(sm.boot("M.COM"));
+      const std::uint16_t ls = sm.dos().root_load_seg();
+      const std::uint16_t iseg = static_cast<std::uint16_t>(ls + 0x0400u);
+      const std::uint32_t ilin = static_cast<std::uint32_t>(iseg) << 4;
+      std::memcpy(sm.guest_ram() + ilin, kSynthInt08, sizeof(kSynthInt08));
+      ext_write_le16(sm.guest_ram() + 0x08u * 4u + 0u, 0x0000u);
+      ext_write_le16(sm.guest_ram() + 0x08u * 4u + 2u, iseg);
+      // Run frames until --skip-intro holds Space (0x39)
+      bool saw_space_held = false;
+      for (int f = 0; f < 30; ++f) {
+        sm.run_frame(1.0 / 60.0, 0.002);
+        if (sm.keyboard().is_scancode_down(0x39u)) {
+          saw_space_held = true;
+          break;
+        }
+      }
+      EXT_TRUE(saw_space_held);
+      // Activate a glyph tile so next frame triggers early --skip-intro exit -> Space MUST release!
+      std::array<std::uint8_t, 30> solid{};
+      solid.fill(0xFFu);
+      for (int r = 0; r < 15; ++r) {
+        for (int c = 0; c < 15; ++c) {
+          sm.video().vram_write8(static_cast<std::uint32_t>((16 + r) * 320 + (16 + c)), 0x0Fu);
+        }
+      }
+      sm.glyph_layer().on_big5_glyph_15x15(16, 16, solid, 0x0Fu, false, 0u, 0xA000u, sm.video());
+      sm.video().latch_frame();
+      sm.glyph_layer().sync_and_latch(sm.video());
+      EXT_TRUE(sm.glyph_layer().active_tile_count() > 0);
+      sm.run_frame(1.0 / 60.0, 0.002);
+      EXT_TRUE(!sm.keyboard().is_scancode_down(0x39u));
+      EXT_EQ(sm.effective_speed_multiplier(), 1);
+    }
+  }
+}
+
+// ============================================================================
+// 4. VFS, EmbeddedVfs, Manifest, Cheats, Upscaler, Mailboxes, GlRenderer, CLI
+// ============================================================================
+struct ExtMockGlState {
+  int max_tex = 4096;
+  int compile_ok = 1;
+  int link_ok = 1;
+  int fail_create_shader = 0;
+  int fail_create_prog = 0;
+  pal::gpu::GLenum gl_err = 0;
+  pal::gpu::GLenum fail_tex_err = 0;
+  pal::gpu::GLenum fbo_status = pal::gpu::kGlFramebufferComplete;
+  pal::gpu::GLuint next_id = 1;
+  int draw_calls = 0;
+  int scissor_calls = 0;
+  int tex_sub_calls = 0;
+  std::unordered_set<pal::gpu::GLuint> live_objects;
+};
+ExtMockGlState* g_emg = nullptr;
+
+const pal::gpu::GLubyte* PAL_GL_APIENTRY emg_get_string(pal::gpu::GLenum) {
+  return reinterpret_cast<const pal::gpu::GLubyte*>("3.3.0 ExtMockGL");
+}
+void PAL_GL_APIENTRY emg_get_iv(pal::gpu::GLenum p, pal::gpu::GLint* d) {
+  *d = (p == pal::gpu::kGlMaxTextureSize && g_emg) ? g_emg->max_tex : 3;
+}
+pal::gpu::GLenum PAL_GL_APIENTRY emg_get_error() {
+  if (!g_emg) return 0;
+  const auto e = g_emg->gl_err;
+  g_emg->gl_err = 0;
+  return e;
+}
+void PAL_GL_APIENTRY emg_noop_e(pal::gpu::GLenum) {}
+void PAL_GL_APIENTRY emg_vp(pal::gpu::GLint, pal::gpu::GLint, pal::gpu::GLsizei, pal::gpu::GLsizei) {}
+void PAL_GL_APIENTRY emg_scissor(pal::gpu::GLint, pal::gpu::GLint, pal::gpu::GLsizei, pal::gpu::GLsizei) {
+  if (g_emg) ++g_emg->scissor_calls;
+}
+void PAL_GL_APIENTRY emg_cc(pal::gpu::GLfloat, pal::gpu::GLfloat, pal::gpu::GLfloat, pal::gpu::GLfloat) {}
+void PAL_GL_APIENTRY emg_clr(pal::gpu::GLbitfield) {}
+void PAL_GL_APIENTRY emg_ps(pal::gpu::GLenum, pal::gpu::GLint) {}
+void PAL_GL_APIENTRY emg_gen(pal::gpu::GLsizei n, pal::gpu::GLuint* ids) {
+  for (pal::gpu::GLsizei i = 0; i < n; ++i) {
+    const pal::gpu::GLuint id = g_emg ? g_emg->next_id++ : 1u;
+    ids[i] = id;
+    if (g_emg) g_emg->live_objects.insert(id);
+  }
+}
+void PAL_GL_APIENTRY emg_del(pal::gpu::GLsizei n, const pal::gpu::GLuint* ids) {
+  if (!g_emg || !ids) return;
+  for (pal::gpu::GLsizei i = 0; i < n; ++i) {
+    if (ids[i] != 0u) g_emg->live_objects.erase(ids[i]);
+  }
+}
+void PAL_GL_APIENTRY emg_b2(pal::gpu::GLenum, pal::gpu::GLuint) {}
+void PAL_GL_APIENTRY emg_tp(pal::gpu::GLenum, pal::gpu::GLenum, pal::gpu::GLint) {}
+void PAL_GL_APIENTRY emg_ti(pal::gpu::GLenum, pal::gpu::GLint, pal::gpu::GLint,
+                            pal::gpu::GLsizei, pal::gpu::GLsizei, pal::gpu::GLint,
+                            pal::gpu::GLenum, pal::gpu::GLenum, const void*) {
+  if (g_emg && g_emg->fail_tex_err != 0u) {
+    g_emg->gl_err = g_emg->fail_tex_err;
+  }
+}
+void PAL_GL_APIENTRY emg_ts(pal::gpu::GLenum, pal::gpu::GLint, pal::gpu::GLint,
+                            pal::gpu::GLint, pal::gpu::GLsizei, pal::gpu::GLsizei,
+                            pal::gpu::GLenum, pal::gpu::GLenum, const void*) {
+  if (g_emg) ++g_emg->tex_sub_calls;
+}
+void PAL_GL_APIENTRY emg_fbt(pal::gpu::GLenum, pal::gpu::GLenum, pal::gpu::GLenum,
+                             pal::gpu::GLuint, pal::gpu::GLint) {}
+pal::gpu::GLenum PAL_GL_APIENTRY emg_cfb(pal::gpu::GLenum) {
+  return g_emg ? g_emg->fbo_status : pal::gpu::kGlFramebufferComplete;
+}
+void PAL_GL_APIENTRY emg_rp(pal::gpu::GLint, pal::gpu::GLint, pal::gpu::GLsizei w,
+                            pal::gpu::GLsizei h, pal::gpu::GLenum, pal::gpu::GLenum, void* data) {
+  std::memset(data, 0x33, static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+}
+void PAL_GL_APIENTRY emg_b1(pal::gpu::GLuint) {}
+void PAL_GL_APIENTRY emg_del1(pal::gpu::GLuint id) {
+  if (g_emg && id != 0u) g_emg->live_objects.erase(id);
+}
+void PAL_GL_APIENTRY emg_draw(pal::gpu::GLenum, pal::gpu::GLint, pal::gpu::GLsizei) {
+  if (g_emg) ++g_emg->draw_calls;
+}
+pal::gpu::GLuint PAL_GL_APIENTRY emg_cs(pal::gpu::GLenum) {
+  if (g_emg && g_emg->fail_create_shader) return 0u;
+  const pal::gpu::GLuint id = g_emg ? g_emg->next_id++ : 1u;
+  if (g_emg) g_emg->live_objects.insert(id);
+  return id;
+}
+void PAL_GL_APIENTRY emg_ss(pal::gpu::GLuint, pal::gpu::GLsizei,
+                            const pal::gpu::GLchar* const*, const pal::gpu::GLint*) {}
+void PAL_GL_APIENTRY emg_gsiv(pal::gpu::GLuint, pal::gpu::GLenum p, pal::gpu::GLint* out) {
+  *out = (p == pal::gpu::kGlCompileStatus && g_emg) ? g_emg->compile_ok : 8;
+}
+void PAL_GL_APIENTRY emg_log(pal::gpu::GLuint, pal::gpu::GLsizei m, pal::gpu::GLsizei* l,
+                             pal::gpu::GLchar* buf) {
+  if (m > 0) std::snprintf(buf, static_cast<std::size_t>(m), "err");
+  if (l) *l = 3;
+}
+pal::gpu::GLuint PAL_GL_APIENTRY emg_cp() {
+  if (g_emg && g_emg->fail_create_prog) return 0u;
+  const pal::gpu::GLuint id = g_emg ? g_emg->next_id++ : 1u;
+  if (g_emg) g_emg->live_objects.insert(id);
+  return id;
+}
+void PAL_GL_APIENTRY emg_at(pal::gpu::GLuint, pal::gpu::GLuint) {}
+void PAL_GL_APIENTRY emg_gpiv(pal::gpu::GLuint, pal::gpu::GLenum p, pal::gpu::GLint* out) {
+  *out = (p == pal::gpu::kGlLinkStatus && g_emg) ? g_emg->link_ok : 8;
+}
+pal::gpu::GLint PAL_GL_APIENTRY emg_gu(pal::gpu::GLuint, const pal::gpu::GLchar*) { return 1; }
+void PAL_GL_APIENTRY emg_u1(pal::gpu::GLint, pal::gpu::GLint) {}
+void PAL_GL_APIENTRY emg_u2(pal::gpu::GLint, pal::gpu::GLint, pal::gpu::GLint) {}
+
+void* ext_mock_gl_proc(const char* name) {
+  const std::string_view sv(name);
+  if (sv == "glGetString") return reinterpret_cast<void*>(&emg_get_string);
+  if (sv == "glGetIntegerv") return reinterpret_cast<void*>(&emg_get_iv);
+  if (sv == "glGetError") return reinterpret_cast<void*>(&emg_get_error);
+  if (sv == "glEnable" || sv == "glDisable" || sv == "glActiveTexture") return reinterpret_cast<void*>(&emg_noop_e);
+  if (sv == "glViewport") return reinterpret_cast<void*>(&emg_vp);
+  if (sv == "glScissor") return reinterpret_cast<void*>(&emg_scissor);
+  if (sv == "glClearColor") return reinterpret_cast<void*>(&emg_cc);
+  if (sv == "glClear") return reinterpret_cast<void*>(&emg_clr);
+  if (sv == "glPixelStorei") return reinterpret_cast<void*>(&emg_ps);
+  if (sv == "glGenTextures" || sv == "glGenFramebuffers" || sv == "glGenVertexArrays") return reinterpret_cast<void*>(&emg_gen);
+  if (sv == "glDeleteTextures" || sv == "glDeleteFramebuffers" || sv == "glDeleteVertexArrays") return reinterpret_cast<void*>(&emg_del);
+  if (sv == "glBindTexture" || sv == "glBindFramebuffer") return reinterpret_cast<void*>(&emg_b2);
+  if (sv == "glTexParameteri") return reinterpret_cast<void*>(&emg_tp);
+  if (sv == "glTexImage2D") return reinterpret_cast<void*>(&emg_ti);
+  if (sv == "glTexSubImage2D") return reinterpret_cast<void*>(&emg_ts);
+  if (sv == "glFramebufferTexture2D") return reinterpret_cast<void*>(&emg_fbt);
+  if (sv == "glCheckFramebufferStatus") return reinterpret_cast<void*>(&emg_cfb);
+  if (sv == "glReadPixels") return reinterpret_cast<void*>(&emg_rp);
+  if (sv == "glDeleteShader" || sv == "glDeleteProgram") return reinterpret_cast<void*>(&emg_del1);
+  if (sv == "glBindVertexArray" || sv == "glCompileShader" ||
+      sv == "glLinkProgram" || sv == "glUseProgram") return reinterpret_cast<void*>(&emg_b1);
+  if (sv == "glDrawArrays") return reinterpret_cast<void*>(&emg_draw);
+  if (sv == "glCreateShader") return reinterpret_cast<void*>(&emg_cs);
+  if (sv == "glShaderSource") return reinterpret_cast<void*>(&emg_ss);
+  if (sv == "glGetShaderiv") return reinterpret_cast<void*>(&emg_gsiv);
+  if (sv == "glGetShaderInfoLog" || sv == "glGetProgramInfoLog") return reinterpret_cast<void*>(&emg_log);
+  if (sv == "glCreateProgram") return reinterpret_cast<void*>(&emg_cp);
+  if (sv == "glAttachShader") return reinterpret_cast<void*>(&emg_at);
+  if (sv == "glGetProgramiv") return reinterpret_cast<void*>(&emg_gpiv);
+  if (sv == "glGetUniformLocation") return reinterpret_cast<void*>(&emg_gu);
+  if (sv == "glUniform1i") return reinterpret_cast<void*>(&emg_u1);
+  if (sv == "glUniform2i") return reinterpret_cast<void*>(&emg_u2);
+  return nullptr;
+}
+
+void test_vfs_manifest_cheats_gpu_upscaler_cli() {
+  using namespace pal;
+
+  ExtTempDir td("pal_vfs_ext");
+  const auto gdir = td.path / "game";
+  const auto sdir = td.path / "save";
+  std::filesystem::create_directories(gdir / "SAVES");
+  std::filesystem::create_directories(sdir / "SAVES");
+  ext_write_bytes(gdir / "COPYME.DAT", {1, 2, 3, 4});
+  ext_write_bytes(gdir / "SAVES" / "3.RPG", {5, 6, 7});
+  ext_write_bytes(sdir / "SAVES" / "4.RPG", {8, 9});
+  ext_write_bytes(sdir / "EMPTY.RPG", {});
+  std::error_code ec;
+  std::filesystem::create_symlink(gdir / "COPYME.DAT", gdir / "SYMLINK.DAT", ec);
+  std::filesystem::create_symlink(gdir / "COPYME.DAT", sdir / "SYMW.DAT", ec);
+
+  std::string err;
+  std::vector<EmbeddedRawFile> eraw = {{"EMBWR.DAT", {9, 8, 7}}};
+  auto evfs = EmbeddedGameVfs::from_raw_files(eraw, &err);
+  CaseInsensitiveVfs vfs(gdir, sdir, evfs);
+
+  // Symlink rejected on read & write
+  EXT_TRUE(!vfs.resolve_for_read("SYMLINK.DAT").has_value());
+  EXT_TRUE(!vfs.resolve_for_write("SYMW.DAT", true).has_value());
+  // CoW copy from root_dir & from embedded_vfs
+  auto cow_disk = vfs.resolve_for_write("COPYME.DAT", false);
+  EXT_TRUE(cow_disk.has_value() && cow_disk->parent_path() == sdir);
+  auto cow_emb = vfs.resolve_for_write("EMBWR.DAT", false);
+  EXT_TRUE(cow_emb.has_value() && cow_emb->parent_path() == sdir);
+  EXT_TRUE(!vfs.resolve_for_write("MISSING.DAT", false).has_value());
+
+  // Materialize memory override on write (non-truncate & truncate)
+  vfs.set_memory_override("OV1.DAT", {'X', 'Y'});
+  auto mov1 = vfs.resolve_for_write("OV1.DAT", false);
+  EXT_TRUE(mov1.has_value() && std::filesystem::exists(*mov1));
+  vfs.set_memory_override("OV2.DAT", {'Z'});
+  auto mov2 = vfs.resolve_for_write("OV2.DAT", true);
+  EXT_TRUE(mov2.has_value());
+  vfs.clear_all_memory_overrides();
+
+  // stage_bookmark_save from save_dir index, explicit path, rel path, empty file
+  EXT_TRUE(vfs.stage_bookmark_save("4", &err));
+  EXT_TRUE(vfs.stage_bookmark_save(util::path_to_utf8(gdir / "SAVES" / "3.RPG"), &err));
+  EXT_TRUE(vfs.stage_bookmark_save("SAVES/3.RPG", &err));
+  EXT_TRUE(!vfs.stage_bookmark_save("NONEXIST.RPG", &err));
+  EXT_TRUE(!vfs.stage_bookmark_save(util::path_to_utf8(sdir / "EMPTY.RPG"), &err));
+
+  // Wildcard & subdirectory find_matching
+  EXT_TRUE(!vfs.find_matching("*.*").empty());
+  EXT_TRUE(!vfs.find_matching("C?PY*.D*").empty());
+  EXT_TRUE(vfs.find_matching("C?Z").empty());
+  EXT_TRUE(vfs.find_matching("SAVES/*.RPG").size() >= 2u);
+  EXT_TRUE(vfs.find_matching("../BAD.*").empty());
+  EXT_TRUE(vfs.find_matching(".").empty());
+  EXT_TRUE(!vfs.find_matching("").empty());
+
+  // EmbeddedGameVfs negative validation paths
+  EmbeddedPackedArchive bad{};
+  EXT_TRUE(EmbeddedGameVfs::from_packed(bad, &err) == nullptr);
+  EmbeddedFileDesc fdesc{"A.DAT", 0, 1};
+  bad.files = &fdesc; bad.file_count = 1;
+  EXT_TRUE(EmbeddedGameVfs::from_packed(bad, &err) == nullptr);
+  const std::uint8_t junk[4] = {1, 2, 3, 4};
+  bad.compressed_data = junk; bad.compressed_size = 4; bad.uncompressed_size = 4;
+  EXT_TRUE(EmbeddedGameVfs::from_packed(bad, &err) == nullptr);
+
+  EmbeddedGameVfs::OwnedPackedArchive packed;
+  EXT_TRUE(!EmbeddedGameVfs::pack_raw_files({}, packed, &err));
+  EXT_TRUE(EmbeddedGameVfs::from_raw_files({}, &err) == nullptr);
+  for (const char* bad_name : {"", "A.B.C", "TOOLONGNAME.TXT", "A.TOOLONG",
+                               "CON.DAT", "EMMXXXX0", "A .DAT", "A/B.DAT"}) {
+    std::vector<EmbeddedRawFile> bf = {{bad_name, {1}}};
+    EXT_TRUE(!EmbeddedGameVfs::pack_raw_files(bf, packed, &err));
+  }
+  std::vector<EmbeddedRawFile> ok_f = {{"GOOD.DAT", {1, 2, 3}}};
+  EXT_TRUE(EmbeddedGameVfs::pack_raw_files(ok_f, packed, &err));
+  // Mutate desc to null / bad name / OOB slice / duplicate
+  auto v_null = packed.view;
+  EmbeddedFileDesc d_null{nullptr, 0, 1};
+  v_null.files = &d_null;
+  EXT_TRUE(EmbeddedGameVfs::from_packed(v_null, &err) == nullptr);
+  auto v_badn = packed.view;
+  EmbeddedFileDesc d_badn{"BAD..DAT", 0, 1};
+  v_badn.files = &d_badn;
+  EXT_TRUE(EmbeddedGameVfs::from_packed(v_badn, &err) == nullptr);
+  auto v_oob = packed.view;
+  EmbeddedFileDesc d_oob{"GOOD.DAT", 0, 999};
+  v_oob.files = &d_oob;
+  EXT_TRUE(EmbeddedGameVfs::from_packed(v_oob, &err) == nullptr);
+  auto v_dup = packed.view;
+  EmbeddedFileDesc d_dup[2] = {{"GOOD.DAT", 0, 1}, {"good.dat", 1, 1}};
+  v_dup.files = d_dup; v_dup.file_count = 2;
+  EXT_TRUE(EmbeddedGameVfs::from_packed(v_dup, &err) == nullptr);
+  EXT_TRUE(!evfs->contains_file("sub/file.dat"));
+  EXT_TRUE(evfs->find_file("sub/file.dat").empty());
+  EXT_TRUE(evfs->find_file("NOPE.DAT").empty());
+
+  // game_manifest: multi-block SHA-256 + pal_game_dir.txt hint + SHA mismatch
+  std::vector<std::uint8_t> msg60(60, 'a');
+  EXT_EQ(sha256_hex(msg60).size(), 64u);
+  std::vector<std::uint8_t> msg130(130, 'b');
+  EXT_EQ(sha256_hex(msg130).size(), 64u);
+
+  const auto mdir = td.path / "manifest_dir";
+  std::filesystem::create_directories(mdir);
+  ext_write_bytes(mdir / "SETUP.DAT", std::vector<std::uint8_t>(20, 0x01));
+  ext_write_bytes(mdir / "WORD.DAT", std::vector<std::uint8_t>(5650, 0x00));  // exact size, wrong SHA
+  ext_write_bytes(mdir / "PAL!.EXE", std::vector<std::uint8_t>(102831, 0x00));
+  const auto hint_dir = td.path / "exe_holder";
+  std::filesystem::create_directories(hint_dir);
+  {
+    std::ofstream hofs(hint_dir / "pal_game_dir.txt");
+    hofs << util::path_to_utf8(mdir) << "\n";
+  }
+  const auto mchk = resolve_and_verify_game_dir("", hint_dir / "pal-linux");
+  EXT_TRUE(!mchk.ok && !mchk.errors.empty());
+
+  // CheatEngine: .RPG on_file_io + MUS.MKF DGROUP New Game anchoring + set_config + reset
+  {
+    std::vector<std::uint8_t> ram(0xA0000u, 0u);
+    constexpr std::uint32_t kDgroup = 0x20000u;
+    std::memcpy(ram.data() + kDgroup + 0x11D0u, "MUS.MKF", 7);
+    ext_write_le32(ram.data() + kDgroup + 0x0E08u, 250u);  // dwCash
+    constexpr std::uint32_t kRoles = 0x35000u;
+    for (int i = 0; i < 6; ++i) {
+      ext_write_le16(ram.data() + kRoles + 3u * 12u + i * 2, CheatEngine::kHeroNameIds[static_cast<std::size_t>(i)]);
+      ext_write_le16(ram.data() + kRoles + 6u * 12u + i * 2, 5u);
+      ext_write_le16(ram.data() + kRoles + 7u * 12u + i * 2, 100u);
+      ext_write_le16(ram.data() + kRoles + 8u * 12u + i * 2, 50u);
+    }
+    CheatConfig cc;
+    cc.inf_cash = true;
+    cc.inf_hp = true;
+    CheatEngine ce(cc);
+    XmsManager xms;
+    Keyboard8042 kbd;
+    ce.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);
+    EXT_TRUE(ce.anchored());
+    EXT_EQ(ext_read_le32(ram.data() + kDgroup + 0x0E08u), 9999999u);
+
+    // .RPG load observation via on_file_io
+    ce.reset();
+    cc.all_items = true;
+    cc.inf_items = true;
+    ce.set_config(cc);
+    constexpr std::uint32_t kSave = 0x40000u;
+    std::memcpy(ram.data() + kSave + CheatEngine::kSaveOffPlayerRoles,
+                ram.data() + kRoles, CheatEngine::kPlayerRolesBytes);
+    ce.on_file_io("1.RPG", false, 0u, kSave, 0x1000u, ram.data(), ram.size());
+    EXT_TRUE(ce.anchored());
+    ce.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);
+    EXT_EQ(ext_read_le16(ram.data() + kSave + CheatEngine::kSaveOffInventory + 2u), 99u);
+  }
+
+  // PixelUpscaler: canvas disabled/enabled, normalize_dirty_rects, 1x/2x/4x glyph compositing, internal workers
+  {
+    std::vector<UpscaleDirtyRect> norm_out;
+    const std::vector<UpscaleDirtyRect> raw = {
+        {false, false, 0, 0, 10, 10},
+        {true, false, -5, -5, 25, 25},
+        {true, false, 10, 0, 20, 20},
+        {true, false, 0, 20, 30, 10},
+    };
+    const auto bbox = normalize_dirty_rects(raw, 320, 200, norm_out);
+    EXT_TRUE(bbox.has_changes && !norm_out.empty());
+
+    VgaMode13Video vid;
+    GlyphLayer4x gl;
+    std::array<std::uint8_t, 30> bits{};
+    bits.fill(0xAAu);
+    for (int r = 0; r < 15; ++r) {
+      for (int c = 0; c < 15; ++c) {
+        vid.vram_write8(static_cast<std::uint32_t>((16 + r) * 320 + (16 + c)), 0x0Fu);
+      }
+    }
+    gl.on_big5_glyph_15x15(16, 16, bits, 0x0Fu, true, 0u, 0xA000u, vid);
+    vid.latch_frame();
+    gl.sync_and_latch(vid);
+
+    PixelUpscaler up(2);  // Uses internal worker threads (no external ThreadPool)
+    up.set_canvas_enabled(false);
+    EXT_TRUE(!up.canvas_enabled());
+    up.set_canvas_enabled(true);
+    for (UpscaleMode mode : {UpscaleMode::Nearest, UpscaleMode::Sharp2x,
+                             UpscaleMode::Scale2x, UpscaleMode::Xbr2x,
+                             UpscaleMode::Xbr4x}) {
+      up.set_mode(mode);
+      const auto dr = up.upscale_from_video(vid, &gl, true);
+      EXT_TRUE(dr.has_changes);
+    }
+    // Zero-change fast path
+    const auto noop_dr = up.upscale_from_video(vid, &gl, false);
+    EXT_TRUE(!noop_dr.has_changes);
+    UpscaleMode dummy_m = UpscaleMode::Nearest;
+    EXT_TRUE(!PixelUpscaler::parse_mode("invalid_mode", dummy_m));
+  }
+
+  // FrameMailbox, GpuFrameMailbox, GlRenderer incremental & error paths
+  {
+    FrameMailbox fm;
+    EXT_TRUE(!FrameMailbox::tile_output_rect(-1, 1, 320, 200).has_changes);
+    EXT_TRUE(FrameMailbox::tile_output_rect(0, 2, 640, 400).has_changes);
+    std::vector<std::uint32_t> argb(320 * 200, 0xFF223344u);
+    UpscaleDirtyRect full{true, true, 0, 0, 320, 200};
+    fm.publish(argb, 320, 200, UpscaleMode::Nearest,
+               std::span<const UpscaleDirtyRect>(&full, 1), HostStatus{}, FrameProfileRow{});
+    EXT_TRUE(fm.acquire() != nullptr);
+    EXT_TRUE(fm.acquire() == nullptr);
+    EXT_TRUE(fm.current_acquired() != nullptr);
+    // Partial dirty rects across 2 stacked rows -> vertical merge
+    UpscaleDirtyRect part[2] = {{true, false, 0, 0, 16, 16}, {true, false, 0, 16, 16, 16}};
+    fm.publish(argb, 320, 200, UpscaleMode::Nearest, part, HostStatus{}, FrameProfileRow{});
+    const auto* sl = fm.acquire();
+    EXT_TRUE(sl != nullptr);
+    std::vector<UpscaleDirtyRect> ch;
+    EXT_TRUE(FrameMailbox::changed_rects(*sl, 1u, ch) == 16u * 32u);
+    // Timeout & notify_waiters
+    EXT_TRUE(!fm.wait_for_fresh_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+    fm.notify_waiters();
+    EXT_TRUE(!fm.wait_for_fresh_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+
+    // GpuFrameMailbox + GlRenderer incremental & error paths
+    VgaMode13Video vid;
+    GlyphLayer4x gl;
+    std::array<std::uint8_t, 30> bits{};
+    bits.fill(0x55u);
+    for (int r = 0; r < 15; ++r) {
+      for (int c = 0; c < 15; ++c) {
+        vid.vram_write8(static_cast<std::uint32_t>((16 + r) * 320 + (16 + c)), 0x0Fu);
+      }
+    }
+    gl.on_big5_glyph_15x15(16, 16, bits, 0x0Fu, true, 0u, 0xA000u, vid);
+    vid.latch_frame();
+    gl.sync_and_latch(vid);
+
+    GpuFrameMailbox gfm;
+    auto make_gvi = [&](UpscaleMode mode) {
+      return GpuVideoInput{
+          .src_w = 320, .src_h = 200, .mode = mode,
+          .vram = vid.latched_vram().data(),
+          .vram_tile_gen = vid.latched_vram_tile_gen().data(),
+          .palette_argb = &vid.latched_palette_argb(),
+          .palette_gen = vid.palette_generation(),
+          .glyph_tiles = vid.latched_glyph_tiles().data(),
+          .glyph_tile_gen = vid.latched_glyph_tile_gen().data(),
+          .glyph_gen = vid.latched_glyph_generation(),
+      };
+    };
+    auto make_gti = [&](bool active) {
+      return GpuTextInput{
+          .active = active,
+          .text_4x_argb = gl.latched_argb().data(),
+          .text_tile_gen = gl.latched_tile_gen().data(),
+          .text_gen = gl.generation(),
+      };
+    };
+
+    ExtMockGlState st;
+    g_emg = &st;
+    gpu::GlProcs procs;
+    EXT_TRUE(procs.load(&ext_mock_gl_proc));
+    gpu::GlRenderer rend;
+    std::string gerr;
+
+    // Init failure paths (each must leak zero GL handles!)
+    st.max_tex = 1024;
+    EXT_TRUE(!rend.init(procs, &gerr));
+    EXT_EQ(st.live_objects.size(), 0u);
+    st.max_tex = 4096;
+    st.fail_create_shader = 1;
+    EXT_TRUE(!rend.init(procs, &gerr));
+    EXT_EQ(st.live_objects.size(), 0u);
+    st.fail_create_shader = 0;
+    st.fail_create_prog = 1;
+    EXT_TRUE(!rend.init(procs, &gerr));
+    EXT_EQ(st.live_objects.size(), 0u);
+    st.fail_create_prog = 0;
+    st.fail_tex_err = 0x0502u;
+    EXT_TRUE(!rend.init(procs, &gerr));
+    EXT_EQ(st.live_objects.size(), 0u);
+    st.fail_tex_err = 0;
+    st.gl_err = 0;
+    EXT_TRUE(rend.init(procs, &gerr));
+
+    // ensure_text_texture() glTexImage2D failure must delete leaked texture cleanly
+    st.fail_tex_err = 0x0505u;
+    gfm.publish(make_gvi(UpscaleMode::Xbr4x), make_gti(true), true, HostStatus{}, FrameProfileRow{});
+    EXT_TRUE(!rend.upload_and_compose(*gfm.acquire()).ok);
+    st.fail_tex_err = 0;
+    st.gl_err = 0;
+
+    // Frame 1: full compose with text active
+    gfm.publish(make_gvi(UpscaleMode::Xbr4x), make_gti(true), true, HostStatus{}, FrameProfileRow{});
+    const auto* s1 = gfm.acquire();
+    EXT_TRUE(s1 != nullptr);
+    auto r1 = rend.upload_and_compose(*s1);
+    EXT_TRUE(r1.ok && r1.recomposed);
+
+    // Frame 2: zero changes -> recomposed == false!
+    gfm.publish(make_gvi(UpscaleMode::Xbr4x), make_gti(true), false, HostStatus{}, FrameProfileRow{});
+    const auto* s2 = gfm.acquire();
+    auto r2 = rend.upload_and_compose(*s2);
+    EXT_TRUE(r2.ok && !r2.recomposed);
+
+    // Frame 3: matching 15x15 VRAM + live Big5 text update -> scissored partial Pass 1 + text upload!
+    for (int r = 0; r < 15; ++r) {
+      for (int c = 0; c < 15; ++c) {
+        vid.vram_write8(static_cast<std::uint32_t>((100 + r) * 320 + (100 + c)), 0x77u);
+      }
+    }
+    gl.on_big5_glyph_15x15(100, 100, bits, 0x77u, false, 0u, 0xA000u, vid);
+    vid.latch_frame();
+    gl.sync_and_latch(vid);
+    EXT_TRUE(gl.has_active_glyphs());
+    st.scissor_calls = 0;
+    st.tex_sub_calls = 0;
+    gfm.publish(make_gvi(UpscaleMode::Xbr4x), make_gti(true), false, HostStatus{}, FrameProfileRow{});
+    const auto* s3 = gfm.acquire();
+    auto r3 = rend.upload_and_compose(*s3);
+    EXT_TRUE(r3.ok && r3.recomposed && st.scissor_calls > 0 && st.tex_sub_calls > 0);
+
+    // Frame 4: deactivate text (bumps text_epoch_), then re-activate & switch mode to Nearest
+    gfm.publish(make_gvi(UpscaleMode::Nearest), make_gti(false), false, HostStatus{}, FrameProfileRow{});
+    EXT_TRUE(rend.upload_and_compose(*gfm.acquire()).ok);
+    gfm.publish(make_gvi(UpscaleMode::Scale2x), make_gti(true), false, HostStatus{}, FrameProfileRow{});
+    EXT_TRUE(rend.upload_and_compose(*gfm.acquire()).ok);
+    gfm.publish(make_gvi(UpscaleMode::Xbr2x), make_gti(true), false, HostStatus{}, FrameProfileRow{});
+    EXT_TRUE(rend.upload_and_compose(*gfm.acquire()).ok);
+
+    // Zero drawable present & uninitialized readback fail + zero handle leaks on shutdown
+    rend.present(0, 0, 0, 0, 0, 0);
+    gfm.notify_waiters();
+    EXT_TRUE(!gfm.wait_for_fresh_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+    rend.shutdown();
+    EXT_EQ(st.live_objects.size(), 0u);
+    std::vector<std::uint32_t> rb;
+    EXT_TRUE(!rend.readback_composed_argb(rb));
+    g_emg = nullptr;
+  }
+
+  // RuntimeCli: --help, embedded archive valid & corrupt, verify_manifest fail
+  {
+    std::ostringstream out, err_s;
+    EXT_EQ(run_runtime_cli({"pal-linux", "--help"}, "pal-linux",
+                           td.path / "pal-linux", out, err_s, false),
+           0);
+    EXT_TRUE(out.str().find("--cheat-preset") != std::string::npos);
+
+    // Verify manifest failure path
+    out.str(""); err_s.str("");
+    EXT_EQ(run_runtime_cli({"pal-linux", "--game-dir", util::path_to_utf8(gdir),
+                            "--headless-script", "quit"},
+                           "pal-linux", td.path / "pal-linux", out, err_s, true),
+           1);
+    EXT_TRUE(err_s.str().find("verification failed") != std::string::npos);
+
+    // Valid embedded archive headless boot!
+    const std::vector<std::uint8_t> exit_com = {0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u};
+    std::vector<EmbeddedRawFile> erf = {{"PAL!.EXE", exit_com}};
+    EmbeddedGameVfs::OwnedPackedArchive emb_pack;
+    EXT_TRUE(EmbeddedGameVfs::pack_raw_files(erf, emb_pack, &err));
+    out.str(""); err_s.str("");
+    EXT_EQ(run_runtime_cli({"pal-linux", "--headless-script", "frames:2;quit"},
+                           "pal-linux", td.path / "pal-linux", out, err_s, true,
+                           &emb_pack.view),
+           0);
+
+    // Corrupt embedded archive -> returns 1
+    auto bad_view = emb_pack.view;
+    bad_view.uncompressed_crc32 ^= 0xDEADBEEFu;
+    out.str(""); err_s.str("");
+    EXT_EQ(run_runtime_cli({"pal-linux", "--headless-script", "quit"},
+                           "pal-linux", td.path / "pal-linux", out, err_s, true,
+                           &bad_view),
+           1);
+  }
+}
+
+}  // namespace
+
+// ============================================================================
+// 5. SdlHostTestPeer: comprehensive interactive & SDL event/render coverage
+// ============================================================================
+namespace pal {
+
+struct SdlHostTestPeer {
+  static void run_all() {
+    // Set dummy video & audio drivers portably on main thread (POSIX + Windows)
+    // before any host spawns threads, and restore afterwards.
+    const char* prev_vdrv = std::getenv("SDL_VIDEODRIVER");
+    const char* prev_adrv = std::getenv("SDL_AUDIODRIVER");
+    const std::string saved_vdrv = prev_vdrv ? prev_vdrv : "";
+    const std::string saved_adrv = prev_adrv ? prev_adrv : "";
+    auto set_env_portable = [](const char* k, const char* v) {
+#ifdef _WIN32
+      _putenv_s(k, v ? v : "");
+#else
+      if (v != nullptr) setenv(k, v, 1);
+      else unsetenv(k);
+#endif
+    };
+    set_env_portable("SDL_VIDEODRIVER", "dummy");
+    set_env_portable("SDL_AUDIODRIVER", "dummy");
+    struct RestoreEnv {
+      bool had_v; std::string v;
+      bool had_a; std::string a;
+      ~RestoreEnv() {
+#ifdef _WIN32
+        _putenv_s("SDL_VIDEODRIVER", had_v ? v.c_str() : "");
+        _putenv_s("SDL_AUDIODRIVER", had_a ? a.c_str() : "");
+#else
+        if (had_v) setenv("SDL_VIDEODRIVER", v.c_str(), 1);
+        else unsetenv("SDL_VIDEODRIVER");
+        if (had_a) setenv("SDL_AUDIODRIVER", a.c_str(), 1);
+        else unsetenv("SDL_AUDIODRIVER");
+#endif
+      }
+    } restore_env{prev_vdrv != nullptr, saved_vdrv, prev_adrv != nullptr, saved_adrv};
+
+    // 1. Static geometry helpers
+    const auto c1 = SdlHost::clamp_initial_window_size(1280, 960, 0, 0, AspectMode::Crt4x3);
+    EXT_EQ(c1.w, 1280);
+    const auto c2 = SdlHost::clamp_initial_window_size(1280, 960, 1920, 1080, AspectMode::Crt4x3);
+    EXT_EQ(c2.w, 1280);
+    const auto c3 = SdlHost::clamp_initial_window_size(2560, 1920, 1366, 768, AspectMode::Crt4x3);
+    EXT_TRUE(c3.w <= 1366 && c3.h <= 768);
+
+    int sx = 0, sy = 0, wx = 0, wy = 0;
+    SdlHost::map_window_to_screen(640, 480, 1280, 960, 2560, 1920, AspectMode::Crt4x3, sx, sy);
+    EXT_EQ(sx, 160);
+    EXT_EQ(sy, 100);
+    SdlHost::map_screen_to_window(160, 100, 1280, 960, 2560, 1920, AspectMode::Crt4x3, wx, wy);
+    EXT_TRUE(wx >= 638 && wx <= 642);
+    SdlHost::map_window_to_screen(160, 100, 0, 0, 0, 0, AspectMode::Square16x10, sx, sy);
+    SdlHost::map_screen_to_window(160, 100, 0, 0, 0, 0, AspectMode::Square16x10, wx, wy);
+
+    ExtTempDir td("pal_sdl_peer");
+    const auto gdir = td.path / "g";
+    const auto sdir = td.path / "s";
+    std::filesystem::create_directories(gdir);
+    std::filesystem::create_directories(sdir);
+
+    // Self-exiting synthetic COM: paints Mode 13h, waits 3 BIOS PIT ticks
+    // (~165ms via INT 1Ah) so multiple interactive frames are guaranteed to
+    // render & present into interactive_prof.tsv, then exits via INT 21h 4Ch!
+    const std::vector<std::uint8_t> finite_com = {
+        0xB8u, 0x13u, 0x00u, 0xCDu, 0x10u,        // Mode 13h
+        0xB8u, 0x00u, 0xA0u, 0x8Eu, 0xC0u,        // es = A000
+        0x31u, 0xFFu, 0xB0u, 0x3Cu,               // di = 0, al = 0x3C
+        0xB9u, 0x00u, 0x10u, 0xF3u, 0xAAu,        // rep stosb 4096
+        0xFBu,                                    // sti
+        0xB4u, 0x00u, 0xCDu, 0x1Au,               // int 1Ah -> dx = start_tick
+        0x89u, 0xD3u,                             // mov bx, dx
+        // wait_loop:
+        0xB4u, 0x00u, 0xCDu, 0x1Au,               // int 1Ah
+        0x29u, 0xDAu,                             // sub dx, bx
+        0x83u, 0xFAu, 0x03u,                      // cmp dx, 3
+        0x72u, 0xF5u,                             // jb wait_loop (-11)
+        0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u,        // exit 0
+    };
+    ext_write_bytes(gdir / "FINITE.COM", finite_com);
+
+    // 2. Direct interactive SdlHost internals via friend access
+    {
+      HostOptions opts;
+      opts.game_dir = gdir;
+      opts.save_dir = sdir;
+      opts.exe_name = "FINITE.COM";
+      opts.renderer = RendererPreference::Cpu;
+      opts.upscale_mode = UpscaleMode::Nearest;
+      opts.window_scale = 2;
+      opts.threads = 2;
+      opts.profile_frames_path = td.path / "peer_prof.tsv";
+
+      SdlHost host(opts);
+      EXT_TRUE(host.profiler_.open(opts.profile_frames_path));
+      EXT_TRUE(host.init_sdl());
+      EXT_TRUE(host.window_ != nullptr);
+      EXT_TRUE(host.renderer_ != nullptr);
+      EXT_TRUE(host.texture_ != nullptr);
+
+      // Audio callback (valid, odd remainder, invalid) — lock device so
+      // SDL's background audio thread cannot race on the SPSC consumer side.
+      std::array<std::uint8_t, 5003> abuf{};
+      if (host.audio_dev_ != 0) SDL_LockAudioDevice(host.audio_dev_);
+      SdlHost::sdl_audio_callback(&host, abuf.data(), static_cast<int>(abuf.size()));
+      SdlHost::sdl_audio_callback(&host, abuf.data(), 0);
+      SdlHost::sdl_audio_callback(nullptr, abuf.data(), 64);
+      if (host.audio_dev_ != 0) SDL_UnlockAudioDevice(host.audio_dev_);
+
+      // Texture & renderer recreate & render reset
+      EXT_TRUE(!host.recreate_frame_texture(0, 0, UpscaleMode::Nearest));
+      EXT_TRUE(host.recreate_frame_texture(640, 400, UpscaleMode::Scale2x));
+      EXT_TRUE(host.recreate_renderer_after_reset());
+      EXT_TRUE(host.recreate_frame_texture(320, 200, UpscaleMode::Nearest));
+      host.handle_render_reset(false);
+      host.handle_render_reset(true);
+
+      // Keydown / keyup: all QoL hotkeys + behavioral assertions + every XT key + WASD + repeats
+      auto make_kev = [](SDL_Keycode sym, Uint16 mod = 0, Uint8 rep = 0,
+                         SDL_Scancode sc = SDL_SCANCODE_UNKNOWN) {
+        SDL_KeyboardEvent k{};
+        k.keysym.sym = sym;
+        k.keysym.mod = mod;
+        k.keysym.scancode = sc;
+        k.repeat = rep;
+        return k;
+      };
+      host.handle_keydown(make_kev(SDLK_TAB));
+      host.handle_keydown(make_kev(SDLK_TAB, 0, 1));
+      host.handle_keyup(make_kev(SDLK_TAB));
+      host.handle_keydown(make_kev(SDLK_F4));
+      host.handle_keydown(make_kev(SDLK_F5));
+      EXT_EQ(host.aspect_mode_, AspectMode::Crt4x3);
+      host.handle_keydown(make_kev(SDLK_F7));
+      EXT_EQ(host.aspect_mode_, AspectMode::Square16x10);
+      host.handle_keydown(make_kev(SDLK_F7));
+      EXT_EQ(host.aspect_mode_, AspectMode::Crt4x3);
+      host.handle_keydown(make_kev(SDLK_F11));
+      host.handle_keydown(make_kev(SDLK_RETURN, KMOD_ALT));
+      host.handle_keydown(make_kev(SDLK_SPACE, 0, 1));  // Repeat ignored
+      EXT_EQ(host.machine_.base_speed_multiplier(), 2);  // F4 cycled 1x -> 2x
+      EXT_EQ(host.upscaler_.mode(), UpscaleMode::Sharp2x);  // F5 cycled Nearest -> Sharp2x
+
+      const SDL_Keycode all_keys[] = {
+          SDLK_ESCAPE, SDLK_1, SDLK_2, SDLK_3, SDLK_4, SDLK_5, SDLK_6, SDLK_7,
+          SDLK_8, SDLK_9, SDLK_0, SDLK_MINUS, SDLK_EQUALS, SDLK_BACKSPACE,
+          SDLK_q, SDLK_w, SDLK_e, SDLK_r, SDLK_t, SDLK_y, SDLK_u, SDLK_i,
+          SDLK_o, SDLK_p, SDLK_LEFTBRACKET, SDLK_RIGHTBRACKET, SDLK_RETURN,
+          SDLK_LCTRL, SDLK_a, SDLK_s, SDLK_d, SDLK_f, SDLK_g, SDLK_h, SDLK_j,
+          SDLK_k, SDLK_l, SDLK_SEMICOLON, SDLK_QUOTE, SDLK_BACKQUOTE,
+          SDLK_LSHIFT, SDLK_BACKSLASH, SDLK_z, SDLK_x, SDLK_c, SDLK_v, SDLK_b,
+          SDLK_n, SDLK_m, SDLK_COMMA, SDLK_PERIOD, SDLK_SLASH, SDLK_RSHIFT,
+          SDLK_LALT, SDLK_SPACE, SDLK_F1, SDLK_F2, SDLK_F3, SDLK_F6, SDLK_F8,
+          SDLK_F9, SDLK_F10, SDLK_HOME, SDLK_UP, SDLK_PAGEUP, SDLK_LEFT,
+          SDLK_RIGHT, SDLK_END, SDLK_DOWN, SDLK_PAGEDOWN, SDLK_PRINTSCREEN,
+      };
+      for (SDL_Keycode k : all_keys) {
+        host.handle_keydown(make_kev(k));
+        host.handle_keyup(make_kev(k));
+      }
+      // --wasd + modifier change between keydown and keyup must release the originally emitted XT scancode!
+      host.opts_.wasd_movement = true;
+      for (SDL_Keycode k : {SDLK_w, SDLK_a, SDLK_s, SDLK_d}) {
+        host.handle_keydown(make_kev(k));
+        host.handle_keyup(make_kev(k));
+      }
+      host.handle_keydown(make_kev(SDLK_w, 0, 0, SDL_SCANCODE_W));
+      EXT_EQ(host.pressed_xt_scancodes_[SDL_SCANCODE_W], 0x48u);
+      EXT_TRUE(host.machine_.keyboard().is_scancode_down(0x48u));
+      // Release W while holding Ctrl -> must still release Up (0x48), not leave it stuck!
+      host.handle_keyup(make_kev(SDLK_w, KMOD_LCTRL, 0, SDL_SCANCODE_W));
+      EXT_EQ(host.pressed_xt_scancodes_[SDL_SCANCODE_W], 0u);
+      EXT_TRUE(!host.machine_.keyboard().is_scancode_down(0x48u));
+      host.opts_.wasd_movement = false;
+
+      // Gamepad axes & D-Pad independence + button release on close_gamepad()
+      host.set_gamepad_dir(-1, true);
+      host.handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTX, -20000);
+      EXT_TRUE(host.gamepad_dirs_[2]);
+      host.handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTX, 20000);
+      EXT_TRUE(host.gamepad_dirs_[3] && !host.gamepad_dirs_[2]);
+      host.handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTX, 0);
+      EXT_TRUE(!host.gamepad_dirs_[3]);
+      host.handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTY, -20000);
+      host.handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTY, 20000);
+      host.handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTY, 0);
+      // Hold D-Pad Left -> analog deadzone jitter must NOT cancel D-Pad Left!
+      host.handle_gamepad_button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, true);
+      EXT_TRUE(host.gamepad_dirs_[2]);
+      host.handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTX, 0);
+      EXT_TRUE(host.gamepad_dirs_[2]);
+      host.handle_gamepad_button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, false);
+      EXT_TRUE(!host.gamepad_dirs_[2]);
+      // Held button A must be released by close_gamepad()
+      host.handle_gamepad_button(SDL_CONTROLLER_BUTTON_A, true);
+      EXT_TRUE(host.gamepad_held_scancodes_[0x39u]);
+      host.close_gamepad();
+      EXT_TRUE(!host.gamepad_held_scancodes_[0x39u]);
+      EXT_TRUE(!host.machine_.keyboard().is_scancode_down(0x39u));
+      for (std::uint8_t btn : {
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_DPAD_UP),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_DPAD_DOWN),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_DPAD_LEFT),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_DPAD_RIGHT),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_A),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_B),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_X),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_Y),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_LEFTSHOULDER),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_START),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_BACK),
+               static_cast<std::uint8_t>(SDL_CONTROLLER_BUTTON_GUIDE),
+           }) {
+        host.handle_gamepad_button(btn, true);
+        host.handle_gamepad_button(btn, false);
+      }
+
+      // Host events queue (1:1 screen-space Warp 0..319 & Cursor) -> drain_host_events()
+      {
+        HostEvent wev;
+        wev.type = HostEvent::Type::Warp;
+        wev.x = 160;
+        wev.y = 100;
+        host.event_queue_.push(wev);
+        HostEvent cev;
+        cev.type = HostEvent::Type::Cursor;
+        cev.shape = host.machine_.mouse().cursor_shape();
+        cev.visible = true;
+        host.event_queue_.push(cev);
+        host.drain_host_events();
+        EXT_TRUE(host.cached_cursor_visible_);
+      }
+
+      // Push synthetic SDL events and drain via process_sdl_events()
+      auto push_ev = [](const SDL_Event& ev) {
+        SDL_Event copy = ev;
+        SDL_PushEvent(&copy);
+      };
+      {
+        SDL_Event ev{};
+        ev.type = SDL_WINDOWEVENT;
+        ev.window.event = SDL_WINDOWEVENT_RESIZED;
+        host.cached_cursor_scale_ = 0;
+        push_ev(ev);
+        ev.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+        push_ev(ev);
+
+        ev = SDL_Event{};
+        ev.type = SDL_MOUSEMOTION;
+        ev.motion.x = 320; ev.motion.y = 240;
+        push_ev(ev);
+
+        for (Uint8 b : {Uint8(SDL_BUTTON_LEFT), Uint8(SDL_BUTTON_RIGHT), Uint8(SDL_BUTTON_MIDDLE)}) {
+          ev = SDL_Event{};
+          ev.type = SDL_MOUSEBUTTONDOWN;
+          ev.button.button = b; ev.button.x = 320; ev.button.y = 240;
+          push_ev(ev);
+          ev.type = SDL_MOUSEBUTTONUP;
+          push_ev(ev);
+        }
+
+        ev = SDL_Event{};
+        ev.type = SDL_KEYDOWN; ev.key.keysym.sym = SDLK_SPACE;
+        push_ev(ev);
+        ev.type = SDL_KEYUP;
+        push_ev(ev);
+
+        ev = SDL_Event{};
+        ev.type = SDL_CONTROLLERAXISMOTION;
+        ev.caxis.axis = SDL_CONTROLLER_AXIS_LEFTX; ev.caxis.value = 0;
+        push_ev(ev);
+        ev = SDL_Event{};
+        ev.type = SDL_CONTROLLERBUTTONDOWN;
+        ev.cbutton.button = SDL_CONTROLLER_BUTTON_A;
+        push_ev(ev);
+        ev.type = SDL_CONTROLLERBUTTONUP;
+        push_ev(ev);
+
+        ev = SDL_Event{};
+        ev.type = SDL_CONTROLLERDEVICEADDED; push_ev(ev);
+        ev.type = SDL_CONTROLLERDEVICEREMOVED; push_ev(ev);
+        ev.type = SDL_RENDER_TARGETS_RESET; push_ev(ev);
+        ev.type = SDL_RENDER_DEVICE_RESET; push_ev(ev);
+        ev.type = SDL_AUDIODEVICEREMOVED;
+        ev.adevice.iscapture = 0;
+        ev.adevice.which = host.audio_dev_;
+        push_ev(ev);
+        ev.type = SDL_AUDIODEVICEADDED;
+        ev.adevice.iscapture = 0;
+        push_ev(ev);
+        ev = SDL_Event{};
+        ev.type = SDL_QUIT;
+        push_ev(ev);
+
+        bool running = true;
+        host.process_sdl_events(running);
+        EXT_TRUE(!running);
+        // Verify focus-loss cleared held keyboard/gamepad state
+        EXT_TRUE(!host.gamepad_dirs_[0] && !host.gamepad_dirs_[1] &&
+                 !host.gamepad_dirs_[2] && !host.gamepad_dirs_[3]);
+        EXT_TRUE(!host.gamepad_held_scancodes_[0x39u]);
+        // Audio hotplug removed->added must re-enable audio output cleanly
+        EXT_TRUE(host.machine_.audio().output_enabled() || host.audio_dev_ == 0u);
+      }
+
+      // upload_rects (empty, partial <60%, full >60%) & present_slot
+      std::vector<std::uint32_t> argb(320 * 200, 0xFF445566u);
+      EXT_EQ(host.upload_rects(argb.data(), {}), 0u);
+      UpscaleDirtyRect part{true, false, 0, 0, 32, 32};
+      EXT_EQ(host.upload_rects(argb.data(), std::span<const UpscaleDirtyRect>(&part, 1)), 1024u);
+      UpscaleDirtyRect full{true, true, 0, 0, 320, 200};
+      EXT_EQ(host.upload_rects(argb.data(), std::span<const UpscaleDirtyRect>(&full, 1)), 64000u);
+
+      FrameMailbox::Slot slot;
+      slot.gen = 1u;
+      slot.w = 640;
+      slot.h = 400;
+      slot.scale = 2;
+      slot.mode = UpscaleMode::Scale2x;
+      slot.argb.assign(640u * 400u, 0xFF112233u);
+      slot.tile_gen.fill(1u);
+      slot.status.mode = UpscaleMode::Scale2x;
+      slot.status.speed_multiplier = 2;
+      EXT_TRUE(host.present_slot(slot));
+
+      // present_gpu_slot & handle_render_reset under mock GlRenderer (safe under dummy
+      // video driver; avoid calling SDL_GL_SwapWindow on a non-GL real desktop window)
+      ExtMockGlState gst;
+      g_emg = &gst;
+      gpu::GlProcs procs;
+      EXT_TRUE(procs.load(&ext_mock_gl_proc));
+      host.gl_renderer_ = std::make_unique<gpu::GlRenderer>();
+      EXT_TRUE(host.gl_renderer_->init(procs));
+      host.render_backend_ = RenderBackendKind::OpenGL33;
+      host.handle_render_reset(true);
+      EXT_TRUE(host.recreate_renderer_after_reset());
+
+      const char* active_vdrv = SDL_GetCurrentVideoDriver();
+      const bool safe_dummy_swap =
+          (active_vdrv != nullptr && std::string_view(active_vdrv) == "dummy");
+
+      GpuFrameMailbox::Slot gslot;
+      gslot.gen = 1u;
+      gslot.src_w = 320;
+      gslot.src_h = 200;
+      gslot.out_w = 1280;
+      gslot.out_h = 800;
+      gslot.scale = 4;
+      gslot.mode = UpscaleMode::Xbr4x;
+      gslot.vram_tile_gen.fill(1u);
+      gslot.palette_gen = 1u;
+      gslot.glyph_gen = 1u;
+      gslot.full_recompose_gen = 1u;
+      gslot.status.mode = UpscaleMode::Xbr4x;
+      if (safe_dummy_swap) {
+        EXT_TRUE(host.present_gpu_slot(gslot));
+      } else {
+        EXT_TRUE(host.gl_renderer_->upload_and_compose(gslot).ok);
+      }
+      // Failure fallback in present_gpu_slot (returns before SDL_GL_SwapWindow)
+      gst.fbo_status = 0x8CD6u;
+      gslot.gen = 2u;
+      gslot.out_w = 640;
+      gslot.out_h = 400;
+      gslot.mode = UpscaleMode::Xbr2x;
+      EXT_TRUE(!host.present_gpu_slot(gslot));
+      gst.fbo_status = gpu::kGlFramebufferComplete;
+
+      host.gl_renderer_->shutdown();
+      EXT_EQ(gst.live_objects.size(), 0u);
+      host.gl_renderer_.reset();
+      host.render_backend_ = RenderBackendKind::SdlRenderer;
+      g_emg = nullptr;
+    }
+
+    // 3. Full interactive run() end-to-end on self-exiting FINITE.COM!
+    {
+      HostOptions opts;
+      opts.game_dir = gdir;
+      opts.save_dir = sdir;
+      opts.exe_name = "FINITE.COM";
+      opts.renderer = RendererPreference::Cpu;
+      opts.upscale_mode = UpscaleMode::Nearest;
+      opts.window_scale = 2;
+      opts.profile_frames_path = td.path / "interactive_prof.tsv";
+      SdlHost host(opts);
+      EXT_EQ(host.run(), 0);
+      EXT_TRUE(std::filesystem::exists(opts.profile_frames_path));
+      // Verify at least 1 interactive frame data row was actually rendered & recorded
+      std::ifstream pifs(opts.profile_frames_path);
+      std::string line;
+      int line_count = 0;
+      while (std::getline(pifs, line)) {
+        if (!line.empty()) ++line_count;
+      }
+      EXT_TRUE(line_count >= 2);
+    }
+
+    // 4. SdlHost::run() error paths (unwritable profile path, missing EXE, bad headless cmds)
+    {
+      HostOptions opts;
+      opts.game_dir = gdir;
+      opts.save_dir = sdir;
+      opts.exe_name = "FINITE.COM";
+      opts.profile_frames_path = td.path / "no_such_dir" / "sub" / "p.tsv";
+      opts.headless_script = "quit";
+      SdlHost host(opts);
+      EXT_EQ(host.run(), 1);
+    }
+    {
+      HostOptions opts;
+      opts.game_dir = gdir;
+      opts.save_dir = sdir;
+      opts.exe_name = "NO_SUCH.EXE";
+      opts.headless_script = "quit";
+      SdlHost host(opts);
+      EXT_EQ(host.run(), 1);
+    }
+    for (const char* bad_script : {
+             "frames:0",
+             "wait_idle:bad",
+             "wait_ms:-1",
+             "key:notakey",
+             "hold:up:0",
+             "hold:notakey:2",
+             "keydown:notakey",
+             "move:1",
+             "click:bad:1",
+             "speed:3",
+             "scale:bogus",
+             "aspect",
+             "aspect:9:9",
+             "screenshot",
+             "reset_audio_peak:extra",
+             "stats:extra",
+             "quit:extra",
+             "unknown_cmd",
+         }) {
+      HostOptions opts;
+      opts.game_dir = gdir;
+      opts.save_dir = sdir;
+      opts.exe_name = "FINITE.COM";
+      opts.headless_script = bad_script;
+      opts.deterministic = true;
+      SdlHost host(opts);
+      EXT_EQ(host.run(), 2);
+    }
+  }
+};
+
+}  // namespace pal
+
+void run_extended_coverage_tests(int& passed, int& failures) {
+  g_ext_passed = &passed;
+  g_ext_failures = &failures;
+  test_dos_kernel_comprehensive();
+  test_ems_comprehensive();
+  test_machine_audio_video_xms_comprehensive();
+  test_vfs_manifest_cheats_gpu_upscaler_cli();
+  pal::SdlHostTestPeer::run_all();
+}
