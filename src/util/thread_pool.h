@@ -56,25 +56,42 @@ class ThreadPool {
   void enqueue(std::function<void()> job);
 
  private:
-  struct Batch {
-    FunctionRef<void(int, int)> fn;
+  // Packed 64-bit atomic batch state:
+  //   bits  0..7 : active worker count currently running chunks (<= 64)
+  //   bits  8..15: remaining join slots for this batch (bounded by chunk count)
+  //   bit  16    : kOpenBit (1 while caller accepts new worker joins)
+  //   bits 17..63: monotonic 47-bit batch epoch
+  static constexpr std::uint64_t kActiveMask = 0xFFull;
+  static constexpr unsigned kSlotsShift = 8u;
+  static constexpr std::uint64_t kSlotsMask = 0xFFull;
+  static constexpr std::uint64_t kOpenBit = 1ull << 16;
+  static constexpr unsigned kEpochShift = 17u;
+
+  struct BatchData {
+    const FunctionRef<void(int, int)>* fn = nullptr;
     int end = 0;
     int grain = 1;
-    std::atomic<int> next{0};
-    std::exception_ptr error;  // guarded by ThreadPool::mu_
+    std::exception_ptr error;  // guarded by mu_
   };
 
   void worker_loop();
-  void run_chunks(Batch& batch);
+  void run_chunks(const FunctionRef<void(int, int)>& fn, int end, int grain);
 
   std::mutex dispatch_mutex_;  // serializes concurrent parallel_for callers
+  std::uint64_t batch_epoch_ = 0;
+
+  alignas(64) std::atomic<std::uint64_t> state_{0};
+  alignas(64) std::atomic<int> batch_next_{0};
+  alignas(64) BatchData batch_{};
+
+  alignas(64) std::atomic<int> sleeping_workers_{0};
+  std::atomic<bool> stop_flag_{false};
+  std::atomic<bool> has_jobs_{false};
+
   std::mutex mu_;
   std::condition_variable cv_work_;
   std::condition_variable cv_done_;
   bool stop_ = false;
-  Batch* batch_ = nullptr;
-  std::uint64_t batch_epoch_ = 0;
-  int workers_in_batch_ = 0;
   std::deque<std::function<void()>> jobs_;
   std::vector<std::thread> workers_;
 };

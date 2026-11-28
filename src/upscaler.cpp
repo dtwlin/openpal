@@ -4,14 +4,16 @@
 #include <cstring>
 #include <utility>
 
-#include "util/simd_blend.h"
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "util/string_util.h"
 #include "util/thread_pool.h"
 
 namespace pal {
 namespace {
 
-constexpr int kMinParallelRows = 32;
 constexpr int kMinPoolRowGrain = 8;
 constexpr int kHaloPx = 2;
 
@@ -23,16 +25,6 @@ constexpr std::uint32_t blend50(std::uint32_t a, std::uint32_t b) noexcept {
 constexpr std::uint32_t blend75(std::uint32_t primary,
                                 std::uint32_t secondary) noexcept {
   return blend50(primary, blend50(primary, secondary));
-}
-
-inline int color_dist_argb(std::uint32_t c0, std::uint32_t c1) noexcept {
-  const int dr = static_cast<int>((c0 >> 16) & 0xFFu) -
-                 static_cast<int>((c1 >> 16) & 0xFFu);
-  const int dg = static_cast<int>((c0 >> 8) & 0xFFu) -
-                 static_cast<int>((c1 >> 8) & 0xFFu);
-  const int db =
-      static_cast<int>(c0 & 0xFFu) - static_cast<int>(c1 & 0xFFu);
-  return 3 * dr * dr + 4 * dg * dg + 2 * db * db;
 }
 
 constexpr bool is_checkerboard_dither(std::uint8_t a, std::uint8_t b,
@@ -49,6 +41,213 @@ inline std::uint8_t sample_clamped(const std::uint8_t* src, int x, int y,
   const int cx = std::clamp(x, 0, max_w - 1);
   const int cy = std::clamp(y, 0, max_h - 1);
   return src[cy * VgaMode13Video::kWidth + cx];
+}
+
+template <bool kIs4x>
+inline void emit_solid_px(std::uint32_t* canvas, int out_w, int x, int y,
+                          std::uint32_t pe) noexcept {
+  if constexpr (!kIs4x) {
+    std::uint32_t* const d0 = canvas + (y * 2) * out_w + x * 2;
+    std::uint32_t* const d1 = d0 + out_w;
+    d0[0] = pe;
+    d0[1] = pe;
+    d1[0] = pe;
+    d1[1] = pe;
+  } else {
+    std::uint32_t* const base = canvas + (y * 4) * out_w + x * 4;
+#if defined(__SSE2__)
+    const __m128i v = _mm_set1_epi32(static_cast<int>(pe));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(base), v);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(base + out_w), v);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(base + out_w * 2), v);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(base + out_w * 3), v);
+#else
+    for (int ry = 0; ry < 4; ++ry) {
+      std::uint32_t* const row = base + ry * out_w;
+      row[0] = pe;
+      row[1] = pe;
+      row[2] = pe;
+      row[3] = pe;
+    }
+#endif
+  }
+}
+
+template <bool kIs4x>
+inline void solve_xbr_pixel(
+    int x, int y, std::uint8_t e, std::uint32_t pe, std::uint8_t a1,
+    std::uint8_t b1, std::uint8_t c1, std::uint8_t a0, std::uint8_t a,
+    std::uint8_t b, std::uint8_t c, std::uint8_t c4, std::uint8_t d0,
+    std::uint8_t d_px, std::uint8_t f, std::uint8_t f4, std::uint8_t g0,
+    std::uint8_t g, std::uint8_t h, std::uint8_t i, std::uint8_t i4,
+    std::uint8_t g5, std::uint8_t h5, std::uint8_t i5,
+    const std::array<std::uint32_t, 256>& pal, const int* dist,
+    std::uint32_t* canvas, int out_w) noexcept {
+  const auto d = [dist](std::uint8_t p, std::uint8_t q) noexcept -> int {
+    return dist[(static_cast<std::size_t>(p) << 8) | q];
+  };
+
+  const int de_a = d(e, a);
+  const int de_c = d(e, c);
+  const int de_g = d(e, g);
+  const int de_i = d(e, i);
+
+  auto xbr_corner = [&](int de_diag, int de_opp_v, int de_opp_h,
+                        std::uint8_t p_h, std::uint8_t p_v,
+                        std::uint8_t p_opp_v, std::uint8_t p_opp_h,
+                        std::uint8_t p_far_h1, std::uint8_t p_far_h2,
+                        std::uint8_t p_far_v1, std::uint8_t p_far_v2,
+                        int& out_d_h_oppv, int& out_d_v_opph,
+                        std::uint32_t& out_color) noexcept -> bool {
+    if (e == p_h && e == p_v) {
+      return false;
+    }
+    const int d_h_oppv = d(p_h, p_opp_v);
+    const int d_v_opph = d(p_v, p_opp_h);
+    const int wd1 = de_diag + de_opp_v + de_opp_h + d(p_far_v2, p_h) +
+                    d(p_far_h2, p_v) + 4 * d(p_v, p_h);
+    const int wd2 = d(p_v, p_far_v1) + d_v_opph + d(p_h, p_far_h1) + d_h_oppv +
+                    4 * de_diag;
+    if (wd1 < wd2) {
+      const std::uint8_t cand = (d(e, p_h) <= d(e, p_v)) ? p_h : p_v;
+      if (cand != e) {
+        out_color = pal[cand];
+        out_d_h_oppv = d_h_oppv;
+        out_d_v_opph = d_v_opph;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::uint32_t col_br = pe, col_bl = pe, col_tr = pe, col_tl = pe;
+  int fg_tl = 0, hc_tl = 0;
+  int fg_tr = 0, hc_tr = 0;
+  int fg_bl = 0, hc_bl = 0;
+  int dummy_a = 0, dummy_b = 0;
+
+  const bool ed_br = xbr_corner(de_i, de_c, de_g, f, h, c, g, i4, f4, i5, h5,
+                                dummy_a, dummy_b, col_br);
+  const bool ed_bl = xbr_corner(de_g, de_a, de_i, d_px, h, a, i, g0, d0, g5, h5,
+                                fg_bl, hc_bl, col_bl);
+  const bool ed_tr = xbr_corner(de_c, de_i, de_a, f, b, i, a, c4, f4, c1, b1,
+                                fg_tr, hc_tr, col_tr);
+  const bool ed_tl = xbr_corner(de_a, de_g, de_c, d_px, b, g, c, a0, d0, a1, b1,
+                                fg_tl, hc_tl, col_tl);
+
+  if (!ed_tl && !ed_tr && !ed_bl && !ed_br) {
+    emit_solid_px<kIs4x>(canvas, out_w, x, y, pe);
+    return;
+  }
+
+  if constexpr (!kIs4x) {
+    std::uint32_t* const out0 = canvas + (y * 2) * out_w + x * 2;
+    std::uint32_t* const out1 = out0 + out_w;
+    out0[0] = ed_tl ? blend50(pe, col_tl) : pe;
+    out0[1] = ed_tr ? blend50(pe, col_tr) : pe;
+    out1[0] = ed_bl ? blend50(pe, col_bl) : pe;
+    out1[1] = ed_br ? blend50(pe, col_br) : pe;
+  } else {
+    std::uint32_t block[4][4] = {
+        {pe, pe, pe, pe},
+        {pe, pe, pe, pe},
+        {pe, pe, pe, pe},
+        {pe, pe, pe, pe},
+    };
+
+    auto fill_4x_corner = [&](bool active, std::uint32_t cc, int fg, int hc,
+                              std::uint8_t p_adj_h, std::uint8_t p_adj_v,
+                              int r_outer, int c_outer, int r_step,
+                              int c_step) noexcept {
+      if (!active) {
+        return;
+      }
+      const bool steep_v = (2 * fg <= hc) && (e != p_adj_v) &&
+                           (d_px != p_adj_v || f != p_adj_v);
+      const bool steep_h = (2 * hc <= fg) && (e != p_adj_h);
+
+      block[r_outer][c_outer] = cc;
+      if (steep_v && steep_h) {
+        block[r_outer + r_step][c_outer] = blend75(cc, pe);
+        block[r_outer][c_outer + c_step] = blend75(cc, pe);
+        block[r_outer + r_step][c_outer + c_step] = blend50(cc, pe);
+      } else if (steep_v) {
+        block[r_outer + r_step][c_outer] = cc;
+        block[r_outer][c_outer + c_step] = blend50(cc, pe);
+        block[r_outer + r_step * 2][c_outer] = blend50(cc, pe);
+      } else if (steep_h) {
+        block[r_outer][c_outer + c_step] = cc;
+        block[r_outer + r_step][c_outer] = blend50(cc, pe);
+        block[r_outer][c_outer + c_step * 2] = blend50(cc, pe);
+      } else {
+        block[r_outer + r_step][c_outer] = blend50(cc, pe);
+        block[r_outer][c_outer + c_step] = blend50(cc, pe);
+      }
+    };
+
+    fill_4x_corner(ed_tl, col_tl, fg_tl, hc_tl, c, g, 0, 0, 1, 1);
+    fill_4x_corner(ed_tr, col_tr, fg_tr, hc_tr, a, i, 0, 3, 1, -1);
+    fill_4x_corner(ed_bl, col_bl, fg_bl, hc_bl, i, a, 3, 0, -1, 1);
+    // Preserve exact br argument order (p_adj_h = c, p_adj_v = g) for GLSL parity.
+    if (ed_br) {
+      fill_4x_corner(true, col_br, d(f, g), d(h, c), c, g, 3, 3, -1, -1);
+    }
+
+    std::uint32_t* const base = canvas + (y * 4) * out_w + x * 4;
+    for (int ry = 0; ry < 4; ++ry) {
+      std::memcpy(base + ry * out_w, block[ry], 4 * sizeof(std::uint32_t));
+    }
+  }
+}
+
+template <bool kIs4x>
+inline void solve_interior_px(
+    int x, int y, const std::uint8_t* rm2, const std::uint8_t* rm1,
+    const std::uint8_t* r0, const std::uint8_t* rp1, const std::uint8_t* rp2,
+    const std::array<std::uint32_t, 256>& pal, const int* dist,
+    std::uint32_t* canvas, int out_w) noexcept {
+  const std::uint8_t e = r0[x];
+  solve_xbr_pixel<kIs4x>(x, y, e, pal[e], rm2[x - 1], rm2[x], rm2[x + 1],
+                         rm1[x - 2], rm1[x - 1], rm1[x], rm1[x + 1], rm1[x + 2],
+                         r0[x - 2], r0[x - 1], r0[x + 1], r0[x + 2], rp1[x - 2],
+                         rp1[x - 1], rp1[x], rp1[x + 1], rp1[x + 2], rp2[x - 1],
+                         rp2[x], rp2[x + 1], pal, dist, canvas, out_w);
+}
+
+template <bool kIs4x>
+inline void solve_border_px(
+    int x, int y, int W, int H, const std::uint8_t* src,
+    const std::array<std::uint32_t, 256>& pal, const int* dist,
+    std::uint32_t* canvas, int out_w) noexcept {
+  const std::uint8_t e = src[y * VgaMode13Video::kWidth + x];
+  const std::uint32_t pe = pal[e];
+  const std::uint8_t a = sample_clamped(src, x - 1, y - 1, W, H);
+  const std::uint8_t b = sample_clamped(src, x, y - 1, W, H);
+  const std::uint8_t c = sample_clamped(src, x + 1, y - 1, W, H);
+  const std::uint8_t d_px = sample_clamped(src, x - 1, y, W, H);
+  const std::uint8_t f = sample_clamped(src, x + 1, y, W, H);
+  const std::uint8_t g = sample_clamped(src, x - 1, y + 1, W, H);
+  const std::uint8_t h = sample_clamped(src, x, y + 1, W, H);
+  const std::uint8_t i = sample_clamped(src, x + 1, y + 1, W, H);
+  if ((a == e && b == e && c == e && d_px == e && f == e && g == e && h == e &&
+       i == e) ||
+      is_checkerboard_dither(a, b, c, d_px, e, f, g, h, i)) {
+    emit_solid_px<kIs4x>(canvas, out_w, x, y, pe);
+    return;
+  }
+  solve_xbr_pixel<kIs4x>(
+      x, y, e, pe, sample_clamped(src, x - 1, y - 2, W, H),
+      sample_clamped(src, x, y - 2, W, H),
+      sample_clamped(src, x + 1, y - 2, W, H),
+      sample_clamped(src, x - 2, y - 1, W, H), a, b, c,
+      sample_clamped(src, x + 2, y - 1, W, H),
+      sample_clamped(src, x - 2, y, W, H), d_px, f,
+      sample_clamped(src, x + 2, y, W, H),
+      sample_clamped(src, x - 2, y + 1, W, H), g, h, i,
+      sample_clamped(src, x + 2, y + 1, W, H),
+      sample_clamped(src, x - 1, y + 2, W, H),
+      sample_clamped(src, x, y + 2, W, H),
+      sample_clamped(src, x + 1, y + 2, W, H), pal, dist, canvas, out_w);
 }
 
 }  // namespace
@@ -172,77 +371,12 @@ PixelUpscaler::PixelUpscaler(int num_threads)
       0xFF000000u);
 }
 
-PixelUpscaler::~PixelUpscaler() { shutdown_workers(); }
-
-void PixelUpscaler::start_workers() {
-  stop_pool_ = false;
-  const std::uint64_t start_epoch = job_epoch_;
-  workers_.reserve(static_cast<std::size_t>(num_threads_));
-  try {
-    for (int tid = 0; tid < num_threads_; ++tid) {
-      workers_.emplace_back([this, tid, start_epoch]() {
-        std::uint64_t seen_epoch = start_epoch;
-        while (true) {
-          const FunctionRef<void(int, int)>* fn = nullptr;
-          int r0 = 0;
-          int r1 = 0;
-          {
-            std::unique_lock<std::mutex> lk(pool_mu_);
-            cv_start_.wait(
-                lk, [&]() { return stop_pool_ || job_epoch_ != seen_epoch; });
-            if (stop_pool_) {
-              return;
-            }
-            seen_epoch = job_epoch_;
-            const int total = job_sy1_ - job_sy0_;
-            r0 = job_sy0_ + (total * tid) / num_threads_;
-            r1 = job_sy0_ + (total * (tid + 1)) / num_threads_;
-            fn = job_fn_;
-          }
-          std::exception_ptr worker_ex;
-          if (r0 < r1 && fn != nullptr) {
-            try {
-              (*fn)(r0, r1);
-            } catch (...) {
-              worker_ex = std::current_exception();
-            }
-          }
-          {
-            std::lock_guard<std::mutex> lk(pool_mu_);
-            if (worker_ex && !job_exception_) {
-              job_exception_ = worker_ex;
-            }
-            if (--active_workers_ == 0) {
-              cv_done_.notify_one();
-            }
-          }
-        }
-      });
-    }
-  } catch (...) {
-    shutdown_workers();
-    throw;
-  }
-}
-
-void PixelUpscaler::shutdown_workers() noexcept {
-  {
-    std::lock_guard<std::mutex> lk(pool_mu_);
-    stop_pool_ = true;
-  }
-  cv_start_.notify_all();
-  for (auto& th : workers_) {
-    if (th.joinable()) {
-      th.join();
-    }
-  }
-  workers_.clear();
-}
+PixelUpscaler::~PixelUpscaler() = default;
 
 void PixelUpscaler::set_thread_pool(ThreadPool* pool) {
   pool_ = pool;
   if (pool_ != nullptr) {
-    shutdown_workers();
+    owned_pool_.reset();
   }
 }
 
@@ -309,6 +443,9 @@ void PixelUpscaler::set_canvas_enabled(bool enabled) {
   if (!canvas_enabled_) {
     canvas_.clear();
     canvas_.shrink_to_fit();
+    dist_lut_.clear();
+    dist_lut_.shrink_to_fit();
+    dist_lut_valid_ = false;
   } else {
     canvas_.assign(
         static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_),
@@ -339,47 +476,92 @@ UpscaleMode PixelUpscaler::cycle_mode() {
   return mode_;
 }
 
-void PixelUpscaler::dispatch_rows(int sy0, int sy1,
+void PixelUpscaler::ensure_dist_lut(const std::array<std::uint32_t, 256>& pal) {
+  if (mode_ != UpscaleMode::Xbr2x && mode_ != UpscaleMode::Xbr4x) {
+    return;
+  }
+  if (dist_lut_valid_ && dist_lut_.size() == 256u * 256u &&
+      std::memcmp(dist_lut_pal_.data(), pal.data(), sizeof(pal)) == 0) {
+    return;
+  }
+  dist_lut_.resize(256u * 256u);
+  int pr[256];
+  int pg[256];
+  int pb[256];
+  for (int i = 0; i < 256; ++i) {
+    const std::uint32_t c = pal[static_cast<std::size_t>(i)];
+    pr[i] = static_cast<int>((c >> 16) & 0xFFu);
+    pg[i] = static_cast<int>((c >> 8) & 0xFFu);
+    pb[i] = static_cast<int>(c & 0xFFu);
+  }
+  for (int p = 0; p < 256; ++p) {
+    int* const row_p = dist_lut_.data() + static_cast<std::size_t>(p) * 256u;
+    row_p[p] = 0;
+    const int rp = pr[p];
+    const int gp = pg[p];
+    const int bp = pb[p];
+    for (int q = p + 1; q < 256; ++q) {
+      const int dr = rp - pr[q];
+      const int dg = gp - pg[q];
+      const int db = bp - pb[q];
+      const int dist = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+      row_p[q] = dist;
+      dist_lut_[static_cast<std::size_t>(q) * 256u +
+                static_cast<std::size_t>(p)] = dist;
+    }
+  }
+  dist_lut_pal_ = pal;
+  dist_lut_valid_ = true;
+}
+
+void PixelUpscaler::dispatch_rows(int sy0, int sy1, int est_src_px,
+                                  bool has_text,
                                   FunctionRef<void(int, int)> row_fn) {
   if (sy0 >= sy1) {
     return;
   }
-  if ((sy1 - sy0) < kMinParallelRows) {
+  const int rows = sy1 - sy0;
+  int min_rows = 32;
+  int min_px = 4096;
+  if (mode_ == UpscaleMode::Nearest) {
+    if (!has_text) {
+      row_fn(sy0, sy1);
+      return;
+    }
+    min_rows = 64;
+    min_px = 16384;
+  } else if (mode_ == UpscaleMode::Sharp2x || mode_ == UpscaleMode::Scale2x) {
+    min_rows = 32;
+    min_px = 16384;
+  } else {
+    min_rows = 16;
+    min_px = 4096;
+  }
+  if (rows < min_rows || est_src_px < min_px) {
     row_fn(sy0, sy1);
     return;
   }
-  if (pool_ != nullptr) {
-    const int lanes = std::max(1, static_cast<int>(pool_->size()) * 4);
-    const int grain =
-        std::max(kMinPoolRowGrain, (sy1 - sy0 + lanes - 1) / lanes);
-    pool_->parallel_for(sy0, sy1, grain, row_fn);
-    return;
+
+  ThreadPool* active_pool = pool_;
+  if (active_pool == nullptr) {
+    if (num_threads_ <= 1) {
+      row_fn(sy0, sy1);
+      return;
+    }
+    if (!owned_pool_) {
+      owned_pool_ =
+          std::make_unique<ThreadPool>(static_cast<unsigned>(num_threads_));
+    }
+    active_pool = owned_pool_.get();
   }
-  if (num_threads_ <= 1) {
+  if (active_pool->size() <= 1u) {
     row_fn(sy0, sy1);
     return;
   }
-  if (workers_.empty()) {
-    start_workers();
-  }
-  std::exception_ptr ex;
-  {
-    std::unique_lock<std::mutex> lk(pool_mu_);
-    job_sy0_ = sy0;
-    job_sy1_ = sy1;
-    job_fn_ = &row_fn;
-    job_exception_ = nullptr;
-    active_workers_ = static_cast<int>(workers_.size());
-    ++job_epoch_;
-    cv_start_.notify_all();
-    cv_done_.wait(lk, [&]() { return active_workers_ == 0; });
-    job_fn_ = nullptr;
-    ex = job_exception_;
-    job_exception_ = nullptr;
-  }
-  if (ex) {
-    std::rethrow_exception(ex);
-  }
+
+  const int lanes = std::max(1, static_cast<int>(active_pool->size()) * 2);
+  const int grain = std::max(kMinPoolRowGrain, (rows + lanes - 1) / lanes);
+  active_pool->parallel_for(sy0, sy1, grain, row_fn);
 }
 
 void PixelUpscaler::set_single_dirty_rect(const UpscaleDirtyRect& rect) {
@@ -388,42 +570,68 @@ void PixelUpscaler::set_single_dirty_rect(const UpscaleDirtyRect& rect) {
   dirty_rect_count_ = 1;
 }
 
-void PixelUpscaler::composite_text_rect(const std::uint32_t* text_4x_argb,
-                                        const UpscaleDirtyRect& r) {
-  if (text_4x_argb == nullptr || !r.has_changes || r.w <= 0 || r.h <= 0) {
+void PixelUpscaler::composite_text_band(int sy0, int sy1, int sx0, int sx1,
+                                        const TextCompositeCtx& text_ctx) {
+  if (text_ctx.text_4x_argb == nullptr || sy0 >= sy1 || sx0 >= sx1) {
     return;
   }
   const int s = scale_factor_for(mode_);
   const int ds = 4 / s;
-  const int x0 = std::clamp(r.x, 0, out_w_);
-  const int y0 = std::clamp(r.y, 0, out_h_);
-  const int x1 = std::clamp(r.x + r.w, 0, out_w_);
-  const int y1 = std::clamp(r.y + r.h, 0, out_h_);
-  const int n = x1 - x0;
-  if (n <= 0 || y0 >= y1) {
-    return;
-  }
 
-  auto blend_rows = [&](int row0, int row1) {
+  auto blend_sub = [&](int row0, int row1, int col0, int col1) {
+    const int n = col1 - col0;
+    if (n <= 0 || row0 >= row1) {
+      return;
+    }
     for (int oy = row0; oy < row1; ++oy) {
-      std::uint32_t* dst =
-          canvas_.data() + static_cast<std::size_t>(oy) * out_w_ + x0;
+      std::uint32_t* const dst =
+          canvas_.data() + static_cast<std::size_t>(oy) * out_w_ + col0;
       if (ds == 1) {
-        const std::uint32_t* src =
-            text_4x_argb + static_cast<std::size_t>(oy) * GlyphLayer4x::kWidth +
-            x0;
-        simd::blend_row_4x(dst, src, n, nullptr);
+        const std::uint32_t* const src =
+            text_ctx.text_4x_argb +
+            static_cast<std::size_t>(oy) * GlyphLayer4x::kWidth + col0;
+        simd::blend_row_4x(text_ctx.simd_level, dst, src, n, nullptr);
       } else {
-        const std::uint32_t* src_row0 =
-            text_4x_argb +
+        const std::uint32_t* const src_row0 =
+            text_ctx.text_4x_argb +
             static_cast<std::size_t>(oy * ds) * GlyphLayer4x::kWidth +
-            static_cast<std::size_t>(x0 * ds);
-        simd::blend_row_box(dst, src_row0, GlyphLayer4x::kWidth, ds, n,
-                            nullptr);
+            static_cast<std::size_t>(col0 * ds);
+        simd::blend_row_box(text_ctx.simd_level, dst, src_row0,
+                            GlyphLayer4x::kWidth, ds, n, nullptr);
       }
     }
   };
-  dispatch_rows(y0, y1, blend_rows);
+
+  if (text_ctx.active_tiles == nullptr) {
+    blend_sub(sy0 * s, sy1 * s, sx0 * s, sx1 * s);
+    return;
+  }
+
+  constexpr int kTile = VgaMode13Video::kTileSize;
+  const int ty_start = sy0 >> 4;
+  const int ty_end = (sy1 - 1) >> 4;
+  const int tx_start = sx0 >> 4;
+  const int tx_end = (sx1 - 1) >> 4;
+  for (int ty = ty_start; ty <= ty_end; ++ty) {
+    const std::uint8_t* const arow =
+        text_ctx.active_tiles + ty * VgaMode13Video::kTilesX;
+    const int ry0 = std::max(sy0, ty * kTile) * s;
+    const int ry1 = std::min(sy1, (ty + 1) * kTile) * s;
+    int tx = tx_start;
+    while (tx <= tx_end) {
+      if (arow[tx] == 0u) {
+        ++tx;
+        continue;
+      }
+      const int tx0 = tx;
+      while (tx <= tx_end && arow[tx] != 0u) {
+        ++tx;
+      }
+      const int cx0 = std::max(sx0, tx0 * kTile) * s;
+      const int cx1 = std::min(sx1, tx * kTile) * s;
+      blend_sub(ry0, ry1, cx0, cx1);
+    }
+  }
 }
 
 UpscaleDirtyRect PixelUpscaler::upscale_from_video(
@@ -446,6 +654,7 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
   }
 
   const auto& pal = video.latched_palette_argb();
+  ensure_dist_lut(pal);
   rect.resized = mode_dirty_;
   mode_dirty_ = false;
 
@@ -457,6 +666,7 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
   int sx1 = src_w_;
   int sy1 = src_h_;
   bool render_spans = false;
+  int est_src_px = src_w_ * src_h_;
 
   if (need_full) {
     last_dirty_tile_count_ = tiles_x * tiles_y;
@@ -502,15 +712,25 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
       sy1 = std::max(sy1, src_spans_[i].y1);
     }
     render_spans = (dirty_policy_ == UpscaleDirtyPolicy::TileRowSpans);
+    est_src_px = render_spans ? (dirty_tiles * kTile * kTile)
+                              : ((sx1 - sx0) * (sy1 - sy0));
+  }
+
+  TextCompositeCtx text_ctx{};
+  text_ctx.simd_level = simd::active_level();
+  if (glyph_layer != nullptr && glyph_layer->has_active_glyphs()) {
+    text_ctx.text_4x_argb = glyph_layer->latched_argb().data();
+    text_ctx.active_tiles = glyph_layer->latched_active_tiles().data();
   }
 
   const std::uint8_t* src = video.latched_vram().data();
   const auto* glyph_ptr = &video.latched_glyph_tiles();
   const int s = scale_factor_for(mode_);
   if (render_spans) {
-    dispatch_rows(sy0, sy1, [&](int r0, int r1) {
-      render_span_rows(r0, r1, src, pal, glyph_ptr);
-    });
+    dispatch_rows(sy0, sy1, est_src_px, text_ctx.text_4x_argb != nullptr,
+                  [&](int r0, int r1) {
+                    render_span_rows(r0, r1, src, pal, glyph_ptr, text_ctx);
+                  });
     const std::size_t n_spans = static_cast<std::size_t>(
         span_row_begin_[static_cast<std::size_t>(tiles_y)]);
     for (std::size_t i = 0; i < n_spans; ++i) {
@@ -526,9 +746,11 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
     }
     dirty_rect_count_ = n_spans;
   } else {
-    dispatch_rows(sy0, sy1, [&](int r0, int r1) {
-      render_rows(r0, r1, sx0, sx1, src, pal, glyph_ptr);
-    });
+    dispatch_rows(sy0, sy1, est_src_px, text_ctx.text_4x_argb != nullptr,
+                  [&](int r0, int r1) {
+                    render_rows_and_composite(r0, r1, sx0, sx1, src, pal,
+                                              glyph_ptr, text_ctx);
+                  });
   }
 
   rect.has_changes = true;
@@ -539,61 +761,60 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
   if (!render_spans) {
     set_single_dirty_rect(rect);
   }
-
-  if (glyph_layer != nullptr && glyph_layer->has_active_glyphs()) {
-    const std::uint32_t* text_argb = glyph_layer->latched_argb().data();
-    if (render_spans) {
-      thread_local std::vector<UpscaleDirtyRect> disjoint;
-      normalize_dirty_rects(dirty_rects(), out_w_, out_h_, disjoint);
-      for (const UpscaleDirtyRect& dr : disjoint) {
-        composite_text_rect(text_argb, dr);
-      }
-    } else {
-      composite_text_rect(text_argb, rect);
-    }
-  }
   return rect;
 }
 
 void PixelUpscaler::render_span_rows(
     int sy0, int sy1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal,
-    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles) {
+    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+    const TextCompositeCtx& text_ctx) {
   constexpr int kTile = VgaMode13Video::kTileSize;
   constexpr std::size_t kMaxRowIntervals =
       2u * ((VgaMode13Video::kTilesX + 1) / 2);
   constexpr int kLastTileRow = VgaMode13Video::kTilesY - 1;
   std::array<std::pair<int, int>, kMaxRowIntervals> iv{};
-  for (int y = sy0; y < sy1; ++y) {
-    std::size_t n = 0;
+
+  int y = sy0;
+  while (y < sy1) {
     const int ty0 = std::max(0, (y - kHaloPx) / kTile);
     const int ty1 = std::min(kLastTileRow, (y + kHaloPx) / kTile);
+    int band_end = y + 1;
+    while (band_end < sy1 &&
+           std::max(0, (band_end - kHaloPx) / kTile) == ty0 &&
+           std::min(kLastTileRow, (band_end + kHaloPx) / kTile) == ty1) {
+      ++band_end;
+    }
+
+    std::size_t n = 0;
     for (int ty = ty0; ty <= ty1; ++ty) {
       const int b = span_row_begin_[static_cast<std::size_t>(ty)];
       const int e = span_row_begin_[static_cast<std::size_t>(ty) + 1u];
       for (int i = b; i < e; ++i) {
         const SrcSpan& sp = src_spans_[static_cast<std::size_t>(i)];
-        if (y >= sp.y0 && y < sp.y1) {
-          iv[n++] = {sp.x0, sp.x1};
+        iv[n++] = {sp.x0, sp.x1};
+      }
+    }
+    if (n > 0u) {
+      if (n > 1u) {
+        std::sort(iv.begin(), iv.begin() + static_cast<std::ptrdiff_t>(n));
+      }
+      int cur0 = iv[0].first;
+      int cur1 = iv[0].second;
+      for (std::size_t i = 1; i < n; ++i) {
+        if (iv[i].first <= cur1) {
+          cur1 = std::max(cur1, iv[i].second);
+        } else {
+          render_rows_and_composite(y, band_end, cur0, cur1, src, pal,
+                                    glyph_tiles, text_ctx);
+          cur0 = iv[i].first;
+          cur1 = iv[i].second;
         }
       }
+      render_rows_and_composite(y, band_end, cur0, cur1, src, pal, glyph_tiles,
+                                text_ctx);
     }
-    if (n == 0u) {
-      continue;
-    }
-    std::sort(iv.begin(), iv.begin() + static_cast<std::ptrdiff_t>(n));
-    int cur0 = iv[0].first;
-    int cur1 = iv[0].second;
-    for (std::size_t i = 1; i < n; ++i) {
-      if (iv[i].first <= cur1) {
-        cur1 = std::max(cur1, iv[i].second);
-      } else {
-        render_rows(y, y + 1, cur0, cur1, src, pal, glyph_tiles);
-        cur0 = iv[i].first;
-        cur1 = iv[i].second;
-      }
-    }
-    render_rows(y, y + 1, cur0, cur1, src, pal, glyph_tiles);
+    y = band_end;
   }
 }
 
@@ -607,43 +828,55 @@ void PixelUpscaler::upscale_full_buffer(
   if (canvas_.size() != needed_px) {
     canvas_.assign(needed_px, 0xFF000000u);
   }
+  ensure_dist_lut(palette_argb);
   mode_dirty_ = false;
-  dispatch_rows(0, src_h_, [&](int r0, int r1) {
-    render_rows(r0, r1, 0, src_w_, src_indices, palette_argb, glyph_tiles);
-  });
+  TextCompositeCtx text_ctx{
+      .text_4x_argb = text_4x_argb,
+      .active_tiles = nullptr,
+      .simd_level = simd::active_level(),
+  };
+  dispatch_rows(0, src_h_, src_w_ * src_h_, text_4x_argb != nullptr,
+                [&](int r0, int r1) {
+                  render_rows_and_composite(r0, r1, 0, src_w_, src_indices,
+                                            palette_argb, glyph_tiles,
+                                            text_ctx);
+                });
   const UpscaleDirtyRect full{.has_changes = true,
                               .resized = false,
                               .x = 0,
                               .y = 0,
                               .w = out_w_,
                               .h = out_h_};
-  if (text_4x_argb != nullptr) {
-    composite_text_rect(text_4x_argb, full);
-  }
   last_dirty_tile_count_ = VgaMode13Video::kTileCount;
   set_single_dirty_rect(full);
 }
 
-void PixelUpscaler::render_rows(
+void PixelUpscaler::render_rows_and_composite(
     int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal,
-    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles) {
+    const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+    const TextCompositeCtx& text_ctx) {
   switch (mode_) {
     case UpscaleMode::Nearest:
       render_rows_nearest(sy0, sy1, sx0, sx1, src, pal);
-      return;
+      break;
     case UpscaleMode::Sharp2x:
       render_rows_sharp2x(sy0, sy1, sx0, sx1, src, pal);
-      return;
+      break;
     case UpscaleMode::Scale2x:
       render_rows_scale2x(sy0, sy1, sx0, sx1, src, pal, glyph_tiles);
-      return;
+      break;
     case UpscaleMode::Xbr2x:
-      render_rows_xbr(sy0, sy1, sx0, sx1, src, pal, glyph_tiles, false);
-      return;
+      render_rows_xbr<false>(sy0, sy1, sx0, sx1, src, pal, glyph_tiles,
+                             text_ctx.simd_level);
+      break;
     case UpscaleMode::Xbr4x:
-      render_rows_xbr(sy0, sy1, sx0, sx1, src, pal, glyph_tiles, true);
-      return;
+      render_rows_xbr<true>(sy0, sy1, sx0, sx1, src, pal, glyph_tiles,
+                            text_ctx.simd_level);
+      break;
+  }
+  if (text_ctx.text_4x_argb != nullptr) {
+    composite_text_band(sy0, sy1, sx0, sx1, text_ctx);
   }
 }
 
@@ -664,6 +897,8 @@ void PixelUpscaler::render_rows_sharp2x(
     int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal) {
   constexpr int kStride = VgaMode13Video::kWidth;
+  const std::size_t row_bytes =
+      static_cast<std::size_t>(sx1 - sx0) * 2u * sizeof(std::uint32_t);
   for (int y = sy0; y < sy1; ++y) {
     const std::uint8_t* srow = src + y * kStride;
     std::uint32_t* drow0 = canvas_.data() + (y * 2) * out_w_;
@@ -672,9 +907,8 @@ void PixelUpscaler::render_rows_sharp2x(
       const std::uint32_t c = pal[srow[x]];
       drow0[x * 2 + 0] = c;
       drow0[x * 2 + 1] = c;
-      drow1[x * 2 + 0] = c;
-      drow1[x * 2 + 1] = c;
     }
+    std::memcpy(drow1 + sx0 * 2, drow0 + sx0 * 2, row_bytes);
   }
 }
 
@@ -692,237 +926,167 @@ void PixelUpscaler::render_rows_scale2x(
     const std::uint8_t* row_p = src + std::min(H - 1, y + 1) * kStride;
     std::uint32_t* drow0 = canvas_.data() + (y * 2) * out_w_;
     std::uint32_t* drow1 = drow0 + out_w_;
+    const std::uint8_t* const glyph_row =
+        glyph_tiles ? (glyph_tiles->data() + (y >> 4) * VgaMode13Video::kTilesX)
+                    : nullptr;
 
-    for (int x = sx0; x < sx1; ++x) {
-      const int xm = std::max(0, x - 1);
-      const int xp = std::min(W - 1, x + 1);
-      const std::uint8_t B = row_m[x];
-      const std::uint8_t D = row_0[xm];
-      const std::uint8_t E = row_0[x];
-      const std::uint8_t F = row_0[xp];
-      const std::uint8_t Hh = row_p[x];
-
-      std::uint8_t e0 = E, e1 = E, e2 = E, e3 = E;
-      const bool is_glyph =
-          glyph_tiles &&
-          (*glyph_tiles)[static_cast<std::size_t>((y >> 4) *
-                                                      VgaMode13Video::kTilesX +
-                                                  (x >> 4))] != 0u;
-      if (!is_glyph && B != Hh && D != F) {
-        if (D == B) e0 = D;
-        if (B == F) e1 = F;
-        if (D == Hh) e2 = D;
-        if (Hh == F) e3 = F;
+    int x = sx0;
+    while (x < sx1) {
+      if (glyph_row != nullptr && glyph_row[x >> 4] != 0u) {
+        const int run_end = std::min(sx1, ((x >> 4) + 1) << 4);
+        const int run_x0 = x;
+        for (; x < run_end; ++x) {
+          const std::uint32_t pe = pal[row_0[x]];
+          drow0[x * 2 + 0] = pe;
+          drow0[x * 2 + 1] = pe;
+        }
+        std::memcpy(
+            drow1 + run_x0 * 2, drow0 + run_x0 * 2,
+            static_cast<std::size_t>(run_end - run_x0) * 2u *
+                sizeof(std::uint32_t));
+        continue;
       }
-      drow0[x * 2 + 0] = pal[e0];
-      drow0[x * 2 + 1] = pal[e1];
-      drow1[x * 2 + 0] = pal[e2];
-      drow1[x * 2 + 1] = pal[e3];
+
+      int run_end = sx1;
+      if (glyph_row != nullptr) {
+        int tx = x >> 4;
+        while ((tx << 4) < sx1 && glyph_row[tx] == 0u) {
+          ++tx;
+        }
+        run_end = std::min(sx1, tx << 4);
+      }
+
+      auto emit_epx = [&](int px, std::uint8_t D, std::uint8_t F) noexcept {
+        const std::uint8_t B = row_m[px];
+        const std::uint8_t E = row_0[px];
+        const std::uint8_t Hh = row_p[px];
+        std::uint8_t e0 = E, e1 = E, e2 = E, e3 = E;
+        if (B != Hh && D != F) {
+          if (D == B) e0 = D;
+          if (B == F) e1 = F;
+          if (D == Hh) e2 = D;
+          if (Hh == F) e3 = F;
+        }
+        drow0[px * 2 + 0] = pal[e0];
+        drow0[px * 2 + 1] = pal[e1];
+        drow1[px * 2 + 0] = pal[e2];
+        drow1[px * 2 + 1] = pal[e3];
+      };
+
+      if (x == 0 && x < run_end) {
+        emit_epx(0, row_0[0], (W > 1) ? row_0[1] : row_0[0]);
+        ++x;
+      }
+      const int int_end = std::min(run_end, W - 1);
+      for (; x < int_end; ++x) {
+        emit_epx(x, row_0[x - 1], row_0[x + 1]);
+      }
+      if (x < run_end) {
+        emit_epx(x, (x > 0) ? row_0[x - 1] : row_0[x], row_0[x]);
+        ++x;
+      }
     }
   }
 }
 
+template <bool kIs4x>
 void PixelUpscaler::render_rows_xbr(
     int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
     const std::array<std::uint32_t, 256>& pal,
     const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
-    bool is_4x) {
+    simd::SimdLevel simd_level) {
   constexpr int kStride = VgaMode13Video::kWidth;
   const int W = src_w_;
   const int H = src_h_;
-  const auto d = [&pal](std::uint8_t p, std::uint8_t q) noexcept -> int {
-    return (p == q) ? 0 : color_dist_argb(pal[p], pal[q]);
-  };
+  const int* const dist = dist_lut_.data();
+  std::uint32_t* const canvas = canvas_.data();
+  const int out_w = out_w_;
 
   for (int y = sy0; y < sy1; ++y) {
     const bool interior_y = (y >= 2 && y < H - 2);
-    const std::uint8_t* rm2 = interior_y ? (src + (y - 2) * kStride) : nullptr;
-    const std::uint8_t* rm1 = interior_y ? (src + (y - 1) * kStride) : nullptr;
-    const std::uint8_t* r0 = src + y * kStride;
-    const std::uint8_t* rp1 = interior_y ? (src + (y + 1) * kStride) : nullptr;
-    const std::uint8_t* rp2 = interior_y ? (src + (y + 2) * kStride) : nullptr;
+    const std::uint8_t* const rm2 =
+        interior_y ? (src + (y - 2) * kStride) : nullptr;
+    const std::uint8_t* const rm1 =
+        interior_y ? (src + (y - 1) * kStride) : nullptr;
+    const std::uint8_t* const r0 = src + y * kStride;
+    const std::uint8_t* const rp1 =
+        interior_y ? (src + (y + 1) * kStride) : nullptr;
+    const std::uint8_t* const rp2 =
+        interior_y ? (src + (y + 2) * kStride) : nullptr;
+    const std::uint8_t* const glyph_row =
+        glyph_tiles ? (glyph_tiles->data() + (y >> 4) * VgaMode13Video::kTilesX)
+                    : nullptr;
 
-    for (int x = sx0; x < sx1; ++x) {
-      const std::uint8_t e = r0[x];
-      const std::uint32_t pe = pal[e];
-      const bool is_glyph =
-          glyph_tiles &&
-          (*glyph_tiles)[static_cast<std::size_t>((y >> 4) *
-                                                      VgaMode13Video::kTilesX +
-                                                  (x >> 4))] != 0u;
-
-      auto emit_solid = [&]() {
-        if (!is_4x) {
-          std::uint32_t* d0 = canvas_.data() + (y * 2) * out_w_ + x * 2;
-          std::uint32_t* d1 = d0 + out_w_;
-          d0[0] = pe;
-          d0[1] = pe;
-          d1[0] = pe;
-          d1[1] = pe;
-        } else {
-          std::uint32_t* base = canvas_.data() + (y * 4) * out_w_ + x * 4;
-          for (int ry = 0; ry < 4; ++ry) {
-            std::uint32_t* row = base + ry * out_w_;
-            row[0] = pe;
-            row[1] = pe;
-            row[2] = pe;
-            row[3] = pe;
-          }
+    int x = sx0;
+    while (x < sx1) {
+      if (glyph_row != nullptr && glyph_row[x >> 4] != 0u) {
+        const int run_end = std::min(sx1, ((x >> 4) + 1) << 4);
+        for (; x < run_end; ++x) {
+          emit_solid_px<kIs4x>(canvas, out_w, x, y, pal[r0[x]]);
         }
-      };
-
-      if (is_glyph) {
-        emit_solid();
         continue;
       }
 
-      std::uint8_t a1, b1, c1, a0, a, b, c, c4, d0, d_px, f, f4, g0, g, h, i,
-          i4, g5, h5, i5;
-      if (interior_y && x >= 2 && x < W - 2) {
-        a = rm1[x - 1];
-        b = rm1[x];
-        c = rm1[x + 1];
-        d_px = r0[x - 1];
-        f = r0[x + 1];
-        g = rp1[x - 1];
-        h = rp1[x];
-        i = rp1[x + 1];
-        if (a == e && b == e && c == e && d_px == e && f == e && g == e &&
-            h == e && i == e) {
-          emit_solid();
-          continue;
+      int run_end = sx1;
+      if (glyph_row != nullptr) {
+        int tx = x >> 4;
+        while ((tx << 4) < sx1 && glyph_row[tx] == 0u) {
+          ++tx;
         }
-        if (is_checkerboard_dither(a, b, c, d_px, e, f, g, h, i)) {
-          emit_solid();
-          continue;
-        }
-        a1 = rm2[x - 1];
-        b1 = rm2[x];
-        c1 = rm2[x + 1];
-        a0 = rm1[x - 2];
-        c4 = rm1[x + 2];
-        d0 = r0[x - 2];
-        f4 = r0[x + 2];
-        g0 = rp1[x - 2];
-        i4 = rp1[x + 2];
-        g5 = rp2[x - 1];
-        h5 = rp2[x];
-        i5 = rp2[x + 1];
-      } else {
-        a = sample_clamped(src, x - 1, y - 1, W, H);
-        b = sample_clamped(src, x, y - 1, W, H);
-        c = sample_clamped(src, x + 1, y - 1, W, H);
-        d_px = sample_clamped(src, x - 1, y, W, H);
-        f = sample_clamped(src, x + 1, y, W, H);
-        g = sample_clamped(src, x - 1, y + 1, W, H);
-        h = sample_clamped(src, x, y + 1, W, H);
-        i = sample_clamped(src, x + 1, y + 1, W, H);
-        if (is_checkerboard_dither(a, b, c, d_px, e, f, g, h, i)) {
-          emit_solid();
-          continue;
-        }
-        a1 = sample_clamped(src, x - 1, y - 2, W, H);
-        b1 = sample_clamped(src, x, y - 2, W, H);
-        c1 = sample_clamped(src, x + 1, y - 2, W, H);
-        a0 = sample_clamped(src, x - 2, y - 1, W, H);
-        c4 = sample_clamped(src, x + 2, y - 1, W, H);
-        d0 = sample_clamped(src, x - 2, y, W, H);
-        f4 = sample_clamped(src, x + 2, y, W, H);
-        g0 = sample_clamped(src, x - 2, y + 1, W, H);
-        i4 = sample_clamped(src, x + 2, y + 1, W, H);
-        g5 = sample_clamped(src, x - 1, y + 2, W, H);
-        h5 = sample_clamped(src, x, y + 2, W, H);
-        i5 = sample_clamped(src, x + 1, y + 2, W, H);
+        run_end = std::min(sx1, tx << 4);
       }
 
-      auto xbr_corner = [&](std::uint8_t p_diag, std::uint8_t p_h,
-                            std::uint8_t p_v, std::uint8_t p_opp_v,
-                            std::uint8_t p_opp_h, std::uint8_t p_far_h1,
-                            std::uint8_t p_far_h2, std::uint8_t p_far_v1,
-                            std::uint8_t p_far_v2,
-                            std::uint32_t& out_color) -> bool {
-        if (e == p_h && e == p_v) {
-          return false;
+      if (!interior_y) {
+        for (; x < run_end; ++x) {
+          solve_border_px<kIs4x>(x, y, W, H, src, pal, dist, canvas, out_w);
         }
-        const int wd1 = d(e, p_diag) + d(e, p_opp_v) + d(e, p_opp_h) +
-                        d(p_far_v2, p_h) + d(p_far_h2, p_v) +
-                        4 * d(p_v, p_h);
-        const int wd2 = d(p_v, p_far_v1) + d(p_v, p_opp_h) +
-                        d(p_h, p_far_h1) + d(p_h, p_opp_v) +
-                        4 * d(e, p_diag);
-        if (wd1 < wd2) {
-          const std::uint8_t cand = (d(e, p_h) <= d(e, p_v)) ? p_h : p_v;
-          if (cand != e) {
-            out_color = pal[cand];
-            return true;
+        continue;
+      }
+
+      const int left_end = std::min(run_end, 2);
+      for (; x < left_end; ++x) {
+        solve_border_px<kIs4x>(x, y, W, H, src, pal, dist, canvas, out_w);
+      }
+
+      const int int_end = std::min(run_end, W - 2);
+      for (; x + 32 <= int_end; x += 32) {
+        const std::uint32_t bypass =
+            simd::classify_xbr_bypass_32(simd_level, rm1 + x, r0 + x, rp1 + x);
+        if (bypass == 0xFFFFFFFFu) {
+          for (int k = 0; k < 32; ++k) {
+            emit_solid_px<kIs4x>(canvas, out_w, x + k, y, pal[r0[x + k]]);
+          }
+        } else {
+          for (int k = 0; k < 32; ++k) {
+            if ((bypass >> k) & 1u) {
+              emit_solid_px<kIs4x>(canvas, out_w, x + k, y, pal[r0[x + k]]);
+            } else {
+              solve_interior_px<kIs4x>(x + k, y, rm2, rm1, r0, rp1, rp2, pal,
+                                       dist, canvas, out_w);
+            }
           }
         }
-        return false;
-      };
-
-      std::uint32_t col_br = pe, col_bl = pe, col_tr = pe, col_tl = pe;
-      const bool ed_br = xbr_corner(i, f, h, c, g, i4, f4, i5, h5, col_br);
-      const bool ed_bl = xbr_corner(g, d_px, h, a, i, g0, d0, g5, h5, col_bl);
-      const bool ed_tr = xbr_corner(c, f, b, i, a, c4, f4, c1, b1, col_tr);
-      const bool ed_tl = xbr_corner(a, d_px, b, g, c, a0, d0, a1, b1, col_tl);
-
-      if (!is_4x) {
-        std::uint32_t* d0 = canvas_.data() + (y * 2) * out_w_ + x * 2;
-        std::uint32_t* d1 = d0 + out_w_;
-        d0[0] = ed_tl ? blend50(pe, col_tl) : pe;
-        d0[1] = ed_tr ? blend50(pe, col_tr) : pe;
-        d1[0] = ed_bl ? blend50(pe, col_bl) : pe;
-        d1[1] = ed_br ? blend50(pe, col_br) : pe;
-      } else {
-        std::uint32_t block[4][4] = {
-            {pe, pe, pe, pe},
-            {pe, pe, pe, pe},
-            {pe, pe, pe, pe},
-            {pe, pe, pe, pe},
-        };
-
-        auto fill_4x_corner = [&](bool active, std::uint32_t cc,
-                                  std::uint8_t p_h, std::uint8_t p_v,
-                                  std::uint8_t p_adj_h, std::uint8_t p_adj_v,
-                                  int r_outer, int c_outer, int r_step,
-                                  int c_step) {
-          if (!active) {
-            return;
-          }
-          const int fg = d(p_h, p_adj_v);
-          const int hc = d(p_v, p_adj_h);
-          const bool steep_v = (2 * fg <= hc) && (e != p_adj_v) &&
-                               (d_px != p_adj_v || f != p_adj_v);
-          const bool steep_h = (2 * hc <= fg) && (e != p_adj_h);
-
-          block[r_outer][c_outer] = cc;
-          if (steep_v && steep_h) {
-            block[r_outer + r_step][c_outer] = blend75(cc, pe);
-            block[r_outer][c_outer + c_step] = blend75(cc, pe);
-            block[r_outer + r_step][c_outer + c_step] = blend50(cc, pe);
-          } else if (steep_v) {
-            block[r_outer + r_step][c_outer] = cc;
-            block[r_outer][c_outer + c_step] = blend50(cc, pe);
-            block[r_outer + r_step * 2][c_outer] = blend50(cc, pe);
-          } else if (steep_h) {
-            block[r_outer][c_outer + c_step] = cc;
-            block[r_outer + r_step][c_outer] = blend50(cc, pe);
-            block[r_outer][c_outer + c_step * 2] = blend50(cc, pe);
-          } else {
-            block[r_outer + r_step][c_outer] = blend50(cc, pe);
-            block[r_outer][c_outer + c_step] = blend50(cc, pe);
-          }
-        };
-
-        fill_4x_corner(ed_tl, col_tl, d_px, b, c, g, 0, 0, 1, 1);
-        fill_4x_corner(ed_tr, col_tr, f, b, a, i, 0, 3, 1, -1);
-        fill_4x_corner(ed_bl, col_bl, d_px, h, i, a, 3, 0, -1, 1);
-        fill_4x_corner(ed_br, col_br, f, h, c, g, 3, 3, -1, -1);
-
-        std::uint32_t* base = canvas_.data() + (y * 4) * out_w_ + x * 4;
-        for (int ry = 0; ry < 4; ++ry) {
-          std::memcpy(base + ry * out_w_, block[ry], 4 * sizeof(std::uint32_t));
+      }
+      for (; x < int_end; ++x) {
+        const std::uint8_t e = r0[x];
+        const std::uint8_t a = rm1[x - 1], b = rm1[x], c = rm1[x + 1];
+        const std::uint8_t d_px = r0[x - 1], f = r0[x + 1];
+        const std::uint8_t g = rp1[x - 1], h = rp1[x], i = rp1[x + 1];
+        if ((a == e && b == e && c == e && d_px == e && f == e && g == e &&
+             h == e && i == e) ||
+            is_checkerboard_dither(a, b, c, d_px, e, f, g, h, i)) {
+          emit_solid_px<kIs4x>(canvas, out_w, x, y, pal[e]);
+        } else {
+          solve_xbr_pixel<kIs4x>(x, y, e, pal[e], rm2[x - 1], rm2[x],
+                                 rm2[x + 1], rm1[x - 2], a, b, c, rm1[x + 2],
+                                 r0[x - 2], d_px, f, r0[x + 2], rp1[x - 2], g,
+                                 h, i, rp1[x + 2], rp2[x - 1], rp2[x],
+                                 rp2[x + 1], pal, dist, canvas, out_w);
         }
+      }
+
+      for (; x < run_end; ++x) {
+        solve_border_px<kIs4x>(x, y, W, H, src, pal, dist, canvas, out_w);
       }
     }
   }

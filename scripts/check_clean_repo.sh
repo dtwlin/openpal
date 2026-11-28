@@ -6,8 +6,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-python3 - "${ROOT_DIR}" << 'PYEOF'
+PYTHONPATH="${SCRIPT_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" \
+python3 -B - "${ROOT_DIR}" << 'PYEOF'
 import os, re, subprocess, sys
+
+from verify_common import scan_text_leak_reason
 
 root = os.path.abspath(sys.argv[1])
 skip_dirs = {".git", "build", "third_party", "game", "pal", "saves"}
@@ -17,19 +20,6 @@ forbidden_exts = {
 }
 forbidden_basenames = {"embedded_game_data.cpp", "pal_game_dir.txt"}
 so_versioned_re = re.compile(r"\.so\.\d+", re.IGNORECASE)
-forbidden_tokens = [
-    bytes([47, 103, 111, 111, 103, 108, 101, 47]).decode("ascii"),
-    bytes([103, 111, 111, 103, 108, 101, 114, 115]).decode("ascii"),
-    bytes([47, 117, 115, 114, 47, 108, 111, 99, 97, 108, 47, 103, 111, 111, 103, 108, 101]).decode("ascii"),
-]
-env_user = os.environ.get("USER", "").strip()
-generic_users = {"root", "user", "runner", "ubuntu", "debian", "admin", "builder", "test"}
-user_path_re = None
-if len(env_user) >= 4 and env_user.lower() not in generic_users:
-    user_path_re = re.compile(rf"(?:/|\\){re.escape(env_user)}(?:/|\\)")
-
-user_home_re = re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+")
-win_user_home_re = re.compile(r"[A-Za-z]:\\+Users\\+", re.IGNORECASE)
 
 errors = []
 
@@ -48,7 +38,8 @@ def is_forbidden_name(fn: str) -> bool:
 
 def check_text_file(full_path: str, label: str, check_elf: bool = True) -> None:
     try:
-        data = open(full_path, "rb").read()
+        with open(full_path, "rb") as rf:
+            data = rf.read()
     except OSError:
         return
     if check_elf and len(data) >= 4 and (
@@ -57,16 +48,9 @@ def check_text_file(full_path: str, label: str, check_elf: bool = True) -> None:
         errors.append(f"Compiled binary in repo tree: {label}")
         return
     text = data.decode("utf-8", errors="ignore")
-    if user_home_re.search(text) or win_user_home_re.search(text):
-        errors.append(f"Hardcoded user home path in {label}")
-        return
-    if user_path_re and user_path_re.search(text):
-        errors.append(f"Hardcoded user path token in {label}")
-        return
-    for tok in forbidden_tokens:
-        if tok and tok in text:
-            errors.append(f"Machine-specific or internal path token in {label}")
-            return
+    reason = scan_text_leak_reason(text)
+    if reason:
+        errors.append(f"{reason} in {label}")
 
 
 for dirpath, dirnames, filenames in os.walk(root):

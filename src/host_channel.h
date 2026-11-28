@@ -1,13 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <utility>
 #include <vector>
 
 #include "dos/mouse.h"
-#include "upscaler.h"
-#include "video.h"
+#include "upscale_types.h"
 
 namespace pal {
 
@@ -15,8 +15,8 @@ struct HostStatus {
   UpscaleMode mode = UpscaleMode::Xbr4x;
   int speed_multiplier = 1;
   bool exited = false;
-  int active_w = VgaMode13Video::kWidth;
-  int active_h = VgaMode13Video::kHeight;
+  int active_w = 320;
+  int active_h = 200;
 
   bool operator==(const HostStatus&) const = default;
 };
@@ -77,17 +77,23 @@ class HostQueue {
   void push(T item) {
     std::lock_guard<std::mutex> lock(mu_);
     pending_.push_back(std::move(item));
+    has_items_.store(true, std::memory_order_release);
   }
 
   void drain(std::vector<T>& out) {
     out.clear();
+    if (!has_items_.load(std::memory_order_acquire)) {
+      return;
+    }
     std::lock_guard<std::mutex> lock(mu_);
     out.swap(pending_);
+    has_items_.store(false, std::memory_order_release);
   }
 
  private:
   std::mutex mu_;
   std::vector<T> pending_;
+  std::atomic<bool> has_items_{false};
 };
 
 using HostCommandQueue = HostQueue<HostCmd>;

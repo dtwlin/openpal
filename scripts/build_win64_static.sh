@@ -13,6 +13,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
 BUILD_DIR="${PAL_WIN64_BUILD_DIR:-${ROOT_DIR}/build-win64}"
 JOBS="${PAL_STATIC_JOBS:-$(nproc)}"
 PREFIX_OVERRIDE="${PAL_STATIC_PREFIX:-}"
@@ -23,9 +26,9 @@ lto_mode="FULL"
 clean_build=0
 package_zip=0
 run_tests=0
-no_game=0
-game_dir="${PAL_GAME_DIR:-}"
-embed_game_dir="${PAL_EMBED_GAME_DIR:-}"
+PAL_NO_GAME=0
+PAL_GAME_DIR_VAL="${PAL_GAME_DIR:-}"
+PAL_EMBED_GAME_DIR_VAL="${PAL_EMBED_GAME_DIR:-}"
 cmake_args=()
 
 usage() {
@@ -54,7 +57,6 @@ EOF
 
 log() { echo "[win64-build] $*"; }
 die() { echo "[win64-build] ERROR: $*" >&2; exit 1; }
-abspath() { python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"; }
 
 while (( $# > 0 )); do
   case "$1" in
@@ -74,24 +76,24 @@ while (( $# > 0 )); do
       ;;
     --game-dir)
       [[ $# -ge 2 ]] || { echo "error: --game-dir requires an argument" >&2; exit 2; }
-      game_dir="$2"
+      PAL_GAME_DIR_VAL="$2"
       shift 2
       ;;
     --game-dir=*)
-      game_dir="${1#*=}"
+      PAL_GAME_DIR_VAL="${1#*=}"
       shift
       ;;
     --embed-game-dir)
       [[ $# -ge 2 ]] || { echo "error: --embed-game-dir requires an argument" >&2; exit 2; }
-      embed_game_dir="$2"
+      PAL_EMBED_GAME_DIR_VAL="$2"
       shift 2
       ;;
     --embed-game-dir=*)
-      embed_game_dir="${1#*=}"
+      PAL_EMBED_GAME_DIR_VAL="${1#*=}"
       shift
       ;;
     --no-game)
-      no_game=1
+      PAL_NO_GAME=1
       shift
       ;;
     --build-dir)
@@ -153,39 +155,7 @@ while (( $# > 0 )); do
   esac
 done
 
-has_cmake_game_dir=0
-has_cmake_embed_game_dir=0
-has_cmake_ci_no_game=0
-for arg in "${cmake_args[@]}"; do
-  case "${arg}" in
-    -DPAL_GAME_DIR=*|-DPAL_GAME_DIR:PATH=*)
-      has_cmake_game_dir=1
-      game_dir="${arg#*=}"
-      ;;
-    -DPAL_EMBED_GAME_DIR=*|-DPAL_EMBED_GAME_DIR:PATH=*)
-      has_cmake_embed_game_dir=1
-      embed_game_dir="${arg#*=}"
-      ;;
-    -DPAL_CI_NO_GAME=*|-DPAL_CI_NO_GAME:BOOL=*)
-      has_cmake_ci_no_game=1
-      val="${arg#*=}"
-      case "${val^^}" in
-        ON|TRUE|1|YES) no_game=1 ;;
-        OFF|FALSE|0|NO) no_game=0 ;;
-      esac
-      ;;
-  esac
-done
-
-if (( no_game )) && (( ! has_cmake_ci_no_game )); then
-  cmake_args+=("-DPAL_CI_NO_GAME=ON")
-fi
-if (( ! no_game )) && [[ -n "${embed_game_dir}" ]] && (( ! has_cmake_embed_game_dir )); then
-  cmake_args+=("-DPAL_EMBED_GAME_DIR=${embed_game_dir}")
-fi
-if (( ! no_game )) && [[ -n "${game_dir}" ]] && (( ! has_cmake_game_dir )); then
-  cmake_args+=("-DPAL_GAME_DIR=${game_dir}")
-fi
+pal_reconcile_game_cmake_args
 
 ensure_mode="clang"
 if [[ "${compiler_mode}" == "gcc" ]]; then
@@ -215,8 +185,8 @@ else
   PREFIX="${ROOT_DIR}/third_party/static-win64-gcc"
 fi
 
-BUILD_DIR="$(abspath "${BUILD_DIR}")"
-PREFIX="$(abspath "${PREFIX}")"
+BUILD_DIR="$(pal_abspath "${BUILD_DIR}")"
+PREFIX="$(pal_abspath "${PREFIX}")"
 
 deps_mode_args=()
 if [[ "${compiler_mode}" == "clang-lto" ]]; then
@@ -268,21 +238,7 @@ cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" \
 
 cmake --build "${BUILD_DIR}" -j "${JOBS}"
 
-find_strip_tool() {
-  for sfx in "" -23 -22 -21 -20 -19 -18 -17 -16 -15; do
-    if command -v "llvm-strip${sfx}" >/dev/null 2>&1; then
-      command -v "llvm-strip${sfx}"
-      return 0
-    fi
-  done
-  if command -v x86_64-w64-mingw32-strip >/dev/null 2>&1; then
-    command -v x86_64-w64-mingw32-strip
-    return 0
-  fi
-  return 1
-}
-
-if STRIP_BIN="$(find_strip_tool)"; then
+if STRIP_BIN="$(pal_find_strip_tool pe)"; then
   log "Stripping symbol and debug tables with ${STRIP_BIN} --strip-all"
   "${STRIP_BIN}" --strip-all "${BUILD_DIR}/pal.exe"
 fi
@@ -305,30 +261,14 @@ fi
   "${BUILD_DIR}/pal_tests.exe"
 
 LICENSES_OUT="${BUILD_DIR}/THIRD_PARTY_LICENSES.txt"
-{
-  cat "${ROOT_DIR}/THIRD_PARTY_NOTICES.md"
-  shopt -s nullglob
-  for lic in "${PREFIX}"/share/licenses/*/*; do
-    if [[ -f "${lic}" ]]; then
-      printf '\n\n===== %s =====\n\n' "$(basename "$(dirname "${lic}")")"
-      cat "${lic}"
-    fi
-  done
-  shopt -u nullglob
-  for sys_lic in \
-    "${MINGW_SYSROOT_USR}/share/doc/mingw-w64-common/copyright" \
-    "${MINGW_SYSROOT_USR}/share/doc/mingw-w64-x86-64-dev/copyright" \
-    "${MINGW_SYSROOT_USR}/share/doc/gcc-mingw-w64-base/copyright"; do
-    if [[ -f "${sys_lic}" ]]; then
-      printf '\n\n===== %s =====\n\n' "$(basename "$(dirname "${sys_lic}")")"
-      cat "${sys_lic}"
-    fi
-  done
-} > "${LICENSES_OUT}"
+pal_generate_third_party_licenses "${ROOT_DIR}" "${PREFIX}" "${LICENSES_OUT}" \
+  "${MINGW_SYSROOT_USR}/share/doc/mingw-w64-common/copyright" \
+  "${MINGW_SYSROOT_USR}/share/doc/mingw-w64-x86-64-dev/copyright" \
+  "${MINGW_SYSROOT_USR}/share/doc/gcc-mingw-w64-base/copyright"
 
 if (( package_zip )); then
   README_WIN="${BUILD_DIR}/README-WINDOWS.txt"
-  if (( ! no_game )) && [[ -n "${embed_game_dir}" ]]; then
+  if (( ! PAL_NO_GAME )) && [[ -n "${PAL_EMBED_GAME_DIR_VAL}" ]]; then
     cat > "${README_WIN}" << 'WINEOF'
 OpenPal - Native Windows 11 x86_64 (Personal Standalone Single-EXE Build)
 =========================================================================
@@ -392,7 +332,7 @@ WINEOF
   if [[ -f "${ROOT_DIR}/README.zh-TW.md" ]]; then
     ZIP_ARGS+=("${ROOT_DIR}/README.zh-TW.md")
   fi
-  python3 - "${ZIP_OUT}" "${ZIP_ARGS[@]}" << 'PYEOF'
+  python3 -B - "${ZIP_OUT}" "${ZIP_ARGS[@]}" << 'PYEOF'
 import os
 import sys
 import zipfile

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "util/byte_util.h"
 #include "x86emu_clean.h"
 
 namespace pal {
@@ -12,10 +13,17 @@ EmsManager::EmsManager()
   // Reserve handle 0 as standard OS system handle (0 pages).
   handles_[0].allocated = true;
   handles_[0].tsr_owned = true;
+  for (int slot = 0; slot < kPhysSlots; ++slot) {
+    phys_slot_ptrs_[slot] =
+        unmapped_frame_.data() + static_cast<std::size_t>(slot) * kEmsPageBytes;
+  }
 }
 
-void EmsManager::attach(x86emu_t* emu, std::uint8_t* guest_ram) {
+void EmsManager::attach(x86emu_t* emu, std::uint8_t* guest_ram,
+                        std::size_t ram_size) {
   emu_ = emu;
+  guest_ram_ = guest_ram;
+  ram_size_ = (guest_ram != nullptr) ? ram_size : 0u;
   if (guest_ram != nullptr) {
     const std::uint32_t hdr_base =
         static_cast<std::uint32_t>(kDeviceHeaderSeg) << 4;
@@ -41,24 +49,12 @@ void EmsManager::remap_phys_slot(int phys_slot, std::int32_t pool_page) {
   const std::int32_t effective_page =
       is_valid_pool_page_entry(pool_page) ? pool_page : -1;
   active_pool_page_[phys_slot] = effective_page;
-  if (emu_ == nullptr) {
-    return;
-  }
-  std::uint8_t* base_ptr =
+  phys_slot_ptrs_[phys_slot] =
       (effective_page >= 0)
           ? (pool_.data() +
              static_cast<std::size_t>(effective_page) * kEmsPageBytes)
           : (unmapped_frame_.data() +
              static_cast<std::size_t>(phys_slot) * kEmsPageBytes);
-
-  const unsigned base_4k_page =
-      0xD0u + static_cast<unsigned>(phys_slot) * 4u;
-  for (unsigned sub = 0; sub < 4u; ++sub) {
-    const unsigned page_byte_off = (base_4k_page + sub) * 4096u;
-    x86emu_set_page(emu_, page_byte_off, base_ptr + sub * 4096u);
-    x86emu_set_perm(emu_, page_byte_off, page_byte_off + 4096u - 1u,
-                    X86EMU_PERM_RWX | X86EMU_PERM_VALID);
-  }
 }
 
 std::uint16_t EmsManager::free_pages() const {
@@ -201,8 +197,14 @@ void EmsManager::handle_map_multiple_50h(x86emu_t* emu) {
     int slot = -1;
     std::int32_t pool_page = -1;
   };
-  std::vector<PendingMap> pending;
-  pending.reserve(count);
+  constexpr std::size_t kStackPendingCap = 16u;
+  std::array<PendingMap, kStackPendingCap> stack_pending{};
+  std::vector<PendingMap> heap_pending;
+  PendingMap* pending_ptr = stack_pending.data();
+  if (count > kStackPendingCap) {
+    heap_pending.resize(count);
+    pending_ptr = heap_pending.data();
+  }
 
   for (std::uint16_t i = 0; i < count; ++i) {
     const auto log_pg =
@@ -239,13 +241,220 @@ void EmsManager::handle_map_multiple_50h(x86emu_t* emu) {
       }
       pool_pg = static_cast<std::int32_t>(handles_[handle].pages[log_pg]);
     }
-    pending.push_back(PendingMap{slot, pool_pg});
+    pending_ptr[i] = PendingMap{slot, pool_pg};
   }
 
-  for (const PendingMap& pm : pending) {
-    remap_phys_slot(pm.slot, pm.pool_page);
+  for (std::uint16_t i = 0; i < count; ++i) {
+    remap_phys_slot(pending_ptr[i].slot, pending_ptr[i].pool_page);
   }
   emu->x86.R_AH = 0x00u;
+}
+
+bool EmsManager::is_direct_conv_range(std::uint32_t lin,
+                                      std::uint32_t length) const noexcept {
+  const std::uint64_t end = static_cast<std::uint64_t>(lin) + length;
+  return guest_ram_ != nullptr && lin >= 0x01000u && end <= 0xA0000u &&
+         end <= ram_size_;
+}
+
+std::uint8_t EmsManager::check_move_endpoint(const MoveEndpoint& ep,
+                                             std::uint32_t length) const {
+  if (ep.type == 0u) {
+    const std::uint64_t lin_start =
+        (static_cast<std::uint64_t>(ep.seg_pg) << 4) + ep.off;
+    if (lin_start + length > 0x100000u) {
+      return 0xA2u;  // Attempt to wrap past 1 MiB conventional boundary
+    }
+    return 0x00u;
+  }
+  if (ep.handle >= kMaxHandles || !handles_[ep.handle].allocated) {
+    return 0x83u;
+  }
+  if (ep.off >= kEmsPageBytes) {
+    return 0x95u;
+  }
+  const std::uint64_t end_off =
+      static_cast<std::uint64_t>(ep.seg_pg) * kEmsPageBytes + ep.off + length;
+  const std::uint64_t cap =
+      static_cast<std::uint64_t>(handles_[ep.handle].pages.size()) *
+      kEmsPageBytes;
+  if (end_off > cap) {
+    return 0x93u;
+  }
+  return 0x00u;
+}
+
+bool EmsManager::conv_ems_ranges_overlap(std::uint32_t conv_lin,
+                                         std::uint16_t ems_h,
+                                         std::uint64_t ems_pos,
+                                         std::uint32_t length) const {
+  const std::uint64_t conv_end = static_cast<std::uint64_t>(conv_lin) + length;
+  const std::uint64_t frame_lo = std::max<std::uint64_t>(conv_lin, 0xD0000u);
+  const std::uint64_t frame_hi = std::min<std::uint64_t>(conv_end, 0xE0000u);
+  if (frame_lo >= frame_hi) {
+    return false;
+  }
+  const std::uint64_t ems_end = ems_pos + length;
+  const std::size_t first_lp = static_cast<std::size_t>(ems_pos / kEmsPageBytes);
+  const std::size_t last_lp =
+      static_cast<std::size_t>((ems_end - 1u) / kEmsPageBytes);
+  for (int s = 0; s < kPhysSlots; ++s) {
+    const std::int32_t mapped_pg = active_pool_page_[s];
+    if (mapped_pg < 0) {
+      continue;
+    }
+    const std::uint64_t slot_base =
+        0xD0000u + static_cast<std::uint64_t>(s) * kEmsPageBytes;
+    const std::uint64_t c0 = std::max(frame_lo, slot_base);
+    const std::uint64_t c1 = std::min(frame_hi, slot_base + kEmsPageBytes);
+    if (c0 >= c1) {
+      continue;
+    }
+    const std::uint64_t sub_c0 = c0 - slot_base;
+    const std::uint64_t sub_c1 = c1 - slot_base;
+    for (std::size_t lp = first_lp; lp <= last_lp; ++lp) {
+      if (handles_[ems_h].pages[lp] != static_cast<std::uint16_t>(mapped_pg)) {
+        continue;
+      }
+      const std::uint64_t lp_base = lp * kEmsPageBytes;
+      const std::uint64_t e0 = (ems_pos > lp_base) ? (ems_pos - lp_base) : 0u;
+      const std::uint64_t e1 =
+          std::min<std::uint64_t>(kEmsPageBytes, ems_end - lp_base);
+      if (sub_c0 < e1 && e0 < sub_c1) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool EmsManager::detect_move_overlap(const MoveEndpoint& src,
+                                     const MoveEndpoint& dst,
+                                     std::uint32_t length) const {
+  if (src.type == 0u && dst.type == 0u) {
+    const std::uint64_t src_lin =
+        (static_cast<std::uint64_t>(src.seg_pg) << 4) + src.off;
+    const std::uint64_t dst_lin =
+        (static_cast<std::uint64_t>(dst.seg_pg) << 4) + dst.off;
+    if ((src_lin < dst_lin + length) && (dst_lin < src_lin + length)) {
+      return true;
+    }
+    // Detect aliasing when two 0xD000..0xDFFF slots map the same EMS pool page.
+    const std::uint64_t src_end = src_lin + length;
+    const std::uint64_t dst_end = dst_lin + length;
+    for (int s1 = 0; s1 < kPhysSlots; ++s1) {
+      if (active_pool_page_[s1] < 0) {
+        continue;
+      }
+      const std::uint64_t b1 =
+          0xD0000u + static_cast<std::uint64_t>(s1) * kEmsPageBytes;
+      const std::uint64_t a0 = std::max(src_lin, b1);
+      const std::uint64_t a1 = std::min(src_end, b1 + kEmsPageBytes);
+      if (a0 >= a1) {
+        continue;
+      }
+      for (int s2 = 0; s2 < kPhysSlots; ++s2) {
+        if (active_pool_page_[s2] != active_pool_page_[s1]) {
+          continue;
+        }
+        const std::uint64_t b2 =
+            0xD0000u + static_cast<std::uint64_t>(s2) * kEmsPageBytes;
+        const std::uint64_t d0 = std::max(dst_lin, b2);
+        const std::uint64_t d1 = std::min(dst_end, b2 + kEmsPageBytes);
+        if (d0 >= d1) {
+          continue;
+        }
+        if ((a0 - b1) < (d1 - b2) && (d0 - b2) < (a1 - b1)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (src.type == 1u && dst.type == 1u) {
+    if (src.handle != dst.handle) {
+      return false;
+    }
+    const std::uint64_t src_pos =
+        static_cast<std::uint64_t>(src.seg_pg) * kEmsPageBytes + src.off;
+    const std::uint64_t dst_pos =
+        static_cast<std::uint64_t>(dst.seg_pg) * kEmsPageBytes + dst.off;
+    return (src_pos < dst_pos + length) && (dst_pos < src_pos + length);
+  }
+  if (src.type == 0u && dst.type == 1u) {
+    const std::uint32_t src_lin = util::real_mode_linear(src.seg_pg, src.off);
+    const std::uint64_t dst_pos =
+        static_cast<std::uint64_t>(dst.seg_pg) * kEmsPageBytes + dst.off;
+    return conv_ems_ranges_overlap(src_lin, dst.handle, dst_pos, length);
+  }
+  const std::uint64_t src_pos =
+      static_cast<std::uint64_t>(src.seg_pg) * kEmsPageBytes + src.off;
+  const std::uint32_t dst_lin = util::real_mode_linear(dst.seg_pg, dst.off);
+  return conv_ems_ranges_overlap(dst_lin, src.handle, src_pos, length);
+}
+
+void EmsManager::read_move_region(x86emu_t* emu, const MoveEndpoint& ep,
+                                  std::uint8_t* out,
+                                  std::uint32_t length) const {
+  if (ep.type == 0u) {
+    const std::uint32_t lin = util::real_mode_linear(ep.seg_pg, ep.off);
+    if (is_direct_conv_range(lin, length)) {
+      std::memcpy(out, guest_ram_ + lin, length);
+      return;
+    }
+    for (std::uint32_t i = 0; i < length; ++i) {
+      out[i] = static_cast<std::uint8_t>(x86emu_read_byte_noperm(emu, lin + i));
+    }
+    return;
+  }
+  const auto& pages = handles_[ep.handle].pages;
+  std::size_t lp = ep.seg_pg;
+  std::size_t page_off = ep.off;
+  std::uint32_t rem = length;
+  std::uint32_t done = 0u;
+  while (rem > 0u) {
+    const auto chunk = static_cast<std::uint32_t>(
+        std::min<std::size_t>(rem, kEmsPageBytes - page_off));
+    const std::size_t pool_off =
+        static_cast<std::size_t>(pages[lp]) * kEmsPageBytes + page_off;
+    std::memcpy(out + done, pool_.data() + pool_off, chunk);
+    done += chunk;
+    rem -= chunk;
+    ++lp;
+    page_off = 0u;
+  }
+}
+
+void EmsManager::write_move_region(x86emu_t* emu, const MoveEndpoint& ep,
+                                   const std::uint8_t* in,
+                                   std::uint32_t length) {
+  if (ep.type == 0u) {
+    const std::uint32_t lin = util::real_mode_linear(ep.seg_pg, ep.off);
+    if (is_direct_conv_range(lin, length)) {
+      std::memcpy(guest_ram_ + lin, in, length);
+      return;
+    }
+    for (std::uint32_t i = 0; i < length; ++i) {
+      x86emu_write_byte_noperm(emu, lin + i, in[i]);
+    }
+    return;
+  }
+  const auto& pages = handles_[ep.handle].pages;
+  std::size_t lp = ep.seg_pg;
+  std::size_t page_off = ep.off;
+  std::uint32_t rem = length;
+  std::uint32_t done = 0u;
+  while (rem > 0u) {
+    const auto chunk = static_cast<std::uint32_t>(
+        std::min<std::size_t>(rem, kEmsPageBytes - page_off));
+    const std::size_t pool_off =
+        static_cast<std::size_t>(pages[lp]) * kEmsPageBytes + page_off;
+    std::memcpy(pool_.data() + pool_off, in + done, chunk);
+    done += chunk;
+    rem -= chunk;
+    ++lp;
+    page_off = 0u;
+  }
 }
 
 void EmsManager::handle_move_exchange_57h(x86emu_t* emu) {
@@ -254,8 +463,7 @@ void EmsManager::handle_move_exchange_57h(x86emu_t* emu) {
     emu->x86.R_AH = 0x8Fu;
     return;
   }
-  const std::uint32_t desc =
-      (static_cast<std::uint32_t>(emu->x86.R_DS) << 4) + emu->x86.R_SI;
+  const std::uint32_t desc = util::real_mode_linear(emu->x86.R_DS, emu->x86.R_SI);
   const std::uint32_t length = x86emu_read_dword(emu, desc + 0x00u);
   if (length == 0u) {
     emu->x86.R_AH = 0x00u;
@@ -266,219 +474,66 @@ void EmsManager::handle_move_exchange_57h(x86emu_t* emu) {
     return;
   }
 
-  const std::uint8_t src_type = x86emu_read_byte_noperm(emu, desc + 0x04u);
-  const auto src_handle =
-      static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x05u));
-  const auto src_off =
-      static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x07u));
-  const auto src_seg_pg =
-      static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x09u));
+  const MoveEndpoint src{
+      .type = static_cast<std::uint8_t>(x86emu_read_byte_noperm(emu, desc + 0x04u)),
+      .handle = static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x05u)),
+      .seg_pg = static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x09u)),
+      .off = static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x07u)),
+  };
+  const MoveEndpoint dst{
+      .type = static_cast<std::uint8_t>(x86emu_read_byte_noperm(emu, desc + 0x0Bu)),
+      .handle = static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x0Cu)),
+      .seg_pg = static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x10u)),
+      .off = static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x0Eu)),
+  };
 
-  const std::uint8_t dst_type = x86emu_read_byte_noperm(emu, desc + 0x0Bu);
-  const auto dst_handle =
-      static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x0Cu));
-  const auto dst_off =
-      static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x0Eu));
-  const auto dst_seg_pg =
-      static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x10u));
-
-  if (src_type > 1u || dst_type > 1u) {
+  if (src.type > 1u || dst.type > 1u) {
     emu->x86.R_AH = 0x98u;
     return;
   }
 
-  auto check_endpoint = [&](std::uint8_t type, std::uint16_t h,
-                            std::uint16_t seg_pg,
-                            std::uint16_t off) -> std::uint8_t {
-    if (type == 0u) {
-      const std::uint64_t lin_start =
-          (static_cast<std::uint64_t>(seg_pg) << 4) + off;
-      if (lin_start + length > 0x100000u) {
-        return 0xA2u;  // Attempt to wrap past 1 MiB conventional boundary
-      }
-      return 0x00u;
-    }
-    if (h >= kMaxHandles || !handles_[h].allocated) {
-      return 0x83u;
-    }
-    if (off >= kEmsPageBytes) {
-      return 0x95u;
-    }
-    const std::uint64_t end_off =
-        static_cast<std::uint64_t>(seg_pg) * kEmsPageBytes + off + length;
-    const std::uint64_t cap =
-        static_cast<std::uint64_t>(handles_[h].pages.size()) * kEmsPageBytes;
-    if (end_off > cap) {
-      return 0x93u;
-    }
-    return 0x00u;
-  };
-
-  std::uint8_t err = check_endpoint(src_type, src_handle, src_seg_pg, src_off);
+  std::uint8_t err = check_move_endpoint(src, length);
   if (err == 0x00u) {
-    err = check_endpoint(dst_type, dst_handle, dst_seg_pg, dst_off);
+    err = check_move_endpoint(dst, length);
   }
   if (err != 0x00u) {
     emu->x86.R_AH = err;
     return;
   }
 
-  // Detect overlap across conventional<->conventional, EMS<->EMS, and
-  // conventional page-frame (0xD0000..0xDFFFF)<->EMS regions.
-  auto conv_ems_overlap = [&](std::uint32_t conv_lin, std::uint16_t ems_h,
-                              std::uint64_t ems_pos) -> bool {
-    const std::uint64_t conv_end = static_cast<std::uint64_t>(conv_lin) + length;
-    const std::uint64_t frame_lo = std::max<std::uint64_t>(conv_lin, 0xD0000u);
-    const std::uint64_t frame_hi = std::min<std::uint64_t>(conv_end, 0xE0000u);
-    if (frame_lo >= frame_hi) {
-      return false;
-    }
-    const std::uint64_t ems_end = ems_pos + length;
-    const std::size_t first_lp = static_cast<std::size_t>(ems_pos / kEmsPageBytes);
-    const std::size_t last_lp =
-        static_cast<std::size_t>((ems_end - 1u) / kEmsPageBytes);
-    for (int s = 0; s < kPhysSlots; ++s) {
-      const std::int32_t mapped_pg = active_pool_page_[s];
-      if (mapped_pg < 0) {
-        continue;
-      }
-      const std::uint64_t slot_base =
-          0xD0000u + static_cast<std::uint64_t>(s) * kEmsPageBytes;
-      const std::uint64_t c0 = std::max(frame_lo, slot_base);
-      const std::uint64_t c1 = std::min(frame_hi, slot_base + kEmsPageBytes);
-      if (c0 >= c1) {
-        continue;
-      }
-      const std::uint64_t sub_c0 = c0 - slot_base;
-      const std::uint64_t sub_c1 = c1 - slot_base;
-      for (std::size_t lp = first_lp; lp <= last_lp; ++lp) {
-        if (handles_[ems_h].pages[lp] != static_cast<std::uint16_t>(mapped_pg)) {
-          continue;
-        }
-        const std::uint64_t lp_base = lp * kEmsPageBytes;
-        const std::uint64_t e0 = (ems_pos > lp_base) ? (ems_pos - lp_base) : 0u;
-        const std::uint64_t e1 =
-            std::min<std::uint64_t>(kEmsPageBytes, ems_end - lp_base);
-        if (sub_c0 < e1 && e0 < sub_c1) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
-  bool overlaps = false;
-  if (src_type == 0u && dst_type == 0u) {
-    const std::uint64_t src_lin =
-        (static_cast<std::uint64_t>(src_seg_pg) << 4) + src_off;
-    const std::uint64_t dst_lin =
-        (static_cast<std::uint64_t>(dst_seg_pg) << 4) + dst_off;
-    overlaps = (src_lin < dst_lin + length) && (dst_lin < src_lin + length);
-    if (!overlaps) {
-      // Detect aliasing when two 0xD000..0xDFFF slots map the same EMS pool page.
-      const std::uint64_t src_end = src_lin + length;
-      const std::uint64_t dst_end = dst_lin + length;
-      for (int s1 = 0; s1 < kPhysSlots && !overlaps; ++s1) {
-        if (active_pool_page_[s1] < 0) {
-          continue;
-        }
-        const std::uint64_t b1 =
-            0xD0000u + static_cast<std::uint64_t>(s1) * kEmsPageBytes;
-        const std::uint64_t a0 = std::max(src_lin, b1);
-        const std::uint64_t a1 = std::min(src_end, b1 + kEmsPageBytes);
-        if (a0 >= a1) {
-          continue;
-        }
-        for (int s2 = 0; s2 < kPhysSlots; ++s2) {
-          if (active_pool_page_[s2] != active_pool_page_[s1]) {
-            continue;
-          }
-          const std::uint64_t b2 =
-              0xD0000u + static_cast<std::uint64_t>(s2) * kEmsPageBytes;
-          const std::uint64_t d0 = std::max(dst_lin, b2);
-          const std::uint64_t d1 = std::min(dst_end, b2 + kEmsPageBytes);
-          if (d0 >= d1) {
-            continue;
-          }
-          if ((a0 - b1) < (d1 - b2) && (d0 - b2) < (a1 - b1)) {
-            overlaps = true;
-            break;
-          }
-        }
-      }
-    }
-  } else if (src_type == 1u && dst_type == 1u) {
-    if (src_handle == dst_handle) {
-      const std::uint64_t src_pos =
-          static_cast<std::uint64_t>(src_seg_pg) * kEmsPageBytes + src_off;
-      const std::uint64_t dst_pos =
-          static_cast<std::uint64_t>(dst_seg_pg) * kEmsPageBytes + dst_off;
-      overlaps = (src_pos < dst_pos + length) && (dst_pos < src_pos + length);
-    }
-  } else if (src_type == 0u && dst_type == 1u) {
-    const std::uint32_t src_lin =
-        (static_cast<std::uint32_t>(src_seg_pg) << 4) + src_off;
-    const std::uint64_t dst_pos =
-        static_cast<std::uint64_t>(dst_seg_pg) * kEmsPageBytes + dst_off;
-    overlaps = conv_ems_overlap(src_lin, dst_handle, dst_pos);
-  } else {
-    const std::uint64_t src_pos =
-        static_cast<std::uint64_t>(src_seg_pg) * kEmsPageBytes + src_off;
-    const std::uint32_t dst_lin =
-        (static_cast<std::uint32_t>(dst_seg_pg) << 4) + dst_off;
-    overlaps = conv_ems_overlap(dst_lin, src_handle, src_pos);
-  }
-
+  const bool overlaps = detect_move_overlap(src, dst, length);
   if (overlaps && al == 0x01u) {
     emu->x86.R_AH = 0x97u;  // Overlapping exchange is invalid; abort cleanly
     return;
   }
 
-  auto rd_byte = [&](std::uint8_t type, std::uint16_t h, std::uint16_t seg_pg,
-                     std::uint16_t off, std::uint32_t i) -> std::uint8_t {
-    if (type == 0u) {
-      const std::uint32_t lin =
-          (static_cast<std::uint32_t>(seg_pg) << 4) + off + i;
-      return x86emu_read_byte_noperm(emu, lin);
+  if (al == 0x00u && !overlaps) {
+    if (dst.type == 0u) {
+      const std::uint32_t dst_lin = util::real_mode_linear(dst.seg_pg, dst.off);
+      if (is_direct_conv_range(dst_lin, length)) {
+        read_move_region(emu, src, guest_ram_ + dst_lin, length);
+        emu->x86.R_AH = 0x00u;
+        return;
+      }
     }
-    const std::size_t pos =
-        static_cast<std::size_t>(seg_pg) * kEmsPageBytes + off + i;
-    const std::uint16_t pool_pg = handles_[h].pages[pos / kEmsPageBytes];
-    return pool_[static_cast<std::size_t>(pool_pg) * kEmsPageBytes +
-                 (pos % kEmsPageBytes)];
-  };
-
-  auto wr_byte = [&](std::uint8_t type, std::uint16_t h, std::uint16_t seg_pg,
-                     std::uint16_t off, std::uint32_t i, std::uint8_t v) {
-    if (type == 0u) {
-      const std::uint32_t lin =
-          (static_cast<std::uint32_t>(seg_pg) << 4) + off + i;
-      x86emu_write_byte_noperm(emu, lin, v);
-      return;
+    if (src.type == 0u) {
+      const std::uint32_t src_lin = util::real_mode_linear(src.seg_pg, src.off);
+      if (is_direct_conv_range(src_lin, length)) {
+        write_move_region(emu, dst, guest_ram_ + src_lin, length);
+        emu->x86.R_AH = 0x00u;
+        return;
+      }
     }
-    const std::size_t pos =
-        static_cast<std::size_t>(seg_pg) * kEmsPageBytes + off + i;
-    const std::uint16_t pool_pg = handles_[h].pages[pos / kEmsPageBytes];
-    pool_[static_cast<std::size_t>(pool_pg) * kEmsPageBytes +
-          (pos % kEmsPageBytes)] = v;
-  };
+  }
 
   move_src_buf_.resize(length);
-  for (std::uint32_t i = 0; i < length; ++i) {
-    move_src_buf_[i] = rd_byte(src_type, src_handle, src_seg_pg, src_off, i);
-  }
+  read_move_region(emu, src, move_src_buf_.data(), length);
   if (al == 0x01u) {
     move_dst_buf_.resize(length);
-    for (std::uint32_t i = 0; i < length; ++i) {
-      move_dst_buf_[i] = rd_byte(dst_type, dst_handle, dst_seg_pg, dst_off, i);
-    }
-    for (std::uint32_t i = 0; i < length; ++i) {
-      wr_byte(src_type, src_handle, src_seg_pg, src_off, i, move_dst_buf_[i]);
-    }
+    read_move_region(emu, dst, move_dst_buf_.data(), length);
+    write_move_region(emu, src, move_dst_buf_.data(), length);
   }
-  for (std::uint32_t i = 0; i < length; ++i) {
-    wr_byte(dst_type, dst_handle, dst_seg_pg, dst_off, i, move_src_buf_[i]);
-  }
+  write_move_region(emu, dst, move_src_buf_.data(), length);
   emu->x86.R_AH = (al == 0x00u && overlaps) ? 0x92u : 0x00u;
 }
 

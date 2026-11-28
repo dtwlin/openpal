@@ -8,14 +8,18 @@
 #include <thread>
 #include <vector>
 
-#include "frame_mailbox.h"
-#include "frame_profiler.h"
-#include "gpu/gpu_frame_mailbox.h"
 #include "host_channel.h"
-#include "machine.h"
-#include "upscaler.h"
+#include "upscale_types.h"
+#include "util/function_ref.h"
 
 namespace pal {
+
+class FrameMailbox;
+struct FrameProfileRow;
+class GpuFrameMailbox;
+class MixedAudio;
+class PixelUpscaler;
+class X86Machine;
 
 void discard_buffered_audio(MixedAudio& audio);
 
@@ -61,6 +65,10 @@ class EmuSession {
                     const LoopOptions& opts, const std::atomic<bool>& stop);
 
  private:
+  void run_loop_impl(HostCommandQueue& cmds, const LoopOptions& opts,
+                     const std::atomic<bool>& stop,
+                     FunctionRef<void(bool&, FrameProfileRow*)> publish_frame);
+
   X86Machine& machine_;
   PixelUpscaler& upscaler_;
   bool drain_audio_ = false;
@@ -90,6 +98,9 @@ class EmuThread {
   void stop();
 
  private:
+  template <typename MailboxT>
+  void start_with_mailbox(Body body, MailboxT& mailbox);
+
   std::thread thread_;
   std::atomic<bool> stop_requested_{false};
   std::atomic<bool> finished_{false};

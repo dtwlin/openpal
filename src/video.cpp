@@ -63,10 +63,8 @@ void VgaMode13Video::init_default_mode13_dac() noexcept {
       for (int h = 0; h < 24; ++h) {
         for (int c = 0; c < 3; ++c) {
           const int base = (kHueWheel24[h][c] * kHi[b] + 31) / 63;
-          const int val =
-              base + ((kHi[b] - base) * kSatNum[s] + 31) / 63;
-          dac_6bit_[idx][c] =
-              static_cast<std::uint8_t>(std::clamp(val, 0, 63));
+          const int val = base + ((kHi[b] - base) * kSatNum[s] + 31) / 63;
+          dac_6bit_[idx][c] = static_cast<std::uint8_t>(std::clamp(val, 0, 63));
         }
         ++idx;
       }
@@ -93,6 +91,7 @@ void VgaMode13Video::reset_mode(std::uint16_t mode, bool clear_vram) {
   crtc_index_ = 0u;
   crtc_regs_.fill(0u);
   crtc_start_addr_ = 0u;
+  crtc_start_byte_ = 0u;
 
   attr_flipflop_data_ = false;
   attr_index_ = 0u;
@@ -103,7 +102,6 @@ void VgaMode13Video::reset_mode(std::uint16_t mode, bool clear_vram) {
 
   dac_write_index_ = 0u;
   dac_write_comp_ = 0u;
-  dac_pending_rg_ = {0u, 0u};
   dac_read_index_ = 0u;
   dac_read_comp_ = 0u;
   pel_mask_ = 0xFFu;
@@ -116,99 +114,6 @@ void VgaMode13Video::reset_mode(std::uint16_t mode, bool clear_vram) {
   ++live_palette_gen_;
   mark_all_dirty();
   ++vram_activity_;
-}
-
-void VgaMode13Video::mark_pixel_dirty(std::uint32_t offset) noexcept {
-  const std::uint32_t vis_off =
-      (crtc_start_addr_ == 0u)
-          ? offset
-          : ((offset - ((static_cast<std::uint32_t>(crtc_start_addr_) * 4u) &
-                        0xFFFFu)) &
-             0xFFFFu);
-  if (vis_off >= static_cast<std::uint32_t>(kVisibleBytes)) {
-    return;
-  }
-  const int y = static_cast<int>(vis_off / static_cast<std::uint32_t>(kWidth));
-  const int x = static_cast<int>(vis_off % static_cast<std::uint32_t>(kWidth));
-  live_dirty_tiles_[static_cast<std::size_t>((y >> 4) * kTilesX + (x >> 4))] =
-      1u;
-}
-
-std::uint8_t VgaMode13Video::vram_read8(std::uint32_t offset) const noexcept {
-  return vram_[offset & 0xFFFFu];
-}
-
-std::uint16_t VgaMode13Video::vram_read16(std::uint32_t offset) const noexcept {
-  const std::uint32_t o0 = offset & 0xFFFFu;
-  const std::uint32_t o1 = (offset + 1u) & 0xFFFFu;
-  return static_cast<std::uint16_t>(vram_[o0]) |
-         (static_cast<std::uint16_t>(vram_[o1]) << 8);
-}
-
-std::uint32_t VgaMode13Video::vram_read32(std::uint32_t offset) const noexcept {
-  const std::uint32_t o0 = offset & 0xFFFFu;
-  if (o0 <= 0xFFFCu) {
-    std::uint32_t v = 0u;
-    std::memcpy(&v, vram_.data() + o0, sizeof(v));
-    return v;
-  }
-  return static_cast<std::uint32_t>(vram_read16(offset)) |
-         (static_cast<std::uint32_t>(vram_read16(offset + 2u)) << 16);
-}
-
-void VgaMode13Video::vram_write8(std::uint32_t offset,
-                                 std::uint8_t val) noexcept {
-  const std::uint32_t off = offset & 0xFFFFu;
-  if (vram_[off] != val) {
-    vram_[off] = val;
-    mark_pixel_dirty(off);
-  }
-  ++vram_activity_;
-}
-
-void VgaMode13Video::vram_write16(std::uint32_t offset,
-                                  std::uint16_t val) noexcept {
-  const std::uint32_t off = offset & 0xFFFFu;
-  const auto b0 = static_cast<std::uint8_t>(val & 0xFFu);
-  const auto b1 = static_cast<std::uint8_t>((val >> 8) & 0xFFu);
-  if (off < 0xFFFFu) {
-    if (vram_[off] != b0 || vram_[off + 1u] != b1) {
-      vram_[off] = b0;
-      vram_[off + 1u] = b1;
-      mark_pixel_dirty(off);
-      mark_pixel_dirty(off + 1u);
-    }
-  } else {
-    vram_write8(off, b0);
-    vram_write8(0u, b1);
-    return;
-  }
-  ++vram_activity_;
-}
-
-void VgaMode13Video::vram_write32(std::uint32_t offset,
-                                  std::uint32_t val) noexcept {
-  const std::uint32_t off = offset & 0xFFFFu;
-  if (off <= 0xFFFCu) {
-    std::uint32_t prev = 0u;
-    std::memcpy(&prev, vram_.data() + off, sizeof(prev));
-    if (prev != val) {
-      std::memcpy(vram_.data() + off, &val, sizeof(val));
-      if (crtc_start_addr_ != 0u ||
-          off < static_cast<std::uint32_t>(kVisibleBytes)) {
-        mark_pixel_dirty(off);
-        mark_pixel_dirty((off + 3u) & 0xFFFFu);
-      }
-    }
-    ++vram_activity_;
-    return;
-  }
-  vram_write16(off, static_cast<std::uint16_t>(val & 0xFFFFu));
-  vram_write16(off + 2u, static_cast<std::uint16_t>((val >> 16) & 0xFFFFu));
-}
-
-bool VgaMode13Video::handles_port(std::uint16_t port) const noexcept {
-  return (port >= 0x03C0u && port <= 0x03DFu) || port == 0x03BAu;
 }
 
 std::uint8_t VgaMode13Video::port_in8(std::uint16_t port) noexcept {
@@ -296,18 +201,14 @@ void VgaMode13Video::port_out8(std::uint16_t port, std::uint8_t val) noexcept {
       break;
     case 0x03C9u: {
       const std::uint8_t c6 = val & 0x3Fu;
+      const std::uint8_t reg = dac_write_index_;
+      dac_6bit_[reg][dac_write_comp_] = c6;
       if (dac_write_comp_ < 2u) {
-        dac_pending_rg_[dac_write_comp_] = c6;
-        dac_6bit_[dac_write_index_][dac_write_comp_] = c6;
         ++dac_write_comp_;
       } else {
-        const std::uint8_t reg = dac_write_index_;
         dac_write_comp_ = 0u;
         ++dac_write_index_;
-        dac_6bit_[reg][0] = dac_pending_rg_[0];
-        dac_6bit_[reg][1] = dac_pending_rg_[1];
-        dac_6bit_[reg][2] = c6;
-        rebuild_live_palette();
+        update_palette_entry(reg);
       }
       break;
     }
@@ -329,6 +230,8 @@ void VgaMode13Video::port_out8(std::uint16_t port, std::uint8_t val) noexcept {
             crtc_regs_[0x0Du]);
         if (next_start != crtc_start_addr_) {
           crtc_start_addr_ = next_start;
+          crtc_start_byte_ =
+              (static_cast<std::uint32_t>(crtc_start_addr_) * 4u) & 0xFFFFu;
           mark_all_dirty();
           ++vram_activity_;
         }
@@ -424,7 +327,7 @@ void VgaMode13Video::handle_int10(std::uint16_t& ax, std::uint16_t& bx,
         dac_6bit_[idx][0] = static_cast<std::uint8_t>((dx >> 8) & 0x3Fu);
         dac_6bit_[idx][1] = static_cast<std::uint8_t>((cx >> 8) & 0x3Fu);
         dac_6bit_[idx][2] = static_cast<std::uint8_t>(cx & 0x3Fu);
-        rebuild_live_palette();
+        update_palette_entry(idx);
       } else if (al == 0x12u) {  // Set block of DAC registers (ES:DX)
         const std::size_t src = (static_cast<std::size_t>(es) << 4) + dx;
         const std::uint16_t start = bx & 0xFFu;
@@ -432,17 +335,31 @@ void VgaMode13Video::handle_int10(std::uint16_t& ax, std::uint16_t& bx,
             std::min<std::uint16_t>(cx, static_cast<std::uint16_t>(256u - start));
         std::array<std::uint8_t, 768> tmp{};
         read_guest_block(src, tmp.data(), static_cast<std::size_t>(count) * 3u);
+        bool changed = false;
         for (std::uint16_t i = 0; i < count; ++i) {
           const std::uint8_t reg = static_cast<std::uint8_t>(start + i);
           dac_6bit_[reg][0] = tmp[i * 3u + 0u] & 0x3Fu;
           dac_6bit_[reg][1] = tmp[i * 3u + 1u] & 0x3Fu;
           dac_6bit_[reg][2] = tmp[i * 3u + 2u] & 0x3Fu;
+          if (pel_mask_ == 0xFFu) {
+            const std::uint32_t argb = pack_dac_argb(dac_6bit_[reg]);
+            if (live_palette_argb_[reg] != argb) {
+              live_palette_argb_[reg] = argb;
+              changed = true;
+            }
+          }
         }
-        rebuild_live_palette();
+        if (pel_mask_ != 0xFFu) {
+          rebuild_live_palette();
+        } else if (changed) {
+          ++live_palette_gen_;
+          ++vram_activity_;
+        }
       } else if (al == 0x15u) {  // Read single DAC register
         const std::uint8_t idx = static_cast<std::uint8_t>(bx & 0xFFu);
-        dx = static_cast<std::uint16_t>((dx & 0x00FFu) |
-                                        (static_cast<std::uint16_t>(dac_6bit_[idx][0]) << 8));
+        dx = static_cast<std::uint16_t>(
+            (dx & 0x00FFu) |
+            (static_cast<std::uint16_t>(dac_6bit_[idx][0]) << 8));
         cx = static_cast<std::uint16_t>(
             (static_cast<std::uint16_t>(dac_6bit_[idx][1]) << 8) |
             dac_6bit_[idx][2]);
@@ -463,7 +380,8 @@ void VgaMode13Video::handle_int10(std::uint16_t& ax, std::uint16_t& bx,
         attr_regs_[bx & 0x0Fu] = static_cast<std::uint8_t>((bx >> 8) & 0x3Fu);
       } else if (al == 0x07u) {
         bx = static_cast<std::uint16_t>(
-            (bx & 0x00FFu) | (static_cast<std::uint16_t>(attr_regs_[bx & 0x0Fu]) << 8));
+            (bx & 0x00FFu) |
+            (static_cast<std::uint16_t>(attr_regs_[bx & 0x0Fu]) << 8));
       }
       break;
     }
@@ -496,17 +414,25 @@ void VgaMode13Video::handle_int10(std::uint16_t& ax, std::uint16_t& bx,
   }
 }
 
+void VgaMode13Video::update_palette_entry(std::uint8_t reg) noexcept {
+  if (pel_mask_ != 0xFFu) {
+    rebuild_live_palette();
+    return;
+  }
+  const std::uint32_t argb = pack_dac_argb(dac_6bit_[reg]);
+  if (live_palette_argb_[reg] != argb) {
+    live_palette_argb_[reg] = argb;
+    ++live_palette_gen_;
+    ++vram_activity_;
+  }
+}
+
 void VgaMode13Video::rebuild_live_palette() noexcept {
   bool changed = false;
   for (int i = 0; i < kPaletteEntries; ++i) {
     const std::uint8_t masked =
         static_cast<std::uint8_t>(static_cast<std::uint8_t>(i) & pel_mask_);
-    const std::uint8_t r = expand_6bit(dac_6bit_[masked][0]);
-    const std::uint8_t g = expand_6bit(dac_6bit_[masked][1]);
-    const std::uint8_t b = expand_6bit(dac_6bit_[masked][2]);
-    const std::uint32_t argb =
-        0xFF000000u | (static_cast<std::uint32_t>(r) << 16) |
-        (static_cast<std::uint32_t>(g) << 8) | static_cast<std::uint32_t>(b);
+    const std::uint32_t argb = pack_dac_argb(dac_6bit_[masked]);
     if (live_palette_argb_[static_cast<std::size_t>(i)] != argb) {
       live_palette_argb_[static_cast<std::size_t>(i)] = argb;
       changed = true;
@@ -518,7 +444,8 @@ void VgaMode13Video::rebuild_live_palette() noexcept {
   }
 }
 
-void VgaMode13Video::mark_glyph_rect(int x, int y, int w, int h) noexcept {
+void VgaMode13Video::set_glyph_rect(int x, int y, int w, int h,
+                                    std::uint8_t val) noexcept {
   if (w <= 0 || h <= 0) {
     return;
   }
@@ -541,9 +468,10 @@ void VgaMode13Video::mark_glyph_rect(int x, int y, int w, int h) noexcept {
   for (int ty = ty0; ty <= ty1; ++ty) {
     for (int tx = tx0; tx <= tx1; ++tx) {
       const std::size_t idx = static_cast<std::size_t>(ty * kTilesX + tx);
-      if (live_glyph_tiles_[idx] == 0u) {
-        live_glyph_tiles_[idx] = 1u;
+      if (live_glyph_tiles_[idx] != val) {
+        live_glyph_tiles_[idx] = val;
         live_dirty_tiles_[idx] = 1u;
+        live_vram_dirty_ = true;
         any = true;
       }
     }
@@ -559,45 +487,12 @@ void VgaMode13Video::mark_glyph_rect(int x, int y, int w, int h) noexcept {
   }
 }
 
+void VgaMode13Video::mark_glyph_rect(int x, int y, int w, int h) noexcept {
+  set_glyph_rect(x, y, w, h, 1u);
+}
+
 void VgaMode13Video::clear_glyph_rect(int x, int y, int w, int h) noexcept {
-  if (w <= 0 || h <= 0) {
-    return;
-  }
-  const std::int64_t rx1 = static_cast<std::int64_t>(x) + w - 1;
-  const std::int64_t ry1 = static_cast<std::int64_t>(y) + h - 1;
-  if (x >= kWidth || y >= kHeight || rx1 < 0 || ry1 < 0) {
-    return;
-  }
-  const int x0 = std::max(0, x);
-  const int y0 = std::max(0, y);
-  const int x1 = static_cast<int>(
-      std::min<std::int64_t>(rx1, static_cast<std::int64_t>(kWidth - 1)));
-  const int y1 = static_cast<int>(
-      std::min<std::int64_t>(ry1, static_cast<std::int64_t>(kHeight - 1)));
-  const int tx0 = x0 >> 4;
-  const int ty0 = y0 >> 4;
-  const int tx1 = x1 >> 4;
-  const int ty1 = y1 >> 4;
-  bool any = false;
-  for (int ty = ty0; ty <= ty1; ++ty) {
-    for (int tx = tx0; tx <= tx1; ++tx) {
-      const std::size_t idx = static_cast<std::size_t>(ty * kTilesX + tx);
-      if (live_glyph_tiles_[idx] != 0u) {
-        live_glyph_tiles_[idx] = 0u;
-        live_dirty_tiles_[idx] = 1u;
-        any = true;
-      }
-    }
-  }
-  if (any) {
-    ++live_glyph_gen_;
-    for (int ty = ty0; ty <= ty1; ++ty) {
-      for (int tx = tx0; tx <= tx1; ++tx) {
-        live_glyph_tile_gen_[static_cast<std::size_t>(ty * kTilesX + tx)] =
-            live_glyph_gen_;
-      }
-    }
-  }
+  set_glyph_rect(x, y, w, h, 0u);
 }
 
 void VgaMode13Video::clear_all_glyphs() noexcept {
@@ -606,6 +501,7 @@ void VgaMode13Video::clear_all_glyphs() noexcept {
     if (live_glyph_tiles_[i] != 0u) {
       live_glyph_tiles_[i] = 0u;
       live_dirty_tiles_[i] = 1u;
+      live_vram_dirty_ = true;
       any = true;
     }
   }
@@ -631,6 +527,7 @@ void VgaMode13Video::sync_latched_glyph_tiles() noexcept {
 
 void VgaMode13Video::mark_all_dirty() noexcept {
   live_dirty_tiles_.fill(1u);
+  live_vram_dirty_ = true;
   upscale_dirty_tiles_.fill(1u);
   upscale_palette_changed_ = true;
 }
@@ -639,45 +536,62 @@ void VgaMode13Video::latch_frame() {
   const bool crtc_changed = (crtc_start_addr_ != latched_crtc_start_addr_);
   latched_crtc_start_addr_ = crtc_start_addr_;
 
-  bool any_vram = crtc_changed;
-  if (!crtc_changed) {
-    for (int t = 0; t < kTileCount; ++t) {
-      if (live_dirty_tiles_[static_cast<std::size_t>(t)] != 0u) {
-        any_vram = true;
-        break;
-      }
-    }
-  }
-
-  if (any_vram) {
+  if (crtc_changed || live_vram_dirty_) {
+    live_vram_dirty_ = false;
     ++live_vram_gen_;
     if (crtc_start_addr_ == 0u) {
-      for (int ty = 0; ty < kTilesY; ++ty) {
-        const int y0 = ty * kTileSize;
-        const int y1 = std::min(kHeight, y0 + kTileSize);
-        for (int tx = 0; tx < kTilesX; ++tx) {
-          const std::size_t tidx = static_cast<std::size_t>(ty * kTilesX + tx);
-          if (crtc_changed || live_dirty_tiles_[tidx] != 0u) {
-            const int x0 = tx * kTileSize;
-            for (int y = y0; y < y1; ++y) {
-              const std::size_t row = static_cast<std::size_t>(y * kWidth + x0);
-              std::memcpy(latched_vram_.data() + row, vram_.data() + row,
-                          static_cast<std::size_t>(kTileSize));
+      if (crtc_changed) {
+        std::memcpy(latched_vram_.data(), vram_.data(), kVisibleBytes);
+        live_dirty_tiles_.fill(0u);
+        upscale_dirty_tiles_.fill(1u);
+        latched_vram_tile_gen_.fill(live_vram_gen_);
+      } else {
+        for (int ty = 0; ty < kTilesY; ++ty) {
+          std::uint8_t* const drow = live_dirty_tiles_.data() + ty * kTilesX;
+          const int y0 = ty * kTileSize;
+          const int y1 = std::min(kHeight, y0 + kTileSize);
+          int tx = 0;
+          while (tx < kTilesX) {
+            if (drow[tx] == 0u) {
+              ++tx;
+              continue;
             }
-            live_dirty_tiles_[tidx] = 0u;
-            upscale_dirty_tiles_[tidx] = 1u;
-            latched_vram_tile_gen_[tidx] = live_vram_gen_;
+            const int tx0 = tx;
+            while (tx < kTilesX && drow[tx] != 0u) {
+              const std::size_t tidx =
+                  static_cast<std::size_t>(ty * kTilesX + tx);
+              live_dirty_tiles_[tidx] = 0u;
+              upscale_dirty_tiles_[tidx] = 1u;
+              latched_vram_tile_gen_[tidx] = live_vram_gen_;
+              ++tx;
+            }
+            if (tx0 == 0 && tx == kTilesX) {
+              const std::size_t off = static_cast<std::size_t>(y0 * kWidth);
+              std::memcpy(latched_vram_.data() + off, vram_.data() + off,
+                          static_cast<std::size_t>((y1 - y0) * kWidth));
+            } else {
+              const std::size_t x0 = static_cast<std::size_t>(tx0 * kTileSize);
+              const std::size_t n =
+                  static_cast<std::size_t>((tx - tx0) * kTileSize);
+              for (int y = y0; y < y1; ++y) {
+                const std::size_t row =
+                    static_cast<std::size_t>(y * kWidth) + x0;
+                std::memcpy(latched_vram_.data() + row, vram_.data() + row, n);
+              }
+            }
           }
         }
       }
     } else {
       // VGA Mode 13h CRTC start address shifts display start by start_addr * 4
       // bytes (used by PAL!.EXE at 0x286BD for earthquake / hit screen shake).
-      const std::uint32_t start_byte =
-          (static_cast<std::uint32_t>(crtc_start_addr_) * 4u) & 0xFFFFu;
-      for (int i = 0; i < kVisibleBytes; ++i) {
-        latched_vram_[static_cast<std::size_t>(i)] =
-            vram_[(start_byte + static_cast<std::uint32_t>(i)) & 0xFFFFu];
+      const std::uint32_t first = std::min<std::uint32_t>(
+          static_cast<std::uint32_t>(kVisibleBytes),
+          static_cast<std::uint32_t>(kVramBytes) - crtc_start_byte_);
+      std::memcpy(latched_vram_.data(), vram_.data() + crtc_start_byte_, first);
+      if (first < static_cast<std::uint32_t>(kVisibleBytes)) {
+        std::memcpy(latched_vram_.data() + first, vram_.data(),
+                    static_cast<std::uint32_t>(kVisibleBytes) - first);
       }
       live_dirty_tiles_.fill(0u);
       upscale_dirty_tiles_.fill(1u);

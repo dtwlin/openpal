@@ -78,4 +78,12 @@ void blend_row_box(SimdLevel level, std::uint32_t* dst,
                    const std::uint32_t* hd_row0, std::ptrdiff_t hd_stride,
                    int ds, int n, const GradeFn* grade);
 
+// Classifies 32 consecutive interior Mode 13h pixels centered at `r0[0..31]`
+// (requiring `rm1[-1..32]`, `r0[-1..32]`, and `rp1[-1..32]` to be valid).
+// Bit `k` (0..31) is 1 iff pixel `k` is either a uniform 3x3 solid region or
+// matches xBR's 3x3 checkerboard-dither bypass predicate.
+std::uint32_t classify_xbr_bypass_32(SimdLevel level, const std::uint8_t* rm1,
+                                     const std::uint8_t* r0,
+                                     const std::uint8_t* rp1) noexcept;
+
 }  // namespace pal::simd

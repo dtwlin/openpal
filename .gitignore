@@ -41,3 +41,5 @@ pal_game_dir.txt
 .idea/
 *.swp
 *~
+__pycache__/
+*.pyc

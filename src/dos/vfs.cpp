@@ -5,12 +5,13 @@
 #include <cctype>
 #include <fstream>
 
+#include "util/byte_util.h"
 #include "util/string_util.h"
 
 namespace pal {
 namespace {
 
-std::string stem_device_name(std::string_view dos_path) {
+std::string_view leaf_device_stem_raw(std::string_view dos_path) noexcept {
   while (!dos_path.empty() &&
          (dos_path.back() == '\0' || dos_path.back() == '\r' ||
           dos_path.back() == '\n' || dos_path.back() == ' ')) {
@@ -24,7 +25,15 @@ std::string stem_device_name(std::string_view dos_path) {
   const std::size_t sep = dos_path.find_last_of("/\\");
   const std::string_view leaf =
       (sep == std::string_view::npos) ? dos_path : dos_path.substr(sep + 1u);
-  return util::extract_win32_device_stem_upper(leaf);
+  return util::trim_win32_device_stem_raw(leaf);
+}
+
+void ensure_owner_rw(const std::filesystem::path& path) noexcept {
+  std::error_code perm_ec;
+  std::filesystem::permissions(
+      path,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+      std::filesystem::perm_options::add, perm_ec);
 }
 
 bool has_invalid_dos_chars(std::string_view sv) {
@@ -45,12 +54,8 @@ bool has_reserved_segment(std::string_view rel) {
     const std::string_view part =
         (next == std::string_view::npos) ? rel.substr(pos)
                                          : rel.substr(pos, next - pos);
-    if (!part.empty()) {
-      const std::string stem = util::extract_win32_device_stem_upper(part);
-      if (util::is_win32_reserved_device_stem(part) || stem == "MS$KANJI" ||
-          stem == "$DISP" || stem == "$FONT" || stem == "EMMXXXX0") {
-        return true;
-      }
+    if (!part.empty() && util::is_dos_special_device_stem(part)) {
+      return true;
     }
     pos = (next == std::string_view::npos) ? rel.size() : (next + 1u);
   }
@@ -113,6 +118,8 @@ std::optional<std::filesystem::path> lookup_case_insensitive(
   std::filesystem::path cur = base;
   std::size_t pos = 0;
   bool matched_any = false;
+  bool have_last_st = false;
+  std::filesystem::file_status last_st{};
   while (pos < rel.size()) {
     const auto next = rel.find('/', pos);
     const std::string_view part =
@@ -125,29 +132,54 @@ std::optional<std::filesystem::path> lookup_case_insensitive(
     if (part == "..") {
       return std::nullopt;
     }
-    const std::string want = util::ascii_upper(part);
-    bool matched = false;
-    for (const auto& ent : std::filesystem::directory_iterator(cur, ec)) {
-      std::error_code sym_ec;
-      if (ent.is_symlink(sym_ec) || sym_ec) {
-        continue;
+    auto try_direct_segment = [&](std::string_view seg_name) -> bool {
+      const std::filesystem::path cand = cur / util::utf8_to_path(seg_name);
+      std::error_code cand_ec;
+      const auto st = std::filesystem::symlink_status(cand, cand_ec);
+      if (cand_ec || !std::filesystem::exists(st) ||
+          std::filesystem::is_symlink(st)) {
+        return false;
       }
-      if (util::ascii_upper(util::path_to_utf8(ent.path().filename())) == want) {
-        cur = ent.path();
-        matched = true;
-        matched_any = true;
-        break;
+      cur = cand;
+      last_st = st;
+      have_last_st = true;
+      return true;
+    };
+
+    bool matched = try_direct_segment(part);
+    std::string want;
+    if (!matched) {
+      want = util::ascii_upper(part);
+      if (want != part) {
+        matched = try_direct_segment(want);
+      }
+    }
+    if (!matched) {
+      have_last_st = false;
+      for (const auto& ent : std::filesystem::directory_iterator(cur, ec)) {
+        std::error_code sym_ec;
+        if (ent.is_symlink(sym_ec) || sym_ec) {
+          continue;
+        }
+        if (util::ascii_upper(util::path_to_utf8(ent.path().filename())) ==
+            want) {
+          cur = ent.path();
+          matched = true;
+          break;
+        }
       }
     }
     if (!matched) {
       return std::nullopt;
     }
+    matched_any = true;
   }
   if (!matched_any) {
     return std::nullopt;
   }
   std::error_code st_ec;
-  const auto st = std::filesystem::symlink_status(cur, st_ec);
+  const auto st =
+      have_last_st ? last_st : std::filesystem::symlink_status(cur, st_ec);
   if (st_ec || std::filesystem::is_symlink(st)) {
     return std::nullopt;
   }
@@ -213,6 +245,8 @@ void CaseInsensitiveVfs::set_directories(std::filesystem::path root_dir,
                                          std::filesystem::path save_dir) {
   root_dir_ = std::move(root_dir);
   save_dir_ = save_dir.empty() ? root_dir_ : std::move(save_dir);
+  isolated_save_dir_ =
+      !save_dir_.empty() && !is_same_directory(save_dir_, root_dir_);
 }
 
 bool CaseInsensitiveVfs::is_same_directory(const std::filesystem::path& a,
@@ -238,7 +272,7 @@ bool CaseInsensitiveVfs::is_same_directory(const std::filesystem::path& a,
 }
 
 bool CaseInsensitiveVfs::has_isolated_save_dir() const {
-  return !save_dir_.empty() && !is_same_directory(save_dir_, root_dir_);
+  return isolated_save_dir_;
 }
 
 bool CaseInsensitiveVfs::is_valid_write_path(std::string_view dos_path) {
@@ -320,26 +354,18 @@ void CaseInsensitiveVfs::ensure_opl_sb_setup_override() {
     setup[4] = 0x4Du;
     setup[6] = 0x50u;
   }
-  const std::uint16_t music_mode =
-      static_cast<std::uint16_t>(setup[8] | (setup[9] << 8));
-  const std::uint16_t sfx_mode =
-      static_cast<std::uint16_t>(setup[10] | (setup[11] << 8));
-  const std::uint16_t sb_irq =
-      static_cast<std::uint16_t>(setup[12] | (setup[13] << 8));
-  const std::uint16_t sb_port =
-      static_cast<std::uint16_t>(setup[14] | (setup[15] << 8));
+  const std::uint16_t music_mode = util::read_le16(setup.data() + 8u);
+  const std::uint16_t sfx_mode = util::read_le16(setup.data() + 10u);
+  const std::uint16_t sb_irq = util::read_le16(setup.data() + 12u);
+  const std::uint16_t sb_port = util::read_le16(setup.data() + 14u);
   if (music_mode == 1u && sfx_mode == 1u && sb_irq == 7u && sb_port == 0x220u) {
     return;
   }
   // Normalize to OPL2 RIX music + Sound Blaster IRQ 7 @ 0x220.
-  setup[8] = 0x01u;
-  setup[9] = 0x00u;
-  setup[10] = 0x01u;
-  setup[11] = 0x00u;
-  setup[12] = 0x07u;
-  setup[13] = 0x00u;
-  setup[14] = 0x20u;
-  setup[15] = 0x02u;
+  util::write_le16(setup.data() + 8u, 1u);
+  util::write_le16(setup.data() + 10u, 1u);
+  util::write_le16(setup.data() + 12u, 7u);
+  util::write_le16(setup.data() + 14u, 0x0220u);
   set_memory_override("SETUP.DAT", std::move(setup));
 }
 
@@ -385,32 +411,42 @@ std::string CaseInsensitiveVfs::dos_basename_upper(std::string_view dos_path) {
   return util::ascii_upper(norm);
 }
 
+CaseInsensitiveVfs::DosDeviceKind CaseInsensitiveVfs::classify_device(
+    std::string_view dos_path) noexcept {
+  char buf[16];
+  const std::string_view dev =
+      util::ascii_upper_stack(leaf_device_stem_raw(dos_path), buf);
+  if (dev.empty()) {
+    return DosDeviceKind::None;
+  }
+  if (dev == "EMMXXXX0") {
+    return DosDeviceKind::Emm;
+  }
+  if (dev == "NUL" || dev == "CON") {
+    return DosDeviceKind::NulOrCon;
+  }
+  if (util::is_dos_special_device_upper(dev)) {
+    return DosDeviceKind::Rejected;
+  }
+  return DosDeviceKind::None;
+}
+
 bool CaseInsensitiveVfs::is_rejected_device(std::string_view dos_path) {
-  const std::string dev = stem_device_name(dos_path);
-  if (dev == "MS$KANJI" || dev == "$DISP" || dev == "$FONT" || dev == "PRN" ||
-      dev == "AUX" || dev == "CLOCK$" || dev == "CONIN$" || dev == "CONOUT$") {
-    return true;
-  }
-  if (dev.size() == 4u && (dev.starts_with("COM") || dev.starts_with("LPT")) &&
-      dev[3] >= '1' && dev[3] <= '9') {
-    return true;
-  }
-  return false;
+  return classify_device(dos_path) == DosDeviceKind::Rejected;
 }
 
 bool CaseInsensitiveVfs::is_emm_device(std::string_view dos_path) {
-  return stem_device_name(dos_path) == "EMMXXXX0";
+  return classify_device(dos_path) == DosDeviceKind::Emm;
 }
 
 bool CaseInsensitiveVfs::is_nul_or_con_device(std::string_view dos_path) {
-  const std::string dev = stem_device_name(dos_path);
-  return dev == "NUL" || dev == "CON";
+  return classify_device(dos_path) == DosDeviceKind::NulOrCon;
 }
 
 std::optional<std::span<const std::uint8_t>>
 CaseInsensitiveVfs::resolve_memory_override(std::string_view dos_path) const {
-  if (mem_overrides_.empty() || is_rejected_device(dos_path) ||
-      is_emm_device(dos_path) || is_nul_or_con_device(dos_path)) {
+  if (mem_overrides_.empty() ||
+      classify_device(dos_path) != DosDeviceKind::None) {
     return std::nullopt;
   }
   const std::string rel = normalize_dos_relpath(dos_path);
@@ -428,8 +464,7 @@ CaseInsensitiveVfs::resolve_memory_override(std::string_view dos_path) const {
 
 std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_read(
     std::string_view dos_path) const {
-  if (is_rejected_device(dos_path) || is_emm_device(dos_path) ||
-      is_nul_or_con_device(dos_path)) {
+  if (classify_device(dos_path) != DosDeviceKind::None) {
     return std::nullopt;
   }
   const std::string rel = normalize_dos_relpath(dos_path);
@@ -438,7 +473,7 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_read(
       has_reserved_segment(rel)) {
     return std::nullopt;
   }
-  if (has_isolated_save_dir()) {
+  if (isolated_save_dir_) {
     if (auto hit = lookup_case_insensitive(save_dir_, rel, true)) {
       return hit;
     }
@@ -448,8 +483,8 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_read(
 
 std::optional<std::span<const std::uint8_t>>
 CaseInsensitiveVfs::resolve_embedded_for_read(std::string_view dos_path) const {
-  if (embedded_vfs_ == nullptr || is_rejected_device(dos_path) ||
-      is_emm_device(dos_path) || is_nul_or_con_device(dos_path)) {
+  if (embedded_vfs_ == nullptr ||
+      classify_device(dos_path) != DosDeviceKind::None) {
     return std::nullopt;
   }
   const std::string rel = normalize_dos_relpath(dos_path);
@@ -457,10 +492,7 @@ CaseInsensitiveVfs::resolve_embedded_for_read(std::string_view dos_path) const {
       has_invalid_dos_chars(rel) || has_reserved_segment(rel)) {
     return std::nullopt;
   }
-  if (!embedded_vfs_->contains_file(rel)) {
-    return std::nullopt;
-  }
-  return embedded_vfs_->find_file(rel);
+  return embedded_vfs_->try_find_file(rel);
 }
 
 bool CaseInsensitiveVfs::read_all_bytes(std::string_view dos_path,
@@ -492,9 +524,11 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
     return std::nullopt;
   }
   const std::string upper_rel = util::ascii_upper(rel);
-  const bool using_cow_save_dir = !is_same_directory(target_base, root_dir_);
   std::error_code ec;
   std::filesystem::create_directories(target_base, ec);
+  isolated_save_dir_ =
+      !save_dir_.empty() && !is_same_directory(save_dir_, root_dir_);
+  const bool using_cow_save_dir = !is_same_directory(target_base, root_dir_);
 
   auto existing = lookup_case_insensitive(target_base, rel, true);
   const std::filesystem::path dst =
@@ -514,12 +548,7 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
   auto ov_it = mem_overrides_.find(upper_rel);
   if (ov_it != mem_overrides_.end()) {
     if (existing && using_cow_save_dir) {
-      std::error_code perm_ec;
-      std::filesystem::permissions(
-          dst,
-          std::filesystem::perms::owner_read |
-              std::filesystem::perms::owner_write,
-          std::filesystem::perm_options::add, perm_ec);
+      ensure_owner_rw(dst);
     }
     if (!truncate_or_create) {
       std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
@@ -549,12 +578,7 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
 
   if (existing) {
     if (using_cow_save_dir) {
-      std::error_code perm_ec;
-      std::filesystem::permissions(
-          *existing,
-          std::filesystem::perms::owner_read |
-              std::filesystem::perms::owner_write,
-          std::filesystem::perm_options::add, perm_ec);
+      ensure_owner_rw(*existing);
     }
     return existing;
   }
@@ -564,29 +588,24 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
       std::filesystem::copy_file(
           *orig, dst, std::filesystem::copy_options::overwrite_existing, ec);
       if (!ec) {
-        std::error_code perm_ec;
-        std::filesystem::permissions(
-            dst,
-            std::filesystem::perms::owner_read |
-                std::filesystem::perms::owner_write,
-            std::filesystem::perm_options::add, perm_ec);
+        ensure_owner_rw(dst);
         return dst;
       }
-    } else if (embedded_vfs_ != nullptr &&
-               embedded_vfs_->contains_file(upper_rel)) {
-      const auto bytes = embedded_vfs_->find_file(upper_rel);
-      std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
-      if (ofs &&
-          (bytes.empty() ||
-           ofs.write(reinterpret_cast<const char*>(bytes.data()),
-                     static_cast<std::streamsize>(bytes.size())))) {
-        ofs.flush();
-        if (ofs.good()) {
-          ofs.close();
-          return dst;
+    } else if (embedded_vfs_ != nullptr) {
+      if (auto bytes = embedded_vfs_->try_find_file(upper_rel)) {
+        std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+        if (ofs &&
+            (bytes->empty() ||
+             ofs.write(reinterpret_cast<const char*>(bytes->data()),
+                       static_cast<std::streamsize>(bytes->size())))) {
+          ofs.flush();
+          if (ofs.good()) {
+            ofs.close();
+            return dst;
+          }
         }
+        std::filesystem::remove(dst, ec);
       }
-      std::filesystem::remove(dst, ec);
     }
     return std::nullopt;
   }

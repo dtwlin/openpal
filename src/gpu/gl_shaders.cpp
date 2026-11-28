@@ -51,11 +51,8 @@ bool is_glyph_tile(int x, int y) {
   return texelFetch(u_glyph, ivec2(x >> 4, y >> 4), 0).r != 0u;
 }
 
-int color_dist(uint p, uint q) {
-  if (p == q) {
-    return 0;
-  }
-  ivec3 dp = ivec3(fetch_palette(p)) - ivec3(fetch_palette(q));
+int color_dist_rgb(ivec3 cp, ivec3 cq) {
+  ivec3 dp = cp - cq;
   return 3 * dp.r * dp.r + 4 * dp.g * dp.g + 2 * dp.b * dp.b;
 }
 
@@ -75,59 +72,171 @@ bool is_checkerboard_dither(uint a, uint b, uint c, uint d, uint e,
          (e == i && f == h && e != f);
 }
 
-bool xbr_corner(uint e, uint p_diag, uint p_h, uint p_v, uint p_opp_v,
-                uint p_opp_h, uint p_far_h1, uint p_far_h2, uint p_far_v1,
-                uint p_far_v2, out uvec3 out_color) {
-  out_color = fetch_palette(e);
+bool xbr_corner_eval(uint e, ivec3 ce, uint p_diag, uint p_h, uint p_v,
+                     uint p_opp_v, uint p_opp_h, uint p_far_h1, uint p_far_h2,
+                     uint p_far_v1, uint p_far_v2, out uvec3 out_color,
+                     out int out_d_h_oppv, out int out_d_v_opph,
+                     out ivec3 out_ch, out ivec3 out_cv,
+                     out ivec3 out_copp_v, out ivec3 out_copp_h) {
+  out_color = uvec3(ce);
+  out_d_h_oppv = 0;
+  out_d_v_opph = 0;
+  out_ch = ivec3(0);
+  out_cv = ivec3(0);
+  out_copp_v = ivec3(0);
+  out_copp_h = ivec3(0);
   if (e == p_h && e == p_v) {
     return false;
   }
-  int wd1 = color_dist(e, p_diag) + color_dist(e, p_opp_v) +
-            color_dist(e, p_opp_h) + color_dist(p_far_v2, p_h) +
-            color_dist(p_far_h2, p_v) + 4 * color_dist(p_v, p_h);
-  int wd2 = color_dist(p_v, p_far_v1) + color_dist(p_v, p_opp_h) +
-            color_dist(p_h, p_far_h1) + color_dist(p_h, p_opp_v) +
-            4 * color_dist(e, p_diag);
+  ivec3 c_diag = ivec3(fetch_palette(p_diag));
+  ivec3 c_h = ivec3(fetch_palette(p_h));
+  ivec3 c_v = ivec3(fetch_palette(p_v));
+  ivec3 c_opp_v = ivec3(fetch_palette(p_opp_v));
+  ivec3 c_opp_h = ivec3(fetch_palette(p_opp_h));
+  ivec3 c_far_h1 = ivec3(fetch_palette(p_far_h1));
+  ivec3 c_far_h2 = ivec3(fetch_palette(p_far_h2));
+  ivec3 c_far_v1 = ivec3(fetch_palette(p_far_v1));
+  ivec3 c_far_v2 = ivec3(fetch_palette(p_far_v2));
+
+  int d_e_diag = color_dist_rgb(ce, c_diag);
+  int d_h_oppv = color_dist_rgb(c_h, c_opp_v);
+  int d_v_opph = color_dist_rgb(c_v, c_opp_h);
+  int wd1 = d_e_diag + color_dist_rgb(ce, c_opp_v) +
+            color_dist_rgb(ce, c_opp_h) + color_dist_rgb(c_far_v2, c_h) +
+            color_dist_rgb(c_far_h2, c_v) + 4 * color_dist_rgb(c_v, c_h);
+  int wd2 = color_dist_rgb(c_v, c_far_v1) + d_v_opph +
+            color_dist_rgb(c_h, c_far_h1) + d_h_oppv + 4 * d_e_diag;
   if (wd1 < wd2) {
-    uint cand = (color_dist(e, p_h) <= color_dist(e, p_v)) ? p_h : p_v;
+    int de_h = color_dist_rgb(ce, c_h);
+    int de_v = color_dist_rgb(ce, c_v);
+    uint cand = (de_h <= de_v) ? p_h : p_v;
     if (cand != e) {
-      out_color = fetch_palette(cand);
+      out_color = (de_h <= de_v) ? uvec3(c_h) : uvec3(c_v);
+      out_d_h_oppv = d_h_oppv;
+      out_d_v_opph = d_v_opph;
+      out_ch = c_h;
+      out_cv = c_v;
+      out_copp_v = c_opp_v;
+      out_copp_h = c_opp_h;
       return true;
     }
   }
   return false;
 }
 
-void fill_4x_corner(inout uvec3 block[16], bool active, uvec3 pe, uvec3 cc,
-                    uint e, uint d_px, uint f, uint p_h, uint p_v,
-                    uint p_adj_h, uint p_adj_v, int r_outer, int c_outer,
-                    int r_step, int c_step) {
-  if (!active) {
-    return;
+// Evaluates a single 4x corner (0=tl, 1=tr, 2=bl, 3=br) at its local subpixel
+// coordinate (lr, lc). Returns true iff that corner writes (lr, lc), avoiding
+// the 16-element local array and computing only the 1-2 relevant corners per
+// fragment with exact tl -> tr -> bl -> br overwrite priority.
+bool eval_4x_corner_at(int corner, int lr, int lc, int sx, int sy, uint e,
+                       uvec3 pe, ivec3 ce, uint a, uint b, uint c, uint d_px,
+                       uint f, uint g, uint h, uint i, out uvec3 out_col) {
+  out_col = pe;
+  uvec3 cc = pe;
+  int d_h_oppv = 0;
+  int d_v_opph = 0;
+  ivec3 ch = ivec3(0);
+  ivec3 cv = ivec3(0);
+  ivec3 copp_v = ivec3(0);
+  ivec3 copp_h = ivec3(0);
+  bool ed = false;
+  uint p_adj_h = 0u;
+  uint p_adj_v = 0u;
+
+  if (corner == 0) {
+    uint a0 = sample_vram(sx - 2, sy - 1);
+    uint d0 = sample_vram(sx - 2, sy);
+    uint a1 = sample_vram(sx - 1, sy - 2);
+    uint b1 = sample_vram(sx, sy - 2);
+    ed = xbr_corner_eval(e, ce, a, d_px, b, g, c, a0, d0, a1, b1, cc,
+                         d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
+    p_adj_h = c;
+    p_adj_v = g;
+  } else if (corner == 1) {
+    uint c4 = sample_vram(sx + 2, sy - 1);
+    uint f4 = sample_vram(sx + 2, sy);
+    uint c1 = sample_vram(sx + 1, sy - 2);
+    uint b1 = sample_vram(sx, sy - 2);
+    ed = xbr_corner_eval(e, ce, c, f, b, i, a, c4, f4, c1, b1, cc,
+                         d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
+    p_adj_h = a;
+    p_adj_v = i;
+  } else if (corner == 2) {
+    uint g0 = sample_vram(sx - 2, sy + 1);
+    uint d0 = sample_vram(sx - 2, sy);
+    uint g5 = sample_vram(sx - 1, sy + 2);
+    uint h5 = sample_vram(sx, sy + 2);
+    ed = xbr_corner_eval(e, ce, g, d_px, h, a, i, g0, d0, g5, h5, cc,
+                         d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
+    p_adj_h = i;
+    p_adj_v = a;
+  } else {
+    uint i4 = sample_vram(sx + 2, sy + 1);
+    uint f4 = sample_vram(sx + 2, sy);
+    uint i5 = sample_vram(sx + 1, sy + 2);
+    uint h5 = sample_vram(sx, sy + 2);
+    ed = xbr_corner_eval(e, ce, i, f, h, c, g, i4, f4, i5, h5, cc,
+                         d_h_oppv, d_v_opph, ch, cv, copp_v, copp_h);
+    p_adj_h = c;
+    p_adj_v = g;
   }
-  int fg = color_dist(p_h, p_adj_v);
-  int hc = color_dist(p_v, p_adj_h);
+
+  if (!ed) {
+    return false;
+  }
+  if (lr == 0 && lc == 0) {
+    out_col = cc;
+    return true;
+  }
+
+  int fg = (corner == 3) ? color_dist_rgb(ch, copp_h) : d_h_oppv;
+  int hc = (corner == 3) ? color_dist_rgb(cv, copp_v) : d_v_opph;
   bool steep_v = (2 * fg <= hc) && (e != p_adj_v) &&
                  (d_px != p_adj_v || f != p_adj_v);
   bool steep_h = (2 * hc <= fg) && (e != p_adj_h);
 
-  block[r_outer * 4 + c_outer] = cc;
-  if (steep_v && steep_h) {
-    block[(r_outer + r_step) * 4 + c_outer] = blend75(cc, pe);
-    block[r_outer * 4 + (c_outer + c_step)] = blend75(cc, pe);
-    block[(r_outer + r_step) * 4 + (c_outer + c_step)] = blend50(cc, pe);
-  } else if (steep_v) {
-    block[(r_outer + r_step) * 4 + c_outer] = cc;
-    block[r_outer * 4 + (c_outer + c_step)] = blend50(cc, pe);
-    block[(r_outer + r_step * 2) * 4 + c_outer] = blend50(cc, pe);
-  } else if (steep_h) {
-    block[r_outer * 4 + (c_outer + c_step)] = cc;
-    block[(r_outer + r_step) * 4 + c_outer] = blend50(cc, pe);
-    block[r_outer * 4 + (c_outer + c_step * 2)] = blend50(cc, pe);
-  } else {
-    block[(r_outer + r_step) * 4 + c_outer] = blend50(cc, pe);
-    block[r_outer * 4 + (c_outer + c_step)] = blend50(cc, pe);
+  if (lr == 1 && lc == 0) {
+    if (steep_v && steep_h) {
+      out_col = blend75(cc, pe);
+    } else if (steep_v) {
+      out_col = cc;
+    } else {
+      out_col = blend50(cc, pe);
+    }
+    return true;
   }
+  if (lr == 0 && lc == 1) {
+    if (steep_v && steep_h) {
+      out_col = blend75(cc, pe);
+    } else if (steep_h) {
+      out_col = cc;
+    } else {
+      out_col = blend50(cc, pe);
+    }
+    return true;
+  }
+  if (lr == 1 && lc == 1) {
+    if (steep_v && steep_h) {
+      out_col = blend50(cc, pe);
+      return true;
+    }
+    return false;
+  }
+  if (lr == 2 && lc == 0) {
+    if (steep_v && !steep_h) {
+      out_col = blend50(cc, pe);
+      return true;
+    }
+    return false;
+  }
+  if (lr == 0 && lc == 2) {
+    if (!steep_v && steep_h) {
+      out_col = blend50(cc, pe);
+      return true;
+    }
+    return false;
+  }
+  return false;
 }
 
 uvec3 upscale_base_pixel(int sx, int sy, int sub_x, int sub_y) {
@@ -182,56 +291,94 @@ uvec3 upscale_base_pixel(int sx, int sy, int sub_x, int sub_y) {
     return pe;
   }
 
-  uint a1 = sample_vram(sx - 1, sy - 2);
-  uint b1 = sample_vram(sx, sy - 2);
-  uint c1 = sample_vram(sx + 1, sy - 2);
-  uint a0 = sample_vram(sx - 2, sy - 1);
-  uint c4 = sample_vram(sx + 2, sy - 1);
-  uint d0 = sample_vram(sx - 2, sy);
-  uint f4 = sample_vram(sx + 2, sy);
-  uint g0 = sample_vram(sx - 2, sy + 1);
-  uint i4 = sample_vram(sx + 2, sy + 1);
-  uint g5 = sample_vram(sx - 1, sy + 2);
-  uint h5 = sample_vram(sx, sy + 2);
-  uint i5 = sample_vram(sx + 1, sy + 2);
-
+  ivec3 ce = ivec3(pe);
   if (u_mode == 3) {
     uvec3 cc = pe;
+    int da, db;
+    ivec3 c0, c1v, c2, c3;
     bool ed = false;
     if (sub_y == 0) {
       if (sub_x == 0) {
-        ed = xbr_corner(e, a, d_px, b, g, c, a0, d0, a1, b1, cc);
+        ed = xbr_corner_eval(e, ce, a, d_px, b, g, c,
+                             sample_vram(sx - 2, sy - 1),
+                             sample_vram(sx - 2, sy),
+                             sample_vram(sx - 1, sy - 2),
+                             sample_vram(sx, sy - 2),
+                             cc, da, db, c0, c1v, c2, c3);
       } else {
-        ed = xbr_corner(e, c, f, b, i, a, c4, f4, c1, b1, cc);
+        ed = xbr_corner_eval(e, ce, c, f, b, i, a,
+                             sample_vram(sx + 2, sy - 1),
+                             sample_vram(sx + 2, sy),
+                             sample_vram(sx + 1, sy - 2),
+                             sample_vram(sx, sy - 2),
+                             cc, da, db, c0, c1v, c2, c3);
       }
     } else {
       if (sub_x == 0) {
-        ed = xbr_corner(e, g, d_px, h, a, i, g0, d0, g5, h5, cc);
+        ed = xbr_corner_eval(e, ce, g, d_px, h, a, i,
+                             sample_vram(sx - 2, sy + 1),
+                             sample_vram(sx - 2, sy),
+                             sample_vram(sx - 1, sy + 2),
+                             sample_vram(sx, sy + 2),
+                             cc, da, db, c0, c1v, c2, c3);
       } else {
-        ed = xbr_corner(e, i, f, h, c, g, i4, f4, i5, h5, cc);
+        ed = xbr_corner_eval(e, ce, i, f, h, c, g,
+                             sample_vram(sx + 2, sy + 1),
+                             sample_vram(sx + 2, sy),
+                             sample_vram(sx + 1, sy + 2),
+                             sample_vram(sx, sy + 2),
+                             cc, da, db, c0, c1v, c2, c3);
       }
     }
     return ed ? blend50(pe, cc) : pe;
   }
 
-  uvec3 col_br = pe;
-  uvec3 col_bl = pe;
-  uvec3 col_tr = pe;
-  uvec3 col_tl = pe;
-  bool ed_br = xbr_corner(e, i, f, h, c, g, i4, f4, i5, h5, col_br);
-  bool ed_bl = xbr_corner(e, g, d_px, h, a, i, g0, d0, g5, h5, col_bl);
-  bool ed_tr = xbr_corner(e, c, f, b, i, a, c4, f4, c1, b1, col_tr);
-  bool ed_tl = xbr_corner(e, a, d_px, b, g, c, a0, d0, a1, b1, col_tl);
-
-  uvec3 block[16];
-  for (int k = 0; k < 16; ++k) {
-    block[k] = pe;
+  // Xbr4x: evaluate only the 1-2 corners that can write (sub_y, sub_x),
+  // highest-priority (latest in tl -> tr -> bl -> br order) first.
+  uvec3 res = pe;
+  int idx = sub_y * 4 + sub_x;
+  if (idx == 0) {
+    if (eval_4x_corner_at(0, 0, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 1) {
+    if (eval_4x_corner_at(1, 0, 2, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(0, 0, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 2) {
+    if (eval_4x_corner_at(1, 0, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(0, 0, 2, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 3) {
+    if (eval_4x_corner_at(1, 0, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 4) {
+    if (eval_4x_corner_at(2, 2, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(0, 1, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 5) {
+    if (eval_4x_corner_at(0, 1, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 6) {
+    if (eval_4x_corner_at(1, 1, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 7) {
+    if (eval_4x_corner_at(3, 2, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(1, 1, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 8) {
+    if (eval_4x_corner_at(2, 1, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(0, 2, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 9) {
+    if (eval_4x_corner_at(2, 1, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 10) {
+    if (eval_4x_corner_at(3, 1, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 11) {
+    if (eval_4x_corner_at(3, 1, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(1, 2, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 12) {
+    if (eval_4x_corner_at(2, 0, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 13) {
+    if (eval_4x_corner_at(3, 0, 2, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(2, 0, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else if (idx == 14) {
+    if (eval_4x_corner_at(3, 0, 1, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+    if (eval_4x_corner_at(2, 0, 2, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
+  } else {
+    if (eval_4x_corner_at(3, 0, 0, sx, sy, e, pe, ce, a, b, c, d_px, f, g, h, i, res)) return res;
   }
-  fill_4x_corner(block, ed_tl, pe, col_tl, e, d_px, f, d_px, b, c, g, 0, 0, 1, 1);
-  fill_4x_corner(block, ed_tr, pe, col_tr, e, d_px, f, f, b, a, i, 0, 3, 1, -1);
-  fill_4x_corner(block, ed_bl, pe, col_bl, e, d_px, f, d_px, h, i, a, 3, 0, -1, 1);
-  fill_4x_corner(block, ed_br, pe, col_br, e, d_px, f, f, h, c, g, 3, 3, -1, -1);
-  return block[sub_y * 4 + sub_x];
+  return pe;
 }
 
 uvec4 fetch_text_argb(int hx, int hy) {
@@ -272,10 +419,12 @@ void main() {
   ivec2 out_xy = ivec2(gl_FragCoord.xy);
   int ox = out_xy.x;
   int oy = out_xy.y;
-  int sx = ox / u_scale;
-  int sy = oy / u_scale;
-  int sub_x = ox - sx * u_scale;
-  int sub_y = oy - sy * u_scale;
+  int shift = (u_scale == 4) ? 2 : ((u_scale == 2) ? 1 : 0);
+  int mask = u_scale - 1;
+  int sx = ox >> shift;
+  int sy = oy >> shift;
+  int sub_x = ox & mask;
+  int sub_y = oy & mask;
 
   uvec3 dst_rgb = upscale_base_pixel(sx, sy, sub_x, sub_y);
 

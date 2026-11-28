@@ -30,11 +30,14 @@ struct CheatConfig {
   int xp_mult = 1;             // 1..100 EXP gain multiplier
   int gold_mult = 1;           // 1..100 Gold gain multiplier
 
+  bool needs_data_anchors() const noexcept {
+    return god_mode || inf_hp || inf_mp || start_cash.has_value() || inf_cash ||
+           max_stats || all_items || inf_items || all_spells || no_encounters ||
+           xp_mult > 1 || gold_mult > 1;
+  }
+
   bool any_enabled() const noexcept {
-    return god_mode || inf_hp || inf_mp || one_hit_kill ||
-           start_cash.has_value() || inf_cash || max_stats || all_items ||
-           inf_items || all_spells || no_encounters || noclip || xp_mult > 1 ||
-           gold_mult > 1;
+    return needs_data_anchors() || one_hit_kill || noclip;
   }
 
   // Applies a named preset (`story`, `god`, `rich`, `all`). Returns false if
@@ -93,11 +96,21 @@ class CheatEngine {
   bool anchored() const noexcept { return roles_lin_ != 0u; }
   bool noclip_anchored() const noexcept { return noclip_site_lin_ != 0u; }
   std::uint32_t player_roles_addr() const noexcept { return roles_lin_; }
-  std::uint32_t cash_addr() const noexcept { return cash_lin_; }
-  std::uint32_t inventory_addr() const noexcept { return inventory_lin_; }
+  std::uint32_t cash_addr() const noexcept { return anchors_.cash_lin; }
+  std::uint32_t inventory_addr() const noexcept {
+    return anchors_.inventory_lin;
+  }
   std::uint32_t noclip_site_addr() const noexcept { return noclip_site_lin_; }
 
  private:
+  struct DataAnchors {
+    std::uint32_t cash_lin = 0u;
+    std::uint32_t chase_range_lin = 0u;
+    std::uint32_t exp_lin = 0u;
+    std::uint32_t poison_lin = 0u;
+    std::uint32_t inventory_lin = 0u;
+  };
+
   void clear_data_anchors() noexcept;
   void clear_pending_rpg_anchors() noexcept;
   bool try_anchor_conventional_ram(std::uint8_t* guest_ram,
@@ -116,19 +129,11 @@ class CheatEngine {
 
   // Dynamically discovered conventional-RAM addresses (0 = unanchored)
   std::uint32_t roles_lin_ = 0u;
-  std::uint32_t cash_lin_ = 0u;
-  std::uint32_t chase_range_lin_ = 0u;
-  std::uint32_t exp_lin_ = 0u;
-  std::uint32_t poison_lin_ = 0u;
-  std::uint32_t inventory_lin_ = 0u;
+  DataAnchors anchors_{};
 
   // Staged `.RPG` read offsets committed only once PlayerRoles validates so
   // partial save-menu header previews never poison live anchors.
-  std::uint32_t pending_cash_lin_ = 0u;
-  std::uint32_t pending_chase_range_lin_ = 0u;
-  std::uint32_t pending_exp_lin_ = 0u;
-  std::uint32_t pending_poison_lin_ = 0u;
-  std::uint32_t pending_inventory_lin_ = 0u;
+  DataAnchors pending_anchors_{};
   bool rpg_load_committed_ = false;
 
   // One-shot & delta tracking

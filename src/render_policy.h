@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "upscaler.h"
+#include "upscale_types.h"
 
 namespace pal {
 
@@ -70,5 +70,24 @@ const char* preferred_render_driver(bool is_windows) noexcept;
 // `drawable_w x drawable_h`.
 ViewportRect compute_aspect_viewport(int drawable_w, int drawable_h,
                                      AspectMode aspect) noexcept;
+
+// Clamps requested initial window size to fit within display usable bounds
+// while preserving `aspect`.
+ViewportRect clamp_initial_window_size(int win_w, int win_h, int usable_w,
+                                       int usable_h,
+                                       AspectMode aspect) noexcept;
+
+// Maps host window coordinates `(wx, wy)` (window size `ww x wh`, drawable size
+// `rw x rh`) into logical Mode 13h screen coordinates `0..screen_w-1` /
+// `0..screen_h-1`.
+void map_window_to_screen(int wx, int wy, int ww, int wh, int rw, int rh,
+                          int screen_w, int screen_h, AspectMode aspect,
+                          int& out_sx, int& out_sy) noexcept;
+
+// Maps logical Mode 13h screen coordinates `(sx, sy)` into host window
+// coordinates `(out_wx, out_wy)`.
+void map_screen_to_window(int sx, int sy, int ww, int wh, int rw, int rh,
+                          int screen_w, int screen_h, AspectMode aspect,
+                          int& out_wx, int& out_wy) noexcept;
 
 }  // namespace pal

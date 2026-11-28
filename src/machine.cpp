@@ -2,17 +2,16 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 
 #include "game_manifest.h"
+#include "util/byte_util.h"
 
 namespace pal {
 namespace {
 
-constexpr std::uint16_t kBiosRomSeg = 0xF000u;
 constexpr std::uint16_t kRomInt08Off = 0x0080u;
 constexpr std::uint16_t kRomInt09Off = 0x00C0u;
 constexpr std::uint16_t kRomInt1COff = 0x01C0u;
@@ -20,12 +19,66 @@ constexpr std::uint16_t kRomInt33Off = 0x0330u;
 constexpr std::uint16_t kRomDefaultIretOff = 0x0400u;
 constexpr std::uint16_t kRomFont8x16Off = 0xB000u;
 
-constexpr std::uint8_t kTrapBiosInt09 = 0xF3u;
-constexpr std::uint8_t kTrapPalBig5Glyph = 0xF4u;
+// Real-mode PC memory map boundaries.
+constexpr std::uint32_t kConvRamStart = 0x01000u;
+constexpr std::uint32_t kVramBase = 0xA0000u;
+constexpr std::uint32_t kVramEnd = 0xB0000u;
+constexpr std::uint32_t kEmsFrameBase = 0xD0000u;
+constexpr std::uint32_t kEmsFrameEnd = 0xE0000u;
+constexpr std::uint32_t kBiosRomBase = 0xF0000u;
+constexpr std::uint32_t kConvMemEnd = 0x100000u;
+
+// BIOS Data Area (BDA) linear addresses.
+constexpr std::uint32_t kBdaEquipWord = 0x0410u;
+constexpr std::uint32_t kBdaConvMemKb = 0x0413u;
+constexpr std::uint32_t kBdaKbdHead = 0x041Au;
+constexpr std::uint32_t kBdaKbdTail = 0x041Cu;
+constexpr std::uint32_t kBdaVideoMode = 0x0449u;
+constexpr std::uint32_t kBdaScreenCols = 0x044Au;
+constexpr std::uint32_t kBdaCrtcPort = 0x0463u;
+constexpr std::uint32_t kBdaTimerTicks = 0x046Cu;
+constexpr std::uint32_t kBdaKbdBufStart = 0x0480u;
+constexpr std::uint32_t kBdaKbdBufEnd = 0x0482u;
+constexpr std::uint32_t kBdaScreenRows = 0x0484u;
 
 bool trace_enabled() {
   static const bool enabled = (std::getenv("PAL_TRACE") != nullptr);
   return enabled;
+}
+
+inline void access_ram_bytes(std::uint8_t* ptr, std::uint32_t* val, unsigned op,
+                             unsigned sz) noexcept {
+  if (op != X86EMU_MEMIO_W) [[likely]] {
+    switch (sz) {
+      case X86EMU_MEMIO_8:
+      case X86EMU_MEMIO_8_NOPERM:
+        *val = ptr[0];
+        return;
+      case X86EMU_MEMIO_16:
+        *val = util::read_le16(ptr);
+        return;
+      case X86EMU_MEMIO_32:
+        *val = util::read_le32(ptr);
+        return;
+      default:
+        return;
+    }
+  }
+  const std::uint32_t v = *val;
+  switch (sz) {
+    case X86EMU_MEMIO_8:
+    case X86EMU_MEMIO_8_NOPERM:
+      ptr[0] = static_cast<std::uint8_t>(v & 0xFFu);
+      return;
+    case X86EMU_MEMIO_16:
+      util::write_le16(ptr, static_cast<std::uint16_t>(v & 0xFFFFu));
+      return;
+    case X86EMU_MEMIO_32:
+      util::write_le32(ptr, v);
+      return;
+    default:
+      return;
+  }
 }
 
 }  // namespace
@@ -55,22 +108,15 @@ X86Machine::X86Machine(const MachineConfig& cfg)
     }
   }
 
+  // All guest memory/port accesses route through `memio_thunk` -> `on_memio`
+  // directly against `guest_ram_`, `video_`, and `ems_` (avoiding libx86emu's
+  // per-byte page-table walks and shadow permission RMW overhead).
   emu_ = x86emu_new(X86EMU_PERM_RWX, X86EMU_PERM_RW);
   emu_->_private = this;
   default_memio_ = x86emu_set_memio_handler(emu_, &X86Machine::memio_thunk);
   x86emu_set_intr_handler(emu_, &X86Machine::intr_thunk);
 
-  // Map conventional & upper memory pages 1..255 (0x01000..0xFFFFF).
-  // Leave page 0 unmapped for BDA keyboard/idle hooks, and leave HMA pages
-  // >= 256 unmapped so real-mode 1 MB A20 wraparound (`addr & 0xFFFFF` while
-  // A20 is disabled, needed by Microsoft EXEPACK below 64 KB) works faithfully.
-  for (unsigned pg = 1u; pg < 256u; ++pg) {
-    x86emu_set_page(emu_, pg * 4096u, guest_ram_.data() + pg * 4096u);
-  }
-  x86emu_set_perm(emu_, 0u, static_cast<unsigned>(kGuestRamBytes - 1u),
-                  X86EMU_PERM_RWX | X86EMU_PERM_VALID);
-
-  ems_.attach(emu_, guest_ram_.data());
+  ems_.attach(emu_, guest_ram_.data(), guest_ram_.size());
   xms_.attach(emu_, guest_ram_.data(), guest_ram_.size());
   dos_.attach(emu_, guest_ram_.data(), guest_ram_.size());
   audio_.attach_guest_ram(guest_ram_.data(), guest_ram_.size());
@@ -84,8 +130,6 @@ X86Machine::X86Machine(const MachineConfig& cfg)
   });
 
   install_bios_rom();
-  x86emu_set_perm(emu_, static_cast<unsigned>(kBiosRomSeg) << 4, 0xFFFFFu,
-                  X86EMU_PERM_RX | X86EMU_PERM_VALID);
 }
 
 X86Machine::~X86Machine() {
@@ -97,25 +141,17 @@ X86Machine::~X86Machine() {
 }
 
 void X86Machine::install_bios_rom() {
-  const std::uint32_t rom_base = static_cast<std::uint32_t>(kBiosRomSeg) << 4;
-
-  // Default IRET stub at F000:0400
-  guest_ram_[rom_base + kRomDefaultIretOff] = 0xCFu;
-  for (unsigned vec = 0; vec < 256u; ++vec) {
-    const std::uint32_t addr = vec * 4u;
-    guest_ram_[addr + 0] = static_cast<std::uint8_t>(kRomDefaultIretOff & 0xFFu);
-    guest_ram_[addr + 1] = static_cast<std::uint8_t>(kRomDefaultIretOff >> 8);
-    guest_ram_[addr + 2] = static_cast<std::uint8_t>(kBiosRomSeg & 0xFFu);
-    guest_ram_[addr + 3] = static_cast<std::uint8_t>(kBiosRomSeg >> 8);
-  }
-
   auto set_ivt = [&](std::uint8_t vec, std::uint16_t seg, std::uint16_t off) {
     const std::uint32_t addr = static_cast<std::uint32_t>(vec) * 4u;
-    guest_ram_[addr + 0] = static_cast<std::uint8_t>(off & 0xFFu);
-    guest_ram_[addr + 1] = static_cast<std::uint8_t>(off >> 8);
-    guest_ram_[addr + 2] = static_cast<std::uint8_t>(seg & 0xFFu);
-    guest_ram_[addr + 3] = static_cast<std::uint8_t>(seg >> 8);
+    util::write_le16(guest_ram_.data() + addr + 0u, off);
+    util::write_le16(guest_ram_.data() + addr + 2u, seg);
   };
+
+  // Default IRET stub at F000:0400
+  guest_ram_[kBiosRomBase + kRomDefaultIretOff] = 0xCFu;
+  for (unsigned vec = 0; vec < 256u; ++vec) {
+    set_ivt(static_cast<std::uint8_t>(vec), kBiosRomSeg, kRomDefaultIretOff);
+  }
 
   // BIOS INT 08h at F000:0080:
   //   push ax; push ds; xor ax, ax; mov ds, ax;
@@ -126,62 +162,51 @@ void X86Machine::install_bios_rom() {
       0x83, 0x16, 0x6E, 0x04, 0x00, 0xCD, 0x1C, 0xB0, 0x20, 0xE6, 0x20,
       0x1F, 0x58, 0xCF,
   };
-  std::memcpy(guest_ram_.data() + rom_base + kRomInt08Off, kInt08Stub,
+  std::memcpy(guest_ram_.data() + kBiosRomBase + kRomInt08Off, kInt08Stub,
               sizeof(kInt08Stub));
   set_ivt(0x08u, kBiosRomSeg, kRomInt08Off);
 
-  // BIOS INT 09h at F000:0090:
+  // BIOS INT 09h at F000:00C0:
   //   push ax; int 0xF3; mov al, 0x20; out 0x20, al; pop ax; iret
   static constexpr std::uint8_t kInt09Stub[] = {
       0x50, 0xCD, kTrapBiosInt09, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF,
   };
-  std::memcpy(guest_ram_.data() + rom_base + kRomInt09Off, kInt09Stub,
+  std::memcpy(guest_ram_.data() + kBiosRomBase + kRomInt09Off, kInt09Stub,
               sizeof(kInt09Stub));
   set_ivt(0x09u, kBiosRomSeg, kRomInt09Off);
 
   // BIOS INT 1Ch at F000:01C0: iret
-  guest_ram_[rom_base + kRomInt1COff] = 0xCFu;
+  guest_ram_[kBiosRomBase + kRomInt1COff] = 0xCFu;
   set_ivt(0x1Cu, kBiosRomSeg, kRomInt1COff);
 
   // Boot INT 33h at F000:0330 (`int 0x33; iret`)
-  guest_ram_[rom_base + kRomInt33Off + 0] = 0xCDu;
-  guest_ram_[rom_base + kRomInt33Off + 1] = 0x33u;
-  guest_ram_[rom_base + kRomInt33Off + 2] = 0xCFu;
+  guest_ram_[kBiosRomBase + kRomInt33Off + 0u] = 0xCDu;
+  guest_ram_[kBiosRomBase + kRomInt33Off + 1u] = 0x33u;
+  guest_ram_[kBiosRomBase + kRomInt33Off + 2u] = 0xCFu;
   set_ivt(0x33u, kBiosRomSeg, kRomInt33Off);
 
-  // XMS entry thunk at F000:0430 (`int 0xF2; retf`)
-  guest_ram_[rom_base + XmsManager::kEntryOff + 0] = 0xCDu;
-  guest_ram_[rom_base + XmsManager::kEntryOff + 1] = XmsManager::kTrapInt;
-  guest_ram_[rom_base + XmsManager::kEntryOff + 2] = 0xCBu;
-
-  // EMS INT 67h vector -> E000:0000
+  // EMS INT 67h vector -> E000:0000 (XMS entry thunk at F000:0430 is installed
+  // by `xms_.attach()`).
   set_ivt(0x67u, EmsManager::kDeviceHeaderSeg, 0x0000u);
 
   // Copy 4096-byte 8x16 VGA ROM font into F000:B000
   const auto font = VgaMode13Video::builtin_font_8x16();
-  std::memcpy(guest_ram_.data() + rom_base + kRomFont8x16Off, font.data(),
+  std::memcpy(guest_ram_.data() + kBiosRomBase + kRomFont8x16Off, font.data(),
               font.size());
 
   // Populate BIOS Data Area (BDA 0x0400):
   // CRITICAL: Equipment Word at 0x0410 MUST be 0x0024 (bit 1 = 0, NO 8087 FPU)
   // so QuickBASIC 4.5 installs its software FPU emulator on INT 34h..3Eh!
-  guest_ram_[0x0410] = 0x24u;
-  guest_ram_[0x0411] = 0x00u;
-  guest_ram_[0x0413] = 0x80u;  // 640 KB conventional memory (`0x0280`)
-  guest_ram_[0x0414] = 0x02u;
-  guest_ram_[0x041A] = 0x1Eu;
-  guest_ram_[0x041B] = 0x00u;
-  guest_ram_[0x041C] = 0x1Eu;
-  guest_ram_[0x041D] = 0x00u;
-  guest_ram_[0x0449] = 0x03u;  // Current video mode
-  guest_ram_[0x044A] = 80u;    // Screen columns
-  guest_ram_[0x0463] = 0xD4u;  // CRTC base port 0x03D4
-  guest_ram_[0x0464] = 0x03u;
-  guest_ram_[0x0480] = 0x1Eu;
-  guest_ram_[0x0481] = 0x00u;
-  guest_ram_[0x0482] = 0x3Eu;
-  guest_ram_[0x0483] = 0x00u;
-  guest_ram_[0x0484] = 24u;
+  util::write_le16(guest_ram_.data() + kBdaEquipWord, 0x0024u);
+  util::write_le16(guest_ram_.data() + kBdaConvMemKb, 640u);
+  util::write_le16(guest_ram_.data() + kBdaKbdHead, 0x001Eu);
+  util::write_le16(guest_ram_.data() + kBdaKbdTail, 0x001Eu);
+  guest_ram_[kBdaVideoMode] = 0x03u;
+  guest_ram_[kBdaScreenCols] = 80u;
+  util::write_le16(guest_ram_.data() + kBdaCrtcPort, 0x03D4u);
+  util::write_le16(guest_ram_.data() + kBdaKbdBufStart, 0x001Eu);
+  util::write_le16(guest_ram_.data() + kBdaKbdBufEnd, 0x003Eu);
+  guest_ram_[kBdaScreenRows] = 24u;
 }
 
 bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
@@ -219,7 +244,7 @@ void X86Machine::load_synthetic_code(std::uint16_t seg, std::uint16_t off,
                                      std::span<const std::uint8_t> code,
                                      std::uint16_t stack_seg,
                                      std::uint16_t stack_sp) {
-  const std::uint32_t lin = (static_cast<std::uint32_t>(seg) << 4) + off;
+  const std::uint32_t lin = util::real_mode_linear(seg, off);
   if (lin + code.size() <= guest_ram_.size()) {
     std::memcpy(guest_ram_.data() + lin, code.data(), code.size());
   }
@@ -259,12 +284,8 @@ int X86Machine::cycle_base_speed_multiplier() {
 }
 
 bool X86Machine::guest_hooked_int09() const {
-  const std::uint16_t off =
-      static_cast<std::uint16_t>(guest_ram_[0x09u * 4u + 0u]) |
-      (static_cast<std::uint16_t>(guest_ram_[0x09u * 4u + 1u]) << 8);
-  const std::uint16_t seg =
-      static_cast<std::uint16_t>(guest_ram_[0x09u * 4u + 2u]) |
-      (static_cast<std::uint16_t>(guest_ram_[0x09u * 4u + 3u]) << 8);
+  const std::uint16_t off = util::read_le16(guest_ram_.data() + 0x09u * 4u + 0u);
+  const std::uint16_t seg = util::read_le16(guest_ram_.data() + 0x09u * 4u + 2u);
   return (seg != kBiosRomSeg || off != kRomInt09Off);
 }
 
@@ -307,193 +328,10 @@ void X86Machine::handle_bios_int09_trap() {
   dos_.push_key(ascii, sc);
 }
 
-void X86Machine::scan_and_install_pal_hooks() {
-  const std::uint16_t load_seg = dos_.root_load_seg();
-  if (load_seg == 0u) {
-    return;
-  }
-  const std::uint32_t start_lin = static_cast<std::uint32_t>(load_seg) << 4;
-  constexpr std::uint32_t kEndLin = 0xA0000u;
-  if (start_lin >= kEndLin) {
-    return;
-  }
-
-  // 1. Discover PAL!.EXE's INT 08h gameplay delay counters (`%cs:0x1599` &
-  //    `%cs:0x159B`) using its verified 14-byte instruction sequence:
-  //      2E FF 06 99 15  inc word ptr cs:[1599h]
-  //      2E A1 9B 15     mov ax, cs:[159Bh]
-  //      40              inc ax
-  //      2E A3 9B 15     mov cs:[159Bh], ax
-  if (!pal_ticks_found_) {
-    static constexpr std::uint8_t kTickSig[14] = {
-        0x2Eu, 0xFFu, 0x06u, 0x99u, 0x15u, 0x2Eu, 0xA1u,
-        0x9Bu, 0x15u, 0x40u, 0x2Eu, 0xA3u, 0x9Bu, 0x15u,
-    };
-    const std::uint8_t* begin = guest_ram_.data() + start_lin;
-    const std::uint8_t* end = guest_ram_.data() + kEndLin;
-    const auto* hit =
-        std::search(begin, end, std::begin(kTickSig), std::end(kTickSig));
-    if (hit != end) {
-      // Determine the CS segment owning this INT 08h routine from IVT[0x08] if
-      // hooked, otherwise derive from paragraph alignment of the hit.
-      const std::uint16_t ivt08_seg =
-          static_cast<std::uint16_t>(guest_ram_[0x08u * 4u + 2u]) |
-          (static_cast<std::uint16_t>(guest_ram_[0x08u * 4u + 3u]) << 8);
-      if (ivt08_seg != kBiosRomSeg && ivt08_seg >= load_seg) {
-        const std::uint32_t cs_lin = static_cast<std::uint32_t>(ivt08_seg) << 4;
-        const std::uint32_t hit_lin =
-            static_cast<std::uint32_t>(hit - guest_ram_.data());
-        if (hit_lin >= cs_lin && hit_lin < cs_lin + 0x10000u &&
-            cs_lin + 0x159Du <= kEndLin) {
-          pal_tick_a_lin_ = cs_lin + 0x1599u;
-          pal_tick_b_lin_ = cs_lin + 0x159Bu;
-          pal_ticks_found_ = true;
-          if (trace_enabled()) {
-            std::cerr << "[pal-hook] anchored INT 08h tick counters at 0x"
-                      << std::hex << pal_tick_a_lin_ << " / 0x"
-                      << pal_tick_b_lin_ << std::dec << "\n";
-          }
-        }
-      }
-    }
-  }
-
-  // 2. Discover & hook PAL!.EXE's 15x15 Big5 font blitter (`0x286D0`,
-  //    `push bp; mov bp, sp; ... lret 0x1C`) when high-DPI font is enabled.
-  if (!pal_glyph_hooked_ && glyph_layer_.enabled()) {
-    // Verified unpacked prologue of PAL!.EXE's 15x15 glyph renderer at +0x286D0:
-    //   55 8B EC 1E 06 56 57  (push bp; mov bp,sp; push ds; push es; push si; push di)
-    //   followed shortly by 0xC2 0x1C 0x00 or 0xCA 0x1C 0x00 (`retf 0x1C`).
-    const std::uint32_t expected_lin = start_lin + 0x286D0u;
-    if (expected_lin + 0x122u <= kEndLin && guest_ram_[expected_lin] == 0x55u &&
-        guest_ram_[expected_lin + 1u] == 0x8Bu &&
-        guest_ram_[expected_lin + 2u] == 0xECu) {
-      // Confirm `retf 0x1C` (`CA 1C 00`) exists within the function body
-      bool has_retf1c = false;
-      for (std::uint32_t off = 8u; off < 0x120u; ++off) {
-        if (guest_ram_[expected_lin + off] == 0xCAu &&
-            guest_ram_[expected_lin + off + 1u] == 0x1Cu &&
-            guest_ram_[expected_lin + off + 2u] == 0x00u) {
-          has_retf1c = true;
-          break;
-        }
-      }
-      if (has_retf1c) {
-        // Patch `push bp; mov bp, sp` (`55 8B EC`, 3 bytes) -> `int 0xF4; nop`
-        // (`CD F4 90`). The trap performs `push bp; mov bp, sp` in C++, captures
-        // the 15x15 Big5 glyph into GlyphLayer4x, and lets PAL's own 1x renderer
-        // continue uninterrupted so VRAM stays 100% authentic!
-        pal_glyph_fn_lin_ = expected_lin;
-        guest_ram_[expected_lin + 0u] = 0xCDu;
-        guest_ram_[expected_lin + 1u] = kTrapPalBig5Glyph;
-        guest_ram_[expected_lin + 2u] = 0x90u;
-        pal_glyph_hooked_ = true;
-        if (trace_enabled()) {
-          std::cerr << "[pal-hook] hooked 15x15 Big5 font blitter at 0x"
-                    << std::hex << pal_glyph_fn_lin_ << std::dec << "\n";
-        }
-      }
-    }
-  }
-}
-
-void X86Machine::handle_pal_big5_glyph_trap() {
-  // Emulate the replaced 3-byte prologue: `push bp; mov bp, sp`.
-  const std::uint16_t new_sp = static_cast<std::uint16_t>(emu_->x86.R_SP - 2u);
-  const std::uint32_t push_lin =
-      (static_cast<std::uint32_t>(emu_->x86.R_SS) << 4) + new_sp;
-  if (push_lin + 2u <= guest_ram_.size()) {
-    guest_ram_[push_lin + 0u] = static_cast<std::uint8_t>(emu_->x86.R_BP & 0xFFu);
-    guest_ram_[push_lin + 1u] = static_cast<std::uint8_t>(emu_->x86.R_BP >> 8);
-  }
-  emu_->x86.R_SP = new_sp;
-  emu_->x86.R_BP = new_sp;
-
-  // Read stack args (far call frame: [bp+0]=saved bp, [bp+2..5]=far ret):
-  //   [bp+0x06] = dst_seg_ptr (word or segment), [bp+0x0A] = shadow_flag,
-  //   [bp+0x0E] = fg_color, [bp+0x12] = style_mode, [bp+0x16] = glyph_ptr,
-  //   [bp+0x1A] = y, [bp+0x1E] = x
-  // QuickBASIC passes parameters by near pointer (DS:off) or value; dereference
-  // cleanly within DS bounds!
-  const std::uint32_t ss_bp =
-      (static_cast<std::uint32_t>(emu_->x86.R_SS) << 4) + emu_->x86.R_BP;
-  if (ss_bp + 0x22u > guest_ram_.size()) {
-    return;
-  }
-  auto read_u16 = [&](std::uint32_t lin) -> std::uint16_t {
-    if (lin + 2u > guest_ram_.size()) {
-      return 0u;
-    }
-    return static_cast<std::uint16_t>(guest_ram_[lin]) |
-           (static_cast<std::uint16_t>(guest_ram_[lin + 1u]) << 8);
-  };
-  const std::uint32_t ds_base = static_cast<std::uint32_t>(emu_->x86.R_DS) << 4;
-  auto deref_qb_arg = [&](std::uint16_t bp_off) -> std::uint16_t {
-    const std::uint16_t arg_off = read_u16(ss_bp + bp_off);
-    return read_u16(ds_base + arg_off);
-  };
-
-  // PAL!.EXE QuickBASIC CALL ABSOLUTE / ASM far-call convention passes 4-byte
-  // far pointers (off, seg) for each argument (`retf 0x1C` = 7 * 4 bytes).
-  auto deref_far_u16 = [&](std::uint16_t bp_off) -> std::uint16_t {
-    const std::uint16_t off = read_u16(ss_bp + bp_off);
-    const std::uint16_t seg = read_u16(ss_bp + bp_off + 2u);
-    if (seg == 0u) {
-      return deref_qb_arg(bp_off);
-    }
-    return read_u16((static_cast<std::uint32_t>(seg) << 4) + off);
-  };
-
-  const std::uint16_t dst_seg = deref_far_u16(0x06u);
-  const std::uint16_t fg_val = deref_far_u16(0x0Eu);
-  const std::uint16_t style_val = deref_far_u16(0x12u);
-  const std::uint8_t style = static_cast<std::uint8_t>(style_val & 0x07u);
-  const bool with_shadow = (style != 2u && style != 3u);
-  const std::uint16_t glyph_off = read_u16(ss_bp + 0x16u);
-  const std::uint16_t glyph_seg = read_u16(ss_bp + 0x18u);
-  const auto y = static_cast<std::int16_t>(deref_far_u16(0x1Au));
-  const auto x = static_cast<std::int16_t>(deref_far_u16(0x1Eu));
-
-  if (x < -16 || x >= VgaMode13Video::kWidth || y < -16 ||
-      y >= VgaMode13Video::kHeight) {
-    return;
-  }
-  const std::uint32_t glyph_lin =
-      (static_cast<std::uint32_t>(glyph_seg) << 4) + glyph_off;
-  if (glyph_lin + 30u > guest_ram_.size()) {
-    return;
-  }
-
-  glyph_layer_.on_big5_glyph_15x15(
-      x, y, std::span<const std::uint8_t>(guest_ram_.data() + glyph_lin, 30u),
-      static_cast<std::uint8_t>(fg_val & 0xFFu), with_shadow, style, dst_seg,
-      video_);
-}
-
-void X86Machine::advance_pal_speed_counters() {
-  const int mult = effective_speed_multiplier();
-  if (!pal_ticks_found_ || mult <= 1) {
-    return;
-  }
-  const auto extra = static_cast<std::uint16_t>(mult - 1);
-  auto add_u16 = [&](std::uint32_t lin) {
-    if (lin + 2u <= guest_ram_.size()) {
-      const std::uint16_t cur =
-          static_cast<std::uint16_t>(guest_ram_[lin]) |
-          (static_cast<std::uint16_t>(guest_ram_[lin + 1u]) << 8);
-      const auto next = static_cast<std::uint16_t>(cur + extra);
-      guest_ram_[lin + 0u] = static_cast<std::uint8_t>(next & 0xFFu);
-      guest_ram_[lin + 1u] = static_cast<std::uint8_t>(next >> 8);
-    }
-  };
-  add_u16(pal_tick_a_lin_);
-  add_u16(pal_tick_b_lin_);
-}
-
-double X86Machine::current_pit_period_sec() const {
+void X86Machine::update_pit_period() noexcept {
   const double div =
       (pit_ch0_divisor_ == 0u) ? 65536.0 : static_cast<double>(pit_ch0_divisor_);
-  return div / kPitBaseHz;
+  pit_period_sec_ = div / kPitBaseHz;
 }
 
 std::uint16_t X86Machine::current_pit_ch0_count() const {
@@ -504,11 +342,12 @@ std::uint16_t X86Machine::current_pit_ch0_count() const {
       (emu_ != nullptr && emu_->x86.R_TSC >= pit_tsc_anchor_)
           ? (emu_->x86.R_TSC - pit_tsc_anchor_)
           : 0u;
-  const double elapsed_raw =
-      std::fmod(pit_accum_sec_ * kPitBaseHz + static_cast<double>(tsc_delta),
-                static_cast<double>(eff_div));
-  const auto elapsed = static_cast<std::uint32_t>(
-      std::clamp(elapsed_raw, 0.0, static_cast<double>(eff_div - 1u)));
+  const double accum_ticks =
+      (pit_accum_sec_ > 0.0) ? (pit_accum_sec_ * kPitBaseHz) : 0.0;
+  const std::uint64_t total_ticks =
+      static_cast<std::uint64_t>(accum_ticks) + tsc_delta;
+  const std::uint32_t elapsed =
+      static_cast<std::uint32_t>(total_ticks % eff_div);
   return static_cast<std::uint16_t>((eff_div - elapsed) & 0xFFFFu);
 }
 
@@ -638,34 +477,7 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
   GuestYieldReason reason = GuestYieldReason::Exited;
   dt_sec = std::clamp(dt_sec, 0.0, 0.050);
 
-  // Optional --skip-intro: fast-forward the Softstar splash & crane intro at
-  // 16x and tap Space cleanly until the title menu (`新的故事 / 舊的回憶`)
-  // appears, then restore normal speed immediately.
-  if (skip_intro_ && !intro_skip_sent_ && video_.current_mode() == 0x13u &&
-      pal_ticks_found_) {
-    if (glyph_layer_.active_tile_count() > 0 || intro_skip_countdown_ <= 0) {
-      if (intro_skip_space_held_) {
-        inject_key_scancode(0x39u, false);
-        intro_skip_space_held_ = false;
-      }
-      intro_skip_boosting_ = false;
-      intro_skip_sent_ = true;
-    } else {
-      intro_skip_boosting_ = true;
-      --intro_skip_countdown_;
-      // Tap Space once to dismiss the Softstar logo, then periodically once
-      // the cranes finish so the bamboo-scroll title menu appears immediately.
-      if (intro_skip_countdown_ == 430 || intro_skip_countdown_ == 150 ||
-          intro_skip_countdown_ == 100) {
-        inject_key_scancode(0x39u, true);
-        intro_skip_space_held_ = true;
-      } else if (intro_skip_countdown_ == 427 || intro_skip_countdown_ == 147 ||
-                 intro_skip_countdown_ == 97) {
-        inject_key_scancode(0x39u, false);
-        intro_skip_space_held_ = false;
-      }
-    }
-  }
+  step_intro_skip();
 
   // Synchronize Shift-gated noclip before guest execution so Shift release or
   // focus loss restores original bytes immediately prior to the next frame.
@@ -679,7 +491,10 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
   video_.consume_vram_activity();
   dos_.consume_file_activity();
 
-  const auto start_tp = std::chrono::steady_clock::now();
+  const auto start_tp = deterministic_ ? std::chrono::steady_clock::time_point{}
+                                       : std::chrono::steady_clock::now();
+  const double det_budget_instrs =
+      max_cpu_budget_sec * kDeterministicInstrsPerSec;
   static constexpr std::uint64_t kSliceInstrs = 6000u;
 
   while (!dos_.program_exited()) {
@@ -726,7 +541,7 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
     const bool budget_spent =
         deterministic_
             ? static_cast<double>(emu_->x86.R_TSC - frame_start_tsc) >=
-                  max_cpu_budget_sec * kDeterministicInstrsPerSec
+                  det_budget_instrs
             : std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                             start_tp)
                       .count() >= max_cpu_budget_sec;
@@ -791,9 +606,9 @@ void X86Machine::record_idle_poll(bool stop_emu_immediately) {
 }
 
 void X86Machine::on_bda_byte_read(std::uint32_t addr) {
-  if (addr == 0x041Au) {
+  if (addr == kBdaKbdHead) {
     dos_.pump_bda_keyboard();
-  } else if (addr == 0x041Cu) {
+  } else if (addr == kBdaKbdTail) {
     dos_.pump_bda_keyboard();
     if (!dos_.bda_has_key()) {
       record_idle_poll(false);
@@ -807,98 +622,117 @@ unsigned X86Machine::on_memio(std::uint32_t addr, std::uint32_t* val,
                               unsigned type) {
   const unsigned op = type & 0xFF00u;
   const unsigned sz = type & 0xFFu;
-  const unsigned nbytes =
-      (sz == X86EMU_MEMIO_32) ? 4u : ((sz == X86EMU_MEMIO_16) ? 2u : 1u);
-  const bool is_single_byte =
-      (sz == X86EMU_MEMIO_8 || sz == X86EMU_MEMIO_8_NOPERM);
-  constexpr std::uint32_t kBiosRomBase =
-      static_cast<std::uint32_t>(kBiosRomSeg) << 4;
 
-  const bool a20_on = xms_.a20_enabled();
-  if (op <= X86EMU_MEMIO_X && !a20_on && addr >= 0x100000u) {
-    addr &= 0xFFFFFu;
-  }
-
-  const std::uint64_t end_addr = static_cast<std::uint64_t>(addr) + nbytes;
-
-  // Hot path 1: Conventional RAM [0x01000, 0xA0000).
-  if (op <= X86EMU_MEMIO_X && addr - 0x01000u < 0x9F000u &&
-      end_addr <= 0xA0000u) {
-    return default_memio_(emu_, addr, val, type);
-  }
-
-  // Hot path 2: Linear VGA Mode 13h VRAM [0xA0000, 0xB0000) with native
-  // 8/16/32-bit fast paths for PAL!.EXE's `rep movsd` / `rep stosd` blits!
-  if ((op == X86EMU_MEMIO_R || op == X86EMU_MEMIO_W) && addr >= 0xA0000u &&
-      end_addr <= 0xB0000u) {
-    const std::uint32_t off = addr - 0xA0000u;
-    if (op == X86EMU_MEMIO_W) {
-      if (nbytes == 4u) {
-        video_.vram_write32(off, *val);
-      } else if (nbytes == 2u) {
-        video_.vram_write16(off, static_cast<std::uint16_t>(*val & 0xFFFFu));
-      } else {
-        video_.vram_write8(off, static_cast<std::uint8_t>(*val & 0xFFu));
-      }
-    } else {
-      if (nbytes == 4u) {
-        *val = video_.vram_read32(off);
-      } else if (nbytes == 2u) {
-        *val = video_.vram_read16(off);
-      } else {
-        *val = video_.vram_read8(off);
-      }
-    }
+  // Hot path 1 (~95%+ of all calls): Conventional RAM [0x01000, 0x9FFFC],
+  // where even a 32-bit access stays strictly below VRAM (0xA0000) and A20
+  // wraparound (>= 0x100000) cannot apply. Kept leaf-only so the prologue
+  // avoids callee-saved register spills.
+  if (op <= X86EMU_MEMIO_X &&
+      (addr - kConvRamStart) < (kVramBase - kConvRamStart - 3u)) [[likely]] {
+    access_ram_bytes(guest_ram_.data() + addr, val, op, sz);
     return 0u;
   }
+  return on_memio_slow(addr, val, type);
+}
 
-  if (op == X86EMU_MEMIO_R || op == X86EMU_MEMIO_W || op == X86EMU_MEMIO_X) {
-    if (is_single_byte && addr < 0x01000u) {
+unsigned X86Machine::on_memio_slow(std::uint32_t addr, std::uint32_t* val,
+                                   unsigned type) {
+  const unsigned op = type & 0xFF00u;
+  const unsigned sz = type & 0xFFu;
+  const unsigned nbytes =
+      (sz == X86EMU_MEMIO_32) ? 4u : ((sz == X86EMU_MEMIO_16) ? 2u : 1u);
+
+  if (op <= X86EMU_MEMIO_X) {
+    const bool a20_on = xms_.a20_enabled();
+    if (!a20_on && addr >= kConvMemEnd) {
+      addr &= 0xFFFFFu;
+    }
+    const std::uint64_t end_addr = static_cast<std::uint64_t>(addr) + nbytes;
+
+    // Hot path 2: Linear VGA Mode 13h VRAM [0xA0000, 0xB0000) with native
+    // 8/16/32-bit fast paths for PAL!.EXE's `rep movsd` / `rep stosd` blits.
+    if (addr >= kVramBase && end_addr <= kVramEnd) {
+      const std::uint32_t off = addr - kVramBase;
       if (op == X86EMU_MEMIO_W) {
-        guest_ram_[addr] = static_cast<std::uint8_t>(*val & 0xFFu);
-      } else {
-        if (op == X86EMU_MEMIO_R) {
-          on_bda_byte_read(addr);
+        if (sz == X86EMU_MEMIO_32) {
+          video_.vram_write32(off, *val);
+        } else if (sz == X86EMU_MEMIO_16) {
+          video_.vram_write16(off, static_cast<std::uint16_t>(*val & 0xFFFFu));
+        } else {
+          video_.vram_write8(off, static_cast<std::uint8_t>(*val & 0xFFu));
         }
-        *val = guest_ram_[addr];
+      } else {
+        if (sz == X86EMU_MEMIO_32) {
+          *val = video_.vram_read32(off);
+        } else if (sz == X86EMU_MEMIO_16) {
+          *val = video_.vram_read16(off);
+        } else {
+          *val = video_.vram_read8(off);
+        }
       }
       return 0u;
     }
 
-    const bool touches_rom_write =
-        (op == X86EMU_MEMIO_W && addr < 0x100000u && end_addr > kBiosRomBase);
-    const bool in_upper_mem =
-        (!touches_rom_write && addr >= 0xB0000u && end_addr <= kBiosRomBase);
-    const bool in_hma =
-        (a20_on && addr >= 0x100000u && end_addr <= kGuestRamBytes);
-    const bool in_rom_ro =
-        (op != X86EMU_MEMIO_W && addr >= kBiosRomBase && end_addr <= 0x100000u);
-    if (in_upper_mem || in_rom_ro) {
-      return default_memio_(emu_, addr, val, type);
+    // Conventional RAM tail (A20-wrapped into [0x01000, 0xA0000), or 1/2-byte
+    // access at 0x9FFFD..0x9FFFF not straddling VRAM).
+    if (addr >= kConvRamStart && end_addr <= kVramBase) {
+      access_ram_bytes(guest_ram_.data() + addr, val, op, sz);
+      return 0u;
     }
-    if (in_hma) {
-      if (op == X86EMU_MEMIO_W) {
-        const std::uint32_t v = *val;
-        for (unsigned i = 0; i < nbytes; ++i) {
-          guest_ram_[addr + i] = static_cast<std::uint8_t>((v >> (i * 8u)) & 0xFFu);
+
+    // Page 0 [0x00000, 0x01000): IVT + BDA (1/2/4-byte fast path with exact
+    // 0x041A / 0x041C keyboard idle-poll hooks).
+    if (end_addr <= kConvRamStart) {
+      if (op == X86EMU_MEMIO_R && addr <= kBdaKbdTail &&
+          end_addr > kBdaKbdHead) [[unlikely]] {
+        if (addr <= kBdaKbdHead && end_addr > kBdaKbdHead) {
+          on_bda_byte_read(kBdaKbdHead);
         }
-      } else {
-        std::uint32_t out = 0u;
-        for (unsigned i = 0; i < nbytes; ++i) {
-          out |= static_cast<std::uint32_t>(guest_ram_[addr + i]) << (i * 8u);
+        if (addr <= kBdaKbdTail && end_addr > kBdaKbdTail) {
+          on_bda_byte_read(kBdaKbdTail);
         }
-        *val = out;
+      }
+      access_ram_bytes(guest_ram_.data() + addr, val, op, sz);
+      return 0u;
+    }
+
+    // EMS 4.0 64 KB Page Frame [0xD0000, 0xE0000) via O(1) slot pointers.
+    if (addr >= kEmsFrameBase && end_addr <= kEmsFrameEnd) {
+      const unsigned slot = (addr - kEmsFrameBase) >> 14;
+      const unsigned slot_off = addr & 0x3FFFu;
+      if (slot_off + nbytes <= EmsManager::kEmsPageBytes) [[likely]] {
+        access_ram_bytes(ems_.phys_slot_ptr(slot) + slot_off, val, op, sz);
+        return 0u;
+      }
+    }
+
+    // Upper memory [0xB0000, 0xD0000) and [0xE0000, 0xF0000).
+    if ((addr >= kVramEnd && end_addr <= kEmsFrameBase) ||
+        (addr >= kEmsFrameEnd && end_addr <= kBiosRomBase)) {
+      access_ram_bytes(guest_ram_.data() + addr, val, op, sz);
+      return 0u;
+    }
+
+    // BIOS ROM [0xF0000, 0x100000): read/exec allowed, writes ignored.
+    if (addr >= kBiosRomBase && end_addr <= kConvMemEnd) {
+      if (op != X86EMU_MEMIO_W) {
+        access_ram_bytes(guest_ram_.data() + addr, val, op, sz);
       }
       return 0u;
     }
 
-    const unsigned byte_sz =
-        (sz == X86EMU_MEMIO_8_NOPERM) ? X86EMU_MEMIO_8_NOPERM : X86EMU_MEMIO_8;
+    // HMA [0x100000, kGuestRamBytes) when A20 is enabled.
+    if (a20_on && addr >= kConvMemEnd && end_addr <= kGuestRamBytes) {
+      access_ram_bytes(guest_ram_.data() + addr, val, op, sz);
+      return 0u;
+    }
+
+    // Cross-boundary / straddle / out-of-range byte-granular fallback.
     if (op == X86EMU_MEMIO_W) {
       const std::uint32_t v = *val;
       for (unsigned i = 0; i < nbytes; ++i) {
         std::uint64_t a64 = static_cast<std::uint64_t>(addr) + i;
-        if (!a20_on && a64 >= 0x100000u) {
+        if (!a20_on && a64 >= kConvMemEnd) {
           a64 &= 0xFFFFFu;
         }
         if (a64 >= kGuestRamBytes) {
@@ -906,15 +740,14 @@ unsigned X86Machine::on_memio(std::uint32_t addr, std::uint32_t* val,
         }
         const auto a = static_cast<std::uint32_t>(a64);
         const auto b = static_cast<std::uint8_t>((v >> (i * 8u)) & 0xFFu);
-        if (a < 0x01000u || a >= 0x100000u) {
-          guest_ram_[a] = b;
-        } else if (a >= 0xA0000u && a < 0xB0000u) {
-          video_.vram_write8(a - 0xA0000u, b);
-        } else if (a >= kBiosRomBase && a < 0x100000u) {
-          // BIOS ROM write-protected
+        if (a >= kVramBase && a < kVramEnd) {
+          video_.vram_write8(a - kVramBase, b);
+        } else if (a >= kEmsFrameBase && a < kEmsFrameEnd) {
+          ems_.phys_slot_ptr((a - kEmsFrameBase) >> 14)[a & 0x3FFFu] = b;
+        } else if (a >= kBiosRomBase && a < kConvMemEnd) {
+          // BIOS ROM write-protected.
         } else {
-          std::uint32_t tmp = b;
-          default_memio_(emu_, a, &tmp, X86EMU_MEMIO_W | byte_sz);
+          guest_ram_[a] = b;
         }
       }
       return 0u;
@@ -923,25 +756,23 @@ unsigned X86Machine::on_memio(std::uint32_t addr, std::uint32_t* val,
     std::uint32_t out = 0u;
     for (unsigned i = 0; i < nbytes; ++i) {
       std::uint64_t a64 = static_cast<std::uint64_t>(addr) + i;
-      if (!a20_on && a64 >= 0x100000u) {
+      if (!a20_on && a64 >= kConvMemEnd) {
         a64 &= 0xFFFFFu;
       }
       std::uint8_t b = 0xFFu;
       if (a64 < kGuestRamBytes) {
         const auto a = static_cast<std::uint32_t>(a64);
-        if (a < 0x01000u) {
+        if (a < kConvRamStart) {
           if (op == X86EMU_MEMIO_R) {
             on_bda_byte_read(a);
           }
           b = guest_ram_[a];
-        } else if (a >= 0xA0000u && a < 0xB0000u) {
-          b = video_.vram_read8(a - 0xA0000u);
-        } else if ((a >= kBiosRomBase && a < 0x100000u) || a >= 0x100000u) {
-          b = guest_ram_[a];
+        } else if (a >= kVramBase && a < kVramEnd) {
+          b = video_.vram_read8(a - kVramBase);
+        } else if (a >= kEmsFrameBase && a < kEmsFrameEnd) {
+          b = ems_.phys_slot_ptr((a - kEmsFrameBase) >> 14)[a & 0x3FFFu];
         } else {
-          std::uint32_t tmp = 0u;
-          default_memio_(emu_, a, &tmp, op | byte_sz);
-          b = static_cast<std::uint8_t>(tmp & 0xFFu);
+          b = guest_ram_[a];
         }
       }
       out |= (static_cast<std::uint32_t>(b) << (i * 8u));
@@ -951,6 +782,11 @@ unsigned X86Machine::on_memio(std::uint32_t addr, std::uint32_t* val,
   }
 
   if (op == X86EMU_MEMIO_O) {
+    if (nbytes == 1u) [[likely]] {
+      port_out8(static_cast<std::uint16_t>(addr),
+                static_cast<std::uint8_t>(*val & 0xFFu));
+      return 0u;
+    }
     const std::uint32_t v = *val;
     for (unsigned i = 0; i < nbytes; ++i) {
       port_out8(static_cast<std::uint16_t>(addr + i),
@@ -960,6 +796,10 @@ unsigned X86Machine::on_memio(std::uint32_t addr, std::uint32_t* val,
   }
 
   if (op == X86EMU_MEMIO_I) {
+    if (nbytes == 1u) [[likely]] {
+      *val = port_in8(static_cast<std::uint16_t>(addr));
+      return 0u;
+    }
     std::uint32_t out = 0u;
     for (unsigned i = 0; i < nbytes; ++i) {
       const std::uint8_t b = port_in8(static_cast<std::uint16_t>(addr + i));
@@ -1056,9 +896,11 @@ void X86Machine::port_out8(std::uint16_t port, std::uint8_t val) {
     case 0x0040u:
       if (pit_ch0_access_mode_ == 1u) {
         pit_ch0_divisor_ = val;
+        update_pit_period();
         pit_tsc_anchor_ = emu_ ? emu_->x86.R_TSC : 0u;
       } else if (pit_ch0_access_mode_ == 2u) {
         pit_ch0_divisor_ = static_cast<std::uint16_t>(val) << 8;
+        update_pit_period();
         pit_tsc_anchor_ = emu_ ? emu_->x86.R_TSC : 0u;
       } else if (!pit_ch0_write_msb_) {
         pit_ch0_lo_ = val;
@@ -1067,6 +909,7 @@ void X86Machine::port_out8(std::uint16_t port, std::uint8_t val) {
         pit_ch0_divisor_ = static_cast<std::uint16_t>(pit_ch0_lo_) |
                            (static_cast<std::uint16_t>(val) << 8);
         pit_ch0_write_msb_ = false;
+        update_pit_period();
         pit_tsc_anchor_ = emu_ ? emu_->x86.R_TSC : 0u;
       }
       break;
@@ -1104,7 +947,7 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
   if ((type & 0xFFu) == INTR_TYPE_FAULT && num != 0x00u) {
     if (trace_enabled()) {
       const std::uint32_t lin =
-          (static_cast<std::uint32_t>(emu_->x86.R_CS) << 4) + emu_->x86.R_IP;
+          util::real_mode_linear(emu_->x86.R_CS, emu_->x86.R_IP);
       std::cerr << "[x86-fault] num=0x" << std::hex << static_cast<int>(num)
                 << " type=0x" << type << " CS:IP=" << emu_->x86.R_CS << ":"
                 << emu_->x86.R_IP << " SS:SP=" << emu_->x86.R_SS << ":"
@@ -1115,7 +958,9 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
         const std::int64_t p = static_cast<std::int64_t>(lin) + i;
         if (p >= 0 && static_cast<std::size_t>(p) < guest_ram_.size()) {
           if (i == 0) std::cerr << "[";
-          std::cerr << static_cast<unsigned>(guest_ram_[static_cast<std::size_t>(p)]) << " ";
+          std::cerr << static_cast<unsigned>(
+                           guest_ram_[static_cast<std::size_t>(p)])
+                    << " ";
           if (i == 0) std::cerr << "]";
         }
       }
@@ -1188,14 +1033,9 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
 
     case 0x1Au:
       if (emu_->x86.R_AH == 0x00u) {
-        const std::uint16_t lo =
-            static_cast<std::uint16_t>(guest_ram_[0x046C]) |
-            (static_cast<std::uint16_t>(guest_ram_[0x046D]) << 8);
-        const std::uint16_t hi =
-            static_cast<std::uint16_t>(guest_ram_[0x046E]) |
-            (static_cast<std::uint16_t>(guest_ram_[0x046F]) << 8);
-        emu_->x86.R_DX = lo;
-        emu_->x86.R_CX = hi;
+        emu_->x86.R_DX = util::read_le16(guest_ram_.data() + kBdaTimerTicks);
+        emu_->x86.R_CX =
+            util::read_le16(guest_ram_.data() + kBdaTimerTicks + 2u);
         emu_->x86.R_AL = 0u;
       }
       emu_->x86.R_EFLG &= ~static_cast<unsigned>(FB_CF);

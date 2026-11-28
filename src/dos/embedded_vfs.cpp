@@ -50,9 +50,7 @@ bool normalize_valid_dos_leaf(std::string_view raw, std::string& out_upper) {
   if (stem_len == 0u || stem_len > 8u || ext_len > 3u) {
     return false;
   }
-  const std::string stem = util::extract_win32_device_stem_upper(raw);
-  if (util::is_win32_reserved_device_stem(raw) || stem == "MS$KANJI" ||
-      stem == "$DISP" || stem == "$FONT" || stem == "EMMXXXX0") {
+  if (util::is_dos_special_device_stem(raw)) {
     return false;
   }
   out_upper = util::ascii_upper(raw);
@@ -270,25 +268,26 @@ bool EmbeddedGameVfs::pack_raw_files(std::span<const EmbeddedRawFile> files,
 }
 
 bool EmbeddedGameVfs::contains_file(std::string_view norm_relpath) const noexcept {
-  if (norm_relpath.empty() ||
+  return try_find_file(norm_relpath).has_value();
+}
+
+std::optional<std::span<const std::uint8_t>> EmbeddedGameVfs::try_find_file(
+    std::string_view norm_relpath) const noexcept {
+  if (norm_relpath.empty() || norm_relpath.size() > 12u ||
       norm_relpath.find_first_of("/\\") != std::string_view::npos) {
-    return false;
+    return std::nullopt;
   }
-  return index_.contains(util::ascii_upper(norm_relpath));
+  const auto it = index_.find(util::ascii_upper(norm_relpath));
+  if (it == index_.end()) {
+    return std::nullopt;
+  }
+  const Slice& s = entries_[it->second];
+  return std::span<const std::uint8_t>(blob_.data() + s.offset, s.size);
 }
 
 std::span<const std::uint8_t> EmbeddedGameVfs::find_file(
     std::string_view norm_relpath) const noexcept {
-  if (norm_relpath.empty() ||
-      norm_relpath.find_first_of("/\\") != std::string_view::npos) {
-    return {};
-  }
-  const auto it = index_.find(util::ascii_upper(norm_relpath));
-  if (it == index_.end()) {
-    return {};
-  }
-  const Slice& s = entries_[it->second];
-  return std::span<const std::uint8_t>(blob_.data() + s.offset, s.size);
+  return try_find_file(norm_relpath).value_or(std::span<const std::uint8_t>{});
 }
 
 std::vector<EmbeddedGameVfs::EntryView> EmbeddedGameVfs::entries() const {

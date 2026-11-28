@@ -1,16 +1,14 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
 #include <vector>
 
 #include "frame_profiler.h"
 #include "glyph_layer.h"
 #include "host_channel.h"
+#include "triple_buffer.h"
 #include "upscaler.h"
 #include "video.h"
 
@@ -103,16 +101,11 @@ class GpuFrameMailbox {
       int h, int halo_px, std::vector<UpscaleDirtyRect>& out);
 
  private:
-  static constexpr std::uint32_t kIndexMask = 3u;
-  static constexpr std::uint32_t kFresh = 4u;
-
   void copy_vram_tiles(Slot& slot, const std::uint8_t* src_vram);
   void copy_text_tiles(Slot& slot, const std::uint32_t* src_text);
 
-  std::array<Slot, 3> slots_{};
-  std::atomic<std::uint32_t> state_{1u};
+  TripleBufferState<Slot> tb_{};
 
-  std::uint32_t write_ = 0;
   std::uint64_t gen_ = 0;
   int cur_src_w_ = 0;
   int cur_src_h_ = 0;
@@ -134,11 +127,6 @@ class GpuFrameMailbox {
   std::uint64_t master_full_recompose_gen_ = 0;
 
   ThreadPool* pool_ = nullptr;
-  std::uint32_t read_ = 2;
-
-  std::mutex wait_mu_;
-  std::condition_variable wait_cv_;
-  bool wake_ = false;
 };
 
 }  // namespace pal

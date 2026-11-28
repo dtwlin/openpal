@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "util/byte_util.h"
 #include "x86emu_clean.h"
 
 namespace pal {
@@ -15,8 +16,7 @@ void XmsManager::attach(x86emu_t* emu, std::uint8_t* guest_ram,
   guest_ram_ = guest_ram;
   ram_size_ = ram_size;
   if (guest_ram_ != nullptr) {
-    const std::uint32_t base =
-        (static_cast<std::uint32_t>(kEntrySeg) << 4) + kEntryOff;
+    const std::uint32_t base = util::real_mode_linear(kEntrySeg, kEntryOff);
     if (base + 4u <= ram_size_) {
       // Standard XMS entry header: `EB 03 90 90 90` or direct trap `CD F2 CB`
       // (`INT F2h; RETF`). Keep compact `INT F2h; RETF` at kEntryOff.
@@ -96,8 +96,7 @@ bool XmsManager::handle_int2f(x86emu_t* emu) {
 }
 
 void XmsManager::handle_move_0bh(x86emu_t* emu) {
-  const std::uint32_t desc =
-      (static_cast<std::uint32_t>(emu->x86.R_DS) << 4) + emu->x86.R_SI;
+  const std::uint32_t desc = util::real_mode_linear(emu->x86.R_DS, emu->x86.R_SI);
   const std::uint32_t len = x86emu_read_dword(emu, desc + 0x00u);
   const std::uint16_t src_h =
       static_cast<std::uint16_t>(x86emu_read_word(emu, desc + 0x04u));
@@ -163,25 +162,53 @@ void XmsManager::handle_move_0bh(x86emu_t* emu) {
     }
   }
 
-  move_scratch_.resize(len);
-  if (src_h != 0u) {
-    std::memcpy(move_scratch_.data(), handles_[src_h].data.data() + src_off,
-                len);
-  } else {
-    const auto lin = static_cast<std::uint32_t>(conv_linear(src_off));
-    for (std::uint32_t i = 0; i < len; ++i) {
-      move_scratch_[i] =
-          static_cast<std::uint8_t>(x86emu_read_byte_noperm(emu, lin + i));
-    }
-  }
+  const auto is_direct_conv = [&](std::uint64_t lin) -> bool {
+    return guest_ram_ != nullptr && lin >= 0x01000u && lin + len <= 0xA0000u &&
+           lin + len <= ram_size_;
+  };
 
-  if (dst_h != 0u) {
-    std::memcpy(handles_[dst_h].data.data() + dst_off, move_scratch_.data(),
-                len);
+  if (src_h != 0u && dst_h != 0u) {
+    std::memmove(handles_[dst_h].data.data() + dst_off,
+                 handles_[src_h].data.data() + src_off, len);
+  } else if (src_h != 0u) {
+    const std::uint64_t dst_lin64 = conv_linear(dst_off);
+    const std::uint8_t* src_ptr = handles_[src_h].data.data() + src_off;
+    if (is_direct_conv(dst_lin64)) {
+      std::memcpy(guest_ram_ + dst_lin64, src_ptr, len);
+    } else {
+      const auto dst_lin = static_cast<std::uint32_t>(dst_lin64);
+      for (std::uint32_t i = 0; i < len; ++i) {
+        x86emu_write_byte_noperm(emu, dst_lin + i, src_ptr[i]);
+      }
+    }
+  } else if (dst_h != 0u) {
+    const std::uint64_t src_lin64 = conv_linear(src_off);
+    std::uint8_t* dst_ptr = handles_[dst_h].data.data() + dst_off;
+    if (is_direct_conv(src_lin64)) {
+      std::memcpy(dst_ptr, guest_ram_ + src_lin64, len);
+    } else {
+      const auto src_lin = static_cast<std::uint32_t>(src_lin64);
+      for (std::uint32_t i = 0; i < len; ++i) {
+        dst_ptr[i] =
+            static_cast<std::uint8_t>(x86emu_read_byte_noperm(emu, src_lin + i));
+      }
+    }
   } else {
-    const auto lin = static_cast<std::uint32_t>(conv_linear(dst_off));
-    for (std::uint32_t i = 0; i < len; ++i) {
-      x86emu_write_byte_noperm(emu, lin + i, move_scratch_[i]);
+    const std::uint64_t src_lin64 = conv_linear(src_off);
+    const std::uint64_t dst_lin64 = conv_linear(dst_off);
+    if (is_direct_conv(src_lin64) && is_direct_conv(dst_lin64)) {
+      std::memmove(guest_ram_ + dst_lin64, guest_ram_ + src_lin64, len);
+    } else {
+      move_scratch_.resize(len);
+      const auto src_lin = static_cast<std::uint32_t>(src_lin64);
+      const auto dst_lin = static_cast<std::uint32_t>(dst_lin64);
+      for (std::uint32_t i = 0; i < len; ++i) {
+        move_scratch_[i] =
+            static_cast<std::uint8_t>(x86emu_read_byte_noperm(emu, src_lin + i));
+      }
+      for (std::uint32_t i = 0; i < len; ++i) {
+        x86emu_write_byte_noperm(emu, dst_lin + i, move_scratch_[i]);
+      }
     }
   }
 

@@ -23,6 +23,13 @@ void attach_parent_console_if_needed() noexcept;
 void show_error_dialog(std::string_view title,
                        std::string_view message) noexcept;
 
+// Returns the current OS process identifier portably across Windows and POSIX.
+unsigned long current_process_id() noexcept;
+
+// Creates a uniquely named temporary directory under the system temp root
+// starting with `prefix`. Returns an empty path on failure.
+std::filesystem::path create_temp_directory(std::string_view prefix) noexcept;
+
 // Returns UTF-8 command-line arguments. On Windows, decodes GetCommandLineW()
 // via CommandLineToArgvW + WideCharToMultiByte(CP_UTF8) so CJK paths work
 // regardless of the active ANSI code page.
@@ -32,7 +39,8 @@ inline std::vector<std::string> get_utf8_args(int argc, char** argv) {
 }
 
 // Returns the path to the running executable. On Windows, queries
-// GetModuleFileNameW(nullptr, ...); on POSIX, converts argv0 from UTF-8.
+// GetModuleFileNameW(nullptr, ...); on POSIX, reads /proc/self/exe or converts
+// argv0 from UTF-8.
 std::filesystem::path get_executable_path(const char* argv0);
 
 // Reads a path environment variable without narrow code-page loss (_wgetenv on
@@ -54,4 +62,3 @@ std::filesystem::path select_user_save_dir(
     const std::filesystem::path& game_dir = {}) noexcept;
 
 }  // namespace pal::win32_platform
-

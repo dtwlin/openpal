@@ -53,6 +53,10 @@ class GlRenderer {
   bool ensure_composed_target(int w, int h, UpscaleMode mode);
   bool ensure_text_texture();
   void update_composed_filter(UpscaleMode mode);
+  std::uint64_t upload_subrects_or_full(
+      GLuint tex, GLint unpack_align, GLint row_length, int full_w, int full_h,
+      GLenum format, const void* pixels, std::uint64_t dirty_px,
+      const std::vector<UpscaleDirtyRect>& rects);
 
   GlProcs gl_{};
   bool initialized_ = false;
@@ -95,6 +99,13 @@ class GlRenderer {
   std::uint64_t uploaded_text_epoch_ = 0;
   std::uint64_t uploaded_text_gen_ = 0;
   std::uint64_t composed_gen_ = 0;
+
+  // Cached Pass 1 uniform values to avoid redundant glUniform* calls.
+  int cached_u_src_w_ = -1;
+  int cached_u_src_h_ = -1;
+  int cached_u_mode_ = -1;
+  int cached_u_scale_ = -1;
+  int cached_u_text_active_ = -1;
 
   std::vector<UpscaleDirtyRect> rect_buf_;
 };

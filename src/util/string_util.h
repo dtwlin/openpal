@@ -91,18 +91,40 @@ inline bool parse_u64_hex_strict(std::string_view sv, std::uint64_t& out) {
   return true;
 }
 
-inline std::string extract_win32_device_stem_upper(std::string_view segment) {
+inline std::string_view trim_win32_device_stem_raw(
+    std::string_view segment) noexcept {
   const std::size_t dot = segment.find('.');
   std::string_view stem =
       (dot == std::string_view::npos) ? segment : segment.substr(0u, dot);
   while (!stem.empty() && (stem.back() == ' ' || stem.back() == '.')) {
     stem.remove_suffix(1u);
   }
-  return ascii_upper(stem);
+  return stem;
 }
 
-inline bool is_win32_reserved_device_stem(std::string_view segment) {
-  const std::string up = extract_win32_device_stem_upper(segment);
+inline std::string extract_win32_device_stem_upper(std::string_view segment) {
+  return ascii_upper(trim_win32_device_stem_raw(segment));
+}
+
+// Copies `raw` uppercased into `buf` if `raw.size() <= N`; returns empty view
+// when `raw` is empty or exceeds `N`. Zero heap allocation.
+template <std::size_t N>
+inline std::string_view ascii_upper_stack(std::string_view raw,
+                                          char (&buf)[N]) noexcept {
+  if (raw.empty() || raw.size() > N) {
+    return {};
+  }
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    char ch = raw[i];
+    if (ch >= 'a' && ch <= 'z') {
+      ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    buf[i] = ch;
+  }
+  return std::string_view(buf, raw.size());
+}
+
+inline bool is_win32_reserved_device_upper(std::string_view up) noexcept {
   if (up == "CON" || up == "PRN" || up == "AUX" || up == "NUL" ||
       up == "CLOCK$" || up == "CONIN$" || up == "CONOUT$") {
     return true;
@@ -112,6 +134,25 @@ inline bool is_win32_reserved_device_stem(std::string_view segment) {
     return true;
   }
   return false;
+}
+
+inline bool is_dos_special_device_upper(std::string_view up) noexcept {
+  return is_win32_reserved_device_upper(up) || up == "MS$KANJI" ||
+         up == "$DISP" || up == "$FONT" || up == "EMMXXXX0";
+}
+
+inline bool is_win32_reserved_device_stem(std::string_view segment) noexcept {
+  char buf[16];
+  const std::string_view up =
+      ascii_upper_stack(trim_win32_device_stem_raw(segment), buf);
+  return !up.empty() && is_win32_reserved_device_upper(up);
+}
+
+inline bool is_dos_special_device_stem(std::string_view segment) noexcept {
+  char buf[16];
+  const std::string_view up =
+      ascii_upper_stack(trim_win32_device_stem_raw(segment), buf);
+  return !up.empty() && is_dos_special_device_upper(up);
 }
 
 }  // namespace pal::util

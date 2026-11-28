@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 typedef struct x86emu_s x86emu_t;
@@ -32,16 +33,73 @@ class VgaMode13Video {
   std::uint16_t crtc_start_address() const noexcept { return crtc_start_addr_; }
 
   // Linear Mode 13h VRAM MMIO for 0xA0000..0xAFFFF.
-  std::uint8_t vram_read8(std::uint32_t offset) const noexcept;
-  std::uint16_t vram_read16(std::uint32_t offset) const noexcept;
-  std::uint32_t vram_read32(std::uint32_t offset) const noexcept;
+  inline std::uint8_t vram_read8(std::uint32_t offset) const noexcept {
+    return vram_[offset & 0xFFFFu];
+  }
+  inline std::uint16_t vram_read16(std::uint32_t offset) const noexcept {
+    const std::uint32_t o0 = offset & 0xFFFFu;
+    if (o0 < 0xFFFFu) [[likely]] {
+      std::uint16_t v = 0u;
+      std::memcpy(&v, vram_.data() + o0, sizeof(v));
+      return v;
+    }
+    return static_cast<std::uint16_t>(vram_[0xFFFFu]) |
+           (static_cast<std::uint16_t>(vram_[0u]) << 8);
+  }
+  inline std::uint32_t vram_read32(std::uint32_t offset) const noexcept {
+    const std::uint32_t o0 = offset & 0xFFFFu;
+    if (o0 <= 0xFFFCu) [[likely]] {
+      std::uint32_t v = 0u;
+      std::memcpy(&v, vram_.data() + o0, sizeof(v));
+      return v;
+    }
+    return static_cast<std::uint32_t>(vram_read16(offset)) |
+           (static_cast<std::uint32_t>(vram_read16(offset + 2u)) << 16);
+  }
 
-  void vram_write8(std::uint32_t offset, std::uint8_t val) noexcept;
-  void vram_write16(std::uint32_t offset, std::uint16_t val) noexcept;
-  void vram_write32(std::uint32_t offset, std::uint32_t val) noexcept;
+  inline void vram_write8(std::uint32_t offset, std::uint8_t val) noexcept {
+    const std::uint32_t off = offset & 0xFFFFu;
+    if (vram_[off] != val) {
+      vram_[off] = val;
+      mark_pixel_dirty(off);
+    }
+    ++vram_activity_;
+  }
+  inline void vram_write16(std::uint32_t offset, std::uint16_t val) noexcept {
+    const std::uint32_t off = offset & 0xFFFFu;
+    if (off < 0xFFFFu) [[likely]] {
+      std::uint16_t prev = 0u;
+      std::memcpy(&prev, vram_.data() + off, sizeof(prev));
+      if (prev != val) {
+        std::memcpy(vram_.data() + off, &val, sizeof(val));
+        mark_span_dirty(off, 1u);
+      }
+      ++vram_activity_;
+      return;
+    }
+    vram_write8(off, static_cast<std::uint8_t>(val & 0xFFu));
+    vram_write8(0u, static_cast<std::uint8_t>((val >> 8) & 0xFFu));
+  }
+  inline void vram_write32(std::uint32_t offset, std::uint32_t val) noexcept {
+    const std::uint32_t off = offset & 0xFFFFu;
+    if (off <= 0xFFFCu) [[likely]] {
+      std::uint32_t prev = 0u;
+      std::memcpy(&prev, vram_.data() + off, sizeof(prev));
+      if (prev != val) {
+        std::memcpy(vram_.data() + off, &val, sizeof(val));
+        mark_span_dirty(off, 3u);
+      }
+      ++vram_activity_;
+      return;
+    }
+    vram_write16(off, static_cast<std::uint16_t>(val & 0xFFFFu));
+    vram_write16(off + 2u, static_cast<std::uint16_t>((val >> 16) & 0xFFFFu));
+  }
 
   // Byte-granular VGA I/O port handlers (0x3BA, 0x3C0..0x3DF).
-  bool handles_port(std::uint16_t port) const noexcept;
+  constexpr bool handles_port(std::uint16_t port) const noexcept {
+    return (port >= 0x03C0u && port <= 0x03DFu) || port == 0x03BAu;
+  }
   std::uint8_t port_in8(std::uint16_t port) noexcept;
   void port_out8(std::uint16_t port, std::uint8_t val) noexcept;
 
@@ -123,11 +181,45 @@ class VgaMode13Video {
  private:
   void init_default_mode13_dac() noexcept;
   void rebuild_live_palette() noexcept;
-  void mark_pixel_dirty(std::uint32_t offset) noexcept;
+  void update_palette_entry(std::uint8_t reg) noexcept;
+  void set_glyph_rect(int x, int y, int w, int h, std::uint8_t val) noexcept;
+
+  inline void mark_vis_off_dirty(std::uint32_t vis_off) noexcept {
+    if (vis_off >= static_cast<std::uint32_t>(kVisibleBytes)) {
+      return;
+    }
+    const std::uint32_t b = vis_off >> 4;
+    // Exact floor(b / 20) for all b in [0, 3999].
+    const std::uint32_t y = (b * 3277u) >> 16;
+    const std::uint32_t tx = b - y * static_cast<std::uint32_t>(kTilesX);
+    live_dirty_tiles_[static_cast<std::size_t>((y >> 4) * kTilesX + tx)] = 1u;
+    live_vram_dirty_ = true;
+  }
+  inline void mark_pixel_dirty(std::uint32_t offset) noexcept {
+    const std::uint32_t vis_off =
+        (crtc_start_addr_ == 0u) ? offset : ((offset - crtc_start_byte_) & 0xFFFFu);
+    mark_vis_off_dirty(vis_off);
+  }
+  inline void mark_span_dirty(std::uint32_t offset,
+                              std::uint32_t last_delta) noexcept {
+    const std::uint32_t vis0 =
+        (crtc_start_addr_ == 0u) ? offset : ((offset - crtc_start_byte_) & 0xFFFFu);
+    mark_vis_off_dirty(vis0);
+    if ((vis0 & 15u) + last_delta >= 16u) {
+      mark_vis_off_dirty((vis0 + last_delta) & 0xFFFFu);
+    }
+  }
 
   static constexpr std::uint8_t expand_6bit(std::uint8_t v6) noexcept {
     v6 &= 0x3Fu;
     return static_cast<std::uint8_t>((v6 << 2) | (v6 >> 4));
+  }
+  static constexpr std::uint32_t pack_dac_argb(
+      const std::array<std::uint8_t, 3>& rgb6) noexcept {
+    return 0xFF000000u |
+           (static_cast<std::uint32_t>(expand_6bit(rgb6[0])) << 16) |
+           (static_cast<std::uint32_t>(expand_6bit(rgb6[1])) << 8) |
+           static_cast<std::uint32_t>(expand_6bit(rgb6[2]));
   }
 
   std::uint16_t current_mode_ = 0x0013u;
@@ -142,6 +234,7 @@ class VgaMode13Video {
   std::uint8_t crtc_index_ = 0u;
   std::array<std::uint8_t, 32> crtc_regs_{};
   std::uint16_t crtc_start_addr_ = 0u;
+  std::uint32_t crtc_start_byte_ = 0u;
   std::uint16_t latched_crtc_start_addr_ = 0u;
 
   bool attr_flipflop_data_ = false;
@@ -151,7 +244,6 @@ class VgaMode13Video {
   // 256-entry 6-bit VGA DAC
   std::uint8_t dac_write_index_ = 0u;
   std::uint8_t dac_write_comp_ = 0u;
-  std::array<std::uint8_t, 2> dac_pending_rg_{};
   std::uint8_t dac_read_index_ = 0u;
   std::uint8_t dac_read_comp_ = 0u;
   std::uint8_t pel_mask_ = 0xFFu;
@@ -167,6 +259,7 @@ class VgaMode13Video {
   std::array<std::uint8_t, kTileCount> upscale_dirty_tiles_{};
   std::array<std::uint8_t, kTileCount> live_glyph_tiles_{};
   std::array<std::uint8_t, kTileCount> latched_glyph_tiles_{};
+  bool live_vram_dirty_ = false;
   std::uint64_t live_vram_gen_ = 0u;
   std::array<std::uint64_t, kTileCount> latched_vram_tile_gen_{};
   std::uint64_t live_glyph_gen_ = 0u;

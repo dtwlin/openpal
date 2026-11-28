@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 
 #include "util/string_util.h"
 
@@ -155,6 +156,86 @@ ViewportRect compute_aspect_viewport(int drawable_w, int drawable_h,
       .w = vp_w,
       .h = vp_h,
   };
+}
+
+ViewportRect clamp_initial_window_size(int win_w, int win_h, int usable_w,
+                                       int usable_h,
+                                       AspectMode aspect) noexcept {
+  if (usable_w <= 0 || usable_h <= 0) {
+    return ViewportRect{0, 0, win_w, win_h};
+  }
+  const int max_w = std::max(640, usable_w - 32);
+  const int max_h = std::max(400, usable_h - 64);
+  if (win_w <= max_w && win_h <= max_h) {
+    return ViewportRect{0, 0, win_w, win_h};
+  }
+  const ViewportRect fitted = compute_aspect_viewport(max_w, max_h, aspect);
+  return ViewportRect{0, 0, std::max(640, fitted.w), std::max(400, fitted.h)};
+}
+
+void map_window_to_screen(int wx, int wy, int ww, int wh, int rw, int rh,
+                          int screen_w, int screen_h, AspectMode aspect,
+                          int& out_sx, int& out_sy) noexcept {
+  const int kW = std::max(1, screen_w);
+  const int kH = std::max(1, screen_h);
+  if (ww <= 0 || wh <= 0 || rw <= 0 || rh <= 0) {
+    const ViewportRect vp =
+        compute_aspect_viewport(ww > 0 ? ww : kW, wh > 0 ? wh : kH, aspect);
+    const std::int64_t rel_x = static_cast<std::int64_t>(wx) - vp.x;
+    const std::int64_t rel_y = static_cast<std::int64_t>(wy) - vp.y;
+    out_sx = static_cast<int>(
+        std::clamp<std::int64_t>((rel_x * kW) / std::max(1, vp.w), 0, kW - 1));
+    out_sy = static_cast<int>(
+        std::clamp<std::int64_t>((rel_y * kH) / std::max(1, vp.h), 0, kH - 1));
+    return;
+  }
+
+  const ViewportRect rvp = compute_aspect_viewport(rw, rh, aspect);
+  const double rx = ((static_cast<double>(wx) + 0.5) * static_cast<double>(rw)) /
+                    static_cast<double>(ww);
+  const double ry = ((static_cast<double>(wy) + 0.5) * static_cast<double>(rh)) /
+                    static_cast<double>(wh);
+  const double sx_f =
+      ((rx - static_cast<double>(rvp.x)) * static_cast<double>(kW)) /
+      static_cast<double>(std::max(1, rvp.w));
+  const double sy_f =
+      ((ry - static_cast<double>(rvp.y)) * static_cast<double>(kH)) /
+      static_cast<double>(std::max(1, rvp.h));
+  out_sx = std::clamp(static_cast<int>(std::floor(sx_f)), 0, kW - 1);
+  out_sy = std::clamp(static_cast<int>(std::floor(sy_f)), 0, kH - 1);
+}
+
+void map_screen_to_window(int sx, int sy, int ww, int wh, int rw, int rh,
+                          int screen_w, int screen_h, AspectMode aspect,
+                          int& out_wx, int& out_wy) noexcept {
+  const int kW = std::max(1, screen_w);
+  const int kH = std::max(1, screen_h);
+  if (ww <= 0 || wh <= 0 || rw <= 0 || rh <= 0) {
+    const ViewportRect vp =
+        compute_aspect_viewport(ww > 0 ? ww : kW, wh > 0 ? wh : kH, aspect);
+    out_wx = static_cast<int>(
+        vp.x + ((static_cast<std::int64_t>(sx) * vp.w + vp.w / 2) / kW));
+    out_wy = static_cast<int>(
+        vp.y + ((static_cast<std::int64_t>(sy) * vp.h + vp.h / 2) / kH));
+    return;
+  }
+  const ViewportRect rvp = compute_aspect_viewport(rw, rh, aspect);
+  const double rx =
+      static_cast<double>(rvp.x) +
+      ((static_cast<double>(sx) + 0.5) * static_cast<double>(rvp.w)) /
+          static_cast<double>(kW);
+  const double ry =
+      static_cast<double>(rvp.y) +
+      ((static_cast<double>(sy) + 0.5) * static_cast<double>(rvp.h)) /
+          static_cast<double>(kH);
+  out_wx = std::clamp(
+      static_cast<int>(std::floor((rx * static_cast<double>(ww)) /
+                                  static_cast<double>(rw))),
+      0, ww - 1);
+  out_wy = std::clamp(
+      static_cast<int>(std::floor((ry * static_cast<double>(wh)) /
+                                  static_cast<double>(rh))),
+      0, wh - 1);
 }
 
 }  // namespace pal

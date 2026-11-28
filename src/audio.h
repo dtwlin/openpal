@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 
 #include "opl/dbopl.h"
@@ -50,7 +49,11 @@ class MixedAudio {
   // state. Must only be called when no SDL audio callback thread is running.
   void drain_consumer() noexcept;
 
-  bool handles_port(std::uint16_t port) const noexcept;
+  constexpr bool handles_port(std::uint16_t port) const noexcept {
+    return port == 0x0388u || port == 0x0389u ||
+           (port >= 0x0220u && port <= 0x022Fu) || port == 0x0042u ||
+           port == 0x0061u || port <= 0x000Fu || port == 0x0083u;
+  }
   std::uint8_t port_in8(std::uint16_t port);
   void port_out8(std::uint16_t port, std::uint8_t val);
   void on_pit_control(std::uint8_t ctrl);
@@ -104,9 +107,12 @@ class MixedAudio {
   void flush_accumulated_samples();
   void render_frames(std::uint32_t frames);
   void handle_dsp_write(std::uint8_t val);
-  void push_dsp_read(std::uint8_t val);
+  void push_dsp_read(std::uint8_t val) noexcept;
   void trigger_sb_irq();
   std::uint8_t consume_one_sb_dma_byte();
+  void update_sb_step() noexcept;
+  void update_spk_inc() noexcept;
+  void start_sb_dma(std::uint32_t len, bool autoinit, bool silence);
 
   // Guest RAM pointer for 8237 DMA Channel 1 reads
   const std::uint8_t* guest_ram_ = nullptr;
@@ -124,9 +130,11 @@ class MixedAudio {
   bool timer1_expired_ = false;
   bool timer2_expired_ = false;
 
-  // Sound Blaster 2.0/Pro DSP state
+  // Sound Blaster 2.0/Pro DSP state (fixed 64-byte FIFO, zero heap allocs)
   bool dsp_in_reset_ = false;
-  std::deque<std::uint8_t> dsp_read_q_;
+  std::array<std::uint8_t, 64> dsp_read_buf_{};
+  std::uint8_t dsp_read_head_ = 0u;
+  std::uint8_t dsp_read_count_ = 0u;
   std::uint8_t dsp_last_read_ = 0xAAu;
   std::uint8_t dsp_cmd_ = 0u;
   int dsp_params_needed_ = 0;
@@ -140,6 +148,7 @@ class MixedAudio {
 
   // Sound Blaster DMA PCM playback
   double sb_sample_rate_ = 11025.0;
+  double sb_step_ = 11025.0 / static_cast<double>(kSampleRate);
   double sb_phase_accum_ = 0.0;
   bool sb_dma_active_ = false;
   bool sb_dma_autoinit_ = false;
@@ -172,6 +181,7 @@ class MixedAudio {
   bool pit_ch2_latched_ = false;
   std::uint16_t pit_ch2_latched_val_ = 1193u;
   std::uint8_t pit_ch2_lo_ = 0u;
+  double spk_inc_ = 0.0;
   double spk_phase_ = 0.0;
   float spk_env_ = 0.0f;
 

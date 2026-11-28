@@ -205,6 +205,11 @@ void GlRenderer::reset_tracking() noexcept {
   uploaded_text_epoch_ = 0;
   uploaded_text_gen_ = 0;
   composed_gen_ = 0;
+  cached_u_src_w_ = -1;
+  cached_u_src_h_ = -1;
+  cached_u_mode_ = -1;
+  cached_u_scale_ = -1;
+  cached_u_text_active_ = -1;
 }
 
 void GlRenderer::shutdown() noexcept {
@@ -352,6 +357,40 @@ bool GlRenderer::ensure_text_texture() {
   return true;
 }
 
+std::uint64_t GlRenderer::upload_subrects_or_full(
+    GLuint tex, GLint unpack_align, GLint row_length, int full_w, int full_h,
+    GLenum format, const void* pixels, std::uint64_t dirty_px,
+    const std::vector<UpscaleDirtyRect>& rects) {
+  gl_.BindTexture(kGlTexture2D, tex);
+  gl_.PixelStorei(kGlUnpackAlignment, unpack_align);
+  gl_.PixelStorei(kGlUnpackRowLength, row_length);
+  const std::uint64_t full_px =
+      static_cast<std::uint64_t>(full_w) * static_cast<std::uint64_t>(full_h);
+  std::uint64_t uploaded = 0;
+  if (dirty_px * 10u > full_px * 6u) {
+    gl_.PixelStorei(kGlUnpackSkipPixels, 0);
+    gl_.PixelStorei(kGlUnpackSkipRows, 0);
+    gl_.TexSubImage2D(kGlTexture2D, 0, 0, 0, full_w, full_h, format,
+                      kGlUnsignedByte, pixels);
+    uploaded = full_px;
+  } else {
+    for (const UpscaleDirtyRect& r : rects) {
+      gl_.PixelStorei(kGlUnpackSkipPixels, r.x);
+      gl_.PixelStorei(kGlUnpackSkipRows, r.y);
+      gl_.TexSubImage2D(kGlTexture2D, 0, r.x, r.y, r.w, r.h, format,
+                        kGlUnsignedByte, pixels);
+    }
+    uploaded = dirty_px;
+  }
+  gl_.PixelStorei(kGlUnpackRowLength, 0);
+  gl_.PixelStorei(kGlUnpackSkipPixels, 0);
+  gl_.PixelStorei(kGlUnpackSkipRows, 0);
+  if (unpack_align != 4) {
+    gl_.PixelStorei(kGlUnpackAlignment, 4);
+  }
+  return uploaded;
+}
+
 GlRenderer::UploadResult GlRenderer::upload_and_compose(
     const GpuFrameMailbox::Slot& slot) {
   UploadResult res{};
@@ -377,31 +416,9 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
       slot.vram_tile_gen, uploaded_vram_gen_, tiles_x, tiles_y,
       VgaMode13Video::kTileSize, slot.src_w, slot.src_h, 0, rect_buf_);
   if (!rect_buf_.empty()) {
-    gl_.BindTexture(kGlTexture2D, tex_vram_);
-    gl_.PixelStorei(kGlUnpackAlignment, 1);
-    gl_.PixelStorei(kGlUnpackRowLength, VgaMode13Video::kWidth);
-    const std::uint64_t full_vram_px =
-        static_cast<std::uint64_t>(slot.src_w) *
-        static_cast<std::uint64_t>(slot.src_h);
-    if (vram_px * 10u > full_vram_px * 6u) {
-      gl_.PixelStorei(kGlUnpackSkipPixels, 0);
-      gl_.PixelStorei(kGlUnpackSkipRows, 0);
-      gl_.TexSubImage2D(kGlTexture2D, 0, 0, 0, slot.src_w, slot.src_h,
-                        kGlRedInteger, kGlUnsignedByte, slot.vram.data());
-      res.uploaded_texels += full_vram_px;
-    } else {
-      for (const UpscaleDirtyRect& r : rect_buf_) {
-        gl_.PixelStorei(kGlUnpackSkipPixels, r.x);
-        gl_.PixelStorei(kGlUnpackSkipRows, r.y);
-        gl_.TexSubImage2D(kGlTexture2D, 0, r.x, r.y, r.w, r.h, kGlRedInteger,
-                          kGlUnsignedByte, slot.vram.data());
-      }
-      res.uploaded_texels += vram_px;
-    }
-    gl_.PixelStorei(kGlUnpackRowLength, 0);
-    gl_.PixelStorei(kGlUnpackSkipPixels, 0);
-    gl_.PixelStorei(kGlUnpackSkipRows, 0);
-    gl_.PixelStorei(kGlUnpackAlignment, 4);
+    res.uploaded_texels += upload_subrects_or_full(
+        tex_vram_, 1, VgaMode13Video::kWidth, slot.src_w, slot.src_h,
+        kGlRedInteger, slot.vram.data(), vram_px, rect_buf_);
     uploaded_vram_gen_ = slot.gen;
   }
 
@@ -444,40 +461,17 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
           GpuFrameMailbox::kTextCanvasW, GpuFrameMailbox::kTextCanvasH, 0,
           rect_buf_);
       if (!rect_buf_.empty() && !slot.text_4x_argb.empty()) {
-        gl_.BindTexture(kGlTexture2D, tex_text_4x_);
-        gl_.PixelStorei(kGlUnpackAlignment, 4);
-        gl_.PixelStorei(kGlUnpackRowLength, GpuFrameMailbox::kTextCanvasW);
-        constexpr std::uint64_t kFullTextPx =
-            static_cast<std::uint64_t>(GpuFrameMailbox::kTextCanvasW) *
-            GpuFrameMailbox::kTextCanvasH;
-        if (text_px * 10u > kFullTextPx * 6u) {
-          gl_.PixelStorei(kGlUnpackSkipPixels, 0);
-          gl_.PixelStorei(kGlUnpackSkipRows, 0);
-          gl_.TexSubImage2D(kGlTexture2D, 0, 0, 0,
-                            GpuFrameMailbox::kTextCanvasW,
-                            GpuFrameMailbox::kTextCanvasH, kGlRgbaInteger,
-                            kGlUnsignedByte, slot.text_4x_argb.data());
-          res.uploaded_texels += kFullTextPx;
-        } else {
-          for (const UpscaleDirtyRect& r : rect_buf_) {
-            gl_.PixelStorei(kGlUnpackSkipPixels, r.x);
-            gl_.PixelStorei(kGlUnpackSkipRows, r.y);
-            gl_.TexSubImage2D(kGlTexture2D, 0, r.x, r.y, r.w, r.h,
-                              kGlRgbaInteger, kGlUnsignedByte,
-                              slot.text_4x_argb.data());
-          }
-          res.uploaded_texels += text_px;
-        }
-        gl_.PixelStorei(kGlUnpackRowLength, 0);
-        gl_.PixelStorei(kGlUnpackSkipPixels, 0);
-        gl_.PixelStorei(kGlUnpackSkipRows, 0);
+        res.uploaded_texels += upload_subrects_or_full(
+            tex_text_4x_, 4, GpuFrameMailbox::kTextCanvasW,
+            GpuFrameMailbox::kTextCanvasW, GpuFrameMailbox::kTextCanvasH,
+            kGlRgbaInteger, slot.text_4x_argb.data(), text_px, rect_buf_);
         uploaded_text_gen_ = slot.gen;
       }
     }
   }
 
   // 5) Decide Pass 1 recompose region (full vs scissored dirty rects + 2px halo).
-  const bool need_full_compose =
+  bool need_full_compose =
       (composed_gen_ == 0u || slot.full_recompose_gen > composed_gen_);
   if (!need_full_compose) {
     const int out_tile_px = VgaMode13Video::kTileSize * slot.scale;
@@ -485,13 +479,19 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
                          slot.mode == UpscaleMode::Sharp2x)
                             ? 0
                             : (2 * slot.scale);
-    GpuFrameMailbox::changed_tile_rects(
+    const std::uint64_t comp_px = GpuFrameMailbox::changed_tile_rects(
         slot.compose_tile_gen, composed_gen_, tiles_x, tiles_y, out_tile_px,
         slot.out_w, slot.out_h, halo_px, rect_buf_);
     if (rect_buf_.empty()) {
       res.ok = true;
       res.recomposed = false;
       return res;
+    }
+    const std::uint64_t full_out_px =
+        static_cast<std::uint64_t>(slot.out_w) *
+        static_cast<std::uint64_t>(slot.out_h);
+    if (comp_px * 10u > full_out_px * 6u) {
+      need_full_compose = true;
     }
   }
 
@@ -500,10 +500,25 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
   gl_.Viewport(0, 0, slot.out_w, slot.out_h);
   gl_.UseProgram(prog_compose_);
 
-  gl_.Uniform2i(loc_comp_src_size_, slot.src_w, slot.src_h);
-  gl_.Uniform1i(loc_comp_mode_, static_cast<GLint>(slot.mode));
-  gl_.Uniform1i(loc_comp_scale_, slot.scale);
-  gl_.Uniform1i(loc_comp_text_active_, use_text ? 1 : 0);
+  const int mode_int = static_cast<int>(slot.mode);
+  const int text_active_int = use_text ? 1 : 0;
+  if (slot.src_w != cached_u_src_w_ || slot.src_h != cached_u_src_h_) {
+    gl_.Uniform2i(loc_comp_src_size_, slot.src_w, slot.src_h);
+    cached_u_src_w_ = slot.src_w;
+    cached_u_src_h_ = slot.src_h;
+  }
+  if (mode_int != cached_u_mode_) {
+    gl_.Uniform1i(loc_comp_mode_, static_cast<GLint>(mode_int));
+    cached_u_mode_ = mode_int;
+  }
+  if (slot.scale != cached_u_scale_) {
+    gl_.Uniform1i(loc_comp_scale_, slot.scale);
+    cached_u_scale_ = slot.scale;
+  }
+  if (text_active_int != cached_u_text_active_) {
+    gl_.Uniform1i(loc_comp_text_active_, text_active_int);
+    cached_u_text_active_ = text_active_int;
+  }
 
   gl_.ActiveTexture(kGlTexture0 + 0u);
   gl_.BindTexture(kGlTexture2D, tex_vram_);

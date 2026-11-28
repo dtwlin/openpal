@@ -61,9 +61,17 @@ class CaseInsensitiveVfs {
     return embedded_vfs_;
   }
 
+  enum class DosDeviceKind : std::uint8_t {
+    None = 0,
+    Rejected,
+    Emm,
+    NulOrCon,
+  };
+
   static bool is_same_directory(const std::filesystem::path& a,
                                 const std::filesystem::path& b);
   static bool is_valid_write_path(std::string_view dos_path);
+  static DosDeviceKind classify_device(std::string_view dos_path) noexcept;
   static bool is_rejected_device(std::string_view dos_path);
   static bool is_emm_device(std::string_view dos_path);
   static bool is_nul_or_con_device(std::string_view dos_path);
@@ -90,6 +98,7 @@ class CaseInsensitiveVfs {
 
   std::filesystem::path root_dir_;
   std::filesystem::path save_dir_;
+  bool isolated_save_dir_ = false;
   std::shared_ptr<const EmbeddedGameVfs> embedded_vfs_;
   std::unordered_map<std::string, std::vector<std::uint8_t>> mem_overrides_;
 };

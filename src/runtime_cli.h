@@ -5,10 +5,11 @@
 #include <string>
 #include <vector>
 
-#include "dos/embedded_vfs.h"
-#include "sdl_host.h"
+#include "host_options.h"
 
 namespace pal {
+
+struct EmbeddedPackedArchive;
 
 struct ParsedRuntimeCli {
   HostOptions opts;

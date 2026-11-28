@@ -2,24 +2,21 @@
 
 #include <array>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <span>
-#include <string>
+#include <string_view>
 #include <vector>
 
-#include "cheats.h"
 #include "emu_session.h"
 #include "frame_mailbox.h"
 #include "frame_profiler.h"
-#include "gpu/gl_renderer.h"
 #include "gpu/gpu_frame_mailbox.h"
 #include "host_channel.h"
+#include "host_options.h"
 #include "machine.h"
 #include "present_tracker.h"
 #include "render_policy.h"
 #include "upscaler.h"
-#include "util/thread_pool.h"
 
 struct SDL_Window;
 struct SDL_Renderer;
@@ -32,30 +29,10 @@ using SDL_AudioDeviceID = std::uint32_t;
 
 namespace pal {
 
-struct HostOptions {
-  std::filesystem::path game_dir;
-  std::filesystem::path save_dir;
-  std::shared_ptr<const EmbeddedGameVfs> embedded_vfs;
-  std::string load_save_spec;
-  std::string exe_name;
-  UpscaleMode upscale_mode = UpscaleMode::Xbr4x;
-  AspectMode aspect_mode = AspectMode::Crt4x3;
-  RendererPreference renderer = RendererPreference::Auto;
-  int window_scale = 4;  // 4x -> 1280x960 (4:3) or 1280x800 (16:10)
-  bool fullscreen = false;
-  bool skip_intro = false;
-  bool mouse_warp = true;
-  bool high_dpi_font = true;
-  bool wasd_movement = false;  // Opt-in; default preserves PAL's native A/W/S/E/R/F/Q
-  int speed_multiplier = 1;
-  int music_vol = 100;
-  int sfx_vol = 100;
-  CheatConfig cheats{};
-  std::string headless_script;
-  std::filesystem::path profile_frames_path;
-  unsigned threads = 0;
-  bool deterministic = false;
-};
+class ThreadPool;
+namespace gpu {
+class GlRenderer;
+}
 
 class SdlHost {
  public:
@@ -72,9 +49,14 @@ class SdlHost {
   bool try_init_opengl_backend(const char* title, int win_w, int win_h,
                                std::uint32_t base_win_flags, bool verbose_log);
   bool create_interactive_renderer(bool verbose_log = true);
+  bool create_headless_renderer();
   bool recreate_renderer_after_reset();
+  void log_render_backend(std::string_view driver,
+                          std::string_view gl_renderer) const;
   bool get_drawable_size(int& out_w, int& out_h) const;
   void open_audio_device(bool verbose_log, bool start_paused = false);
+  void handle_audio_device_removed(SDL_AudioDeviceID which);
+  void handle_audio_device_added();
   void open_first_gamepad();
   void close_gamepad();
   void shutdown_sdl();
@@ -115,7 +97,7 @@ class SdlHost {
   bool present_slot(const FrameMailbox::Slot& slot);
   bool present_gpu_slot(const GpuFrameMailbox::Slot& slot);
   void step_headless_frames(int count, bool& running, bool& force_full);
-  bool execute_headless_command(const std::vector<std::string>& parts,
+  bool execute_headless_command(std::span<const std::string_view> parts,
                                 bool& running, bool& force_full);
   int run_headless_script();
   int run_interactive();

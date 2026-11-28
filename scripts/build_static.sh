@@ -8,6 +8,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
+
 BUILD_DIR="${PAL_STATIC_BUILD_DIR:-${ROOT_DIR}/build-static}"
 JOBS="${PAL_STATIC_JOBS:-$(nproc)}"
 PREFIX_OVERRIDE="${PAL_STATIC_PREFIX:-}"
@@ -20,9 +23,9 @@ use_bolt=0
 emit_bolt_relocs=0
 clean_build=0
 run_tests=0
-no_game=0
-game_dir="${PAL_GAME_DIR:-}"
-embed_game_dir="${PAL_EMBED_GAME_DIR:-}"
+PAL_NO_GAME=0
+PAL_GAME_DIR_VAL="${PAL_GAME_DIR:-}"
+PAL_EMBED_GAME_DIR_VAL="${PAL_EMBED_GAME_DIR:-}"
 deps_args=()
 cmake_args=()
 
@@ -54,7 +57,6 @@ EOF
 
 log() { echo "[static-build] $*"; }
 die() { echo "[static-build] ERROR: $*" >&2; exit 1; }
-abspath() { python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"; }
 
 while (( $# > 0 )); do
   case "$1" in
@@ -100,24 +102,24 @@ while (( $# > 0 )); do
       ;;
     --game-dir)
       [[ $# -ge 2 ]] || { echo "error: --game-dir requires an argument" >&2; exit 2; }
-      game_dir="$2"
+      PAL_GAME_DIR_VAL="$2"
       shift 2
       ;;
     --game-dir=*)
-      game_dir="${1#*=}"
+      PAL_GAME_DIR_VAL="${1#*=}"
       shift
       ;;
     --embed-game-dir)
       [[ $# -ge 2 ]] || { echo "error: --embed-game-dir requires an argument" >&2; exit 2; }
-      embed_game_dir="$2"
+      PAL_EMBED_GAME_DIR_VAL="$2"
       shift 2
       ;;
     --embed-game-dir=*)
-      embed_game_dir="${1#*=}"
+      PAL_EMBED_GAME_DIR_VAL="${1#*=}"
       shift
       ;;
     --no-game)
-      no_game=1
+      PAL_NO_GAME=1
       shift
       ;;
     --build-dir)
@@ -166,39 +168,7 @@ while (( $# > 0 )); do
   esac
 done
 
-has_cmake_game_dir=0
-has_cmake_embed_game_dir=0
-has_cmake_ci_no_game=0
-for arg in "${cmake_args[@]}"; do
-  case "${arg}" in
-    -DPAL_GAME_DIR=*|-DPAL_GAME_DIR:PATH=*)
-      has_cmake_game_dir=1
-      game_dir="${arg#*=}"
-      ;;
-    -DPAL_EMBED_GAME_DIR=*|-DPAL_EMBED_GAME_DIR:PATH=*)
-      has_cmake_embed_game_dir=1
-      embed_game_dir="${arg#*=}"
-      ;;
-    -DPAL_CI_NO_GAME=*|-DPAL_CI_NO_GAME:BOOL=*)
-      has_cmake_ci_no_game=1
-      val="${arg#*=}"
-      case "${val^^}" in
-        ON|TRUE|1|YES) no_game=1 ;;
-        OFF|FALSE|0|NO) no_game=0 ;;
-      esac
-      ;;
-  esac
-done
-
-if (( no_game )) && (( ! has_cmake_ci_no_game )); then
-  cmake_args+=("-DPAL_CI_NO_GAME=ON")
-fi
-if (( ! no_game )) && [[ -n "${embed_game_dir}" ]] && (( ! has_cmake_embed_game_dir )); then
-  cmake_args+=("-DPAL_EMBED_GAME_DIR=${embed_game_dir}")
-fi
-if (( ! no_game )) && [[ -n "${game_dir}" ]] && (( ! has_cmake_game_dir )); then
-  cmake_args+=("-DPAL_GAME_DIR=${game_dir}")
-fi
+pal_reconcile_game_cmake_args
 
 if [[ -n "${PREFIX_OVERRIDE}" ]]; then
   PREFIX="${PREFIX_OVERRIDE}"
@@ -214,8 +184,8 @@ else
   PREFIX="${ROOT_DIR}/third_party/static"
 fi
 
-BUILD_DIR="$(abspath "${BUILD_DIR}")"
-PREFIX="$(abspath "${PREFIX}")"
+BUILD_DIR="$(pal_abspath "${BUILD_DIR}")"
+PREFIX="$(pal_abspath "${PREFIX}")"
 
 if (( use_clang )); then
   if [[ "${lto_mode}" == "THIN" ]]; then
@@ -249,25 +219,14 @@ if (( use_bolt || emit_bolt_relocs )); then
   bolt_relocs_flag="ON"
 fi
 
-cache_var() {
-  local key="$1" cache_file="${BUILD_DIR}/CMakeCache.txt"
-  python3 - "${cache_file}" "${key}" << 'PYEOF'
-import re, sys
-txt = open(sys.argv[1]).read()
-m = re.search(rf"^{re.escape(sys.argv[2])}:[^=]*=(.*)$", txt, re.M)
-if m:
-    print(m.group(1).strip())
-PYEOF
-}
-
 train_args=(--build-dir "${BUILD_DIR}")
-if (( no_game )); then
+if (( PAL_NO_GAME )); then
   train_args+=(--no-game)
 else
-  if [[ -n "${game_dir}" ]]; then
-    train_args+=(--game-dir "${game_dir}")
-  elif [[ -n "${embed_game_dir}" ]]; then
-    train_args+=(--game-dir "${embed_game_dir}")
+  if [[ -n "${PAL_GAME_DIR_VAL}" ]]; then
+    train_args+=(--game-dir "${PAL_GAME_DIR_VAL}")
+  elif [[ -n "${PAL_EMBED_GAME_DIR_VAL}" ]]; then
+    train_args+=(--game-dir "${PAL_EMBED_GAME_DIR_VAL}")
   fi
 fi
 
@@ -302,18 +261,7 @@ if (( use_pgo )); then
   cmake --build "${BUILD_DIR}" -j "${JOBS}"
 
   "${SCRIPT_DIR}/run_pgo_training.sh" --mode pgo --profile-dir "${PGO_RAW_DIR}" "${train_args[@]}"
-
-  PROFDATA_BIN="$(cache_var PAL_LLVM_PROFDATA)"
-  [[ -n "${PROFDATA_BIN}" && -x "${PROFDATA_BIN}" ]] ||
-    die "PAL_LLVM_PROFDATA ('${PROFDATA_BIN}') missing or not executable"
-
-  shopt -s nullglob
-  profraw_files=("${PGO_RAW_DIR}"/*.profraw)
-  shopt -u nullglob
-  (( ${#profraw_files[@]} > 0 )) || die "no .profraw files generated in ${PGO_RAW_DIR}"
-
-  log "Merging ${#profraw_files[@]} raw profile(s) -> ${PROFDATA_FILE}"
-  "${PROFDATA_BIN}" merge -output="${PROFDATA_FILE}" "${profraw_files[@]}"
+  pal_merge_pgo_profiles "${BUILD_DIR}" "${PGO_RAW_DIR}" "${PROFDATA_FILE}"
 
   log "Stage 2/2: Building PGO-optimized libx86emu.a & binaries (-fprofile-use)"
   PAL_STATIC_PREFIX="${PREFIX}" PAL_STATIC_JOBS="${JOBS}" \
@@ -350,76 +298,10 @@ else
 fi
 
 if (( use_bolt )); then
-  CLANG_CXX="$(cache_var CMAKE_CXX_COMPILER)"
-  bolt_env="$("${SCRIPT_DIR}/ensure_bolt.sh" --clang "${CLANG_CXX}")"
-  eval "${bolt_env}"
-
-  rm -rf "${BOLT_WORK}"
-  mkdir -p "${BOLT_WORK}"
-  cp -p "${BUILD_DIR}/pal-linux" "${BOLT_WORK}/pal-linux.prebolt"
-
-  log "BOLT Stage 1/2: Instrumenting static pal-linux -> ${BOLT_WORK}/pal-linux.inst"
-  "${BOLT_BIN}" "${BOLT_WORK}/pal-linux.prebolt" \
-    -o "${BOLT_WORK}/pal-linux.inst" \
-    --instrument \
-    --runtime-instrumentation-lib="${BOLT_RT_INSTR_LIB}" \
-    --instrumentation-file="${BOLT_WORK}/pal_trace.fdata" \
-    --instrumentation-file-append-pid
-
-  "${SCRIPT_DIR}/run_pgo_training.sh" \
-    --mode bolt \
-    --pal-bin "${BOLT_WORK}/pal-linux.inst" \
-    "${train_args[@]}"
-
-  shopt -s nullglob
-  fdata_files=("${BOLT_WORK}"/pal_trace*.fdata)
-  shopt -u nullglob
-  (( ${#fdata_files[@]} > 0 )) || die "no BOLT .fdata traces generated in ${BOLT_WORK}"
-
-  log "Merging ${#fdata_files[@]} BOLT trace(s) -> ${BOLT_WORK}/pal.fdata"
-  "${MERGE_FDATA_BIN}" -o "${BOLT_WORK}/pal.fdata" "${fdata_files[@]}"
-  rm -f "${BOLT_WORK}/pal-linux.inst" "${BOLT_WORK}"/pal_trace*.fdata
-
-  log "BOLT Stage 2/2: Optimizing static pal-linux (ext-tsp + cdsort + split-functions)"
-  (
-    cd "${BOLT_WORK}" &&
-    "${BOLT_BIN}" ./pal-linux.prebolt \
-      -o ./pal-linux.bolt \
-      -data=./pal.fdata \
-      -reorder-blocks=ext-tsp \
-      -reorder-functions=cdsort \
-      -split-functions \
-      -split-all-cold \
-      -split-eh \
-      -icf=1 \
-      -use-old-text \
-      -no-huge-pages \
-      -dyno-stats
-  ) 2>&1 | tee "${BOLT_WORK}/bolt.log"
-
-  cp -p "${BOLT_WORK}/pal-linux.bolt" "${BUILD_DIR}/pal-linux.bolt.tmp"
-  mv -f "${BUILD_DIR}/pal-linux.bolt.tmp" "${BUILD_DIR}/pal-linux"
+  pal_run_bolt_pipeline "${SCRIPT_DIR}" "${BUILD_DIR}" "${BOLT_WORK}" "static pal-linux" "${train_args[@]}"
 fi
 
-find_elf_strip_tool() {
-  if [[ -n "${LLVM_STRIP_BIN:-}" && -x "${LLVM_STRIP_BIN}" ]]; then
-    echo "${LLVM_STRIP_BIN}"
-    return 0
-  fi
-  for sfx in "" -23 -22 -21 -20 -19 -18 -17 -16 -15; do
-    if command -v "llvm-strip${sfx}" >/dev/null 2>&1; then
-      command -v "llvm-strip${sfx}"
-      return 0
-    fi
-  done
-  if command -v strip >/dev/null 2>&1; then
-    command -v strip
-    return 0
-  fi
-  return 1
-}
-
-STRIP_ELF_BIN="$(find_elf_strip_tool)" || die "neither llvm-strip nor strip found in PATH"
+STRIP_ELF_BIN="$(pal_find_strip_tool elf)" || die "neither llvm-strip nor strip found in PATH"
 "${STRIP_ELF_BIN}" --strip-unneeded \
   --remove-section=.note.bolt_info \
   --remove-section=.comment \
@@ -442,16 +324,7 @@ if (( use_clang )); then
 fi
 
 LICENSES_OUT="${BUILD_DIR}/THIRD_PARTY_LICENSES.txt"
-{
-  cat "${ROOT_DIR}/THIRD_PARTY_NOTICES.md"
-  shopt -s nullglob
-  for lic in "${PREFIX}"/share/licenses/*/*; do
-    [[ -f "${lic}" ]] || continue
-    printf '\n\n===== %s =====\n\n' "$(basename "$(dirname "${lic}")")"
-    cat "${lic}"
-  done
-  shopt -u nullglob
-} > "${LICENSES_OUT}"
+pal_generate_third_party_licenses "${ROOT_DIR}" "${PREFIX}" "${LICENSES_OUT}"
 
 if (( run_tests )); then
   ctest --test-dir "${BUILD_DIR}" --output-on-failure

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
+#include <memory>
 
 namespace pal {
 
@@ -32,46 +32,37 @@ struct FrameProfileRow {
   std::uint64_t dirty_px = 0;
 };
 
-// Per-frame timing TSV writer. Callers guard all timing work behind
-// enabled(), so a disabled profiler costs one branch per stage.
+// Per-frame timing TSV writer backed by a 64 KiB buffered C FILE*.
+// Callers guard all timing work behind enabled(), so a disabled profiler
+// costs one branch per stage and zero heap memory.
 class FrameProfiler {
  public:
   using Clock = std::chrono::steady_clock;
 
-  static double ms_between(Clock::time_point a, Clock::time_point b) {
+  FrameProfiler() = default;
+  ~FrameProfiler();
+
+  FrameProfiler(const FrameProfiler&) = delete;
+  FrameProfiler& operator=(const FrameProfiler&) = delete;
+
+  static double ms_between(Clock::time_point a, Clock::time_point b) noexcept {
     return std::chrono::duration<double, std::milli>(b - a).count();
   }
 
   // Opens `path` for writing and emits the header row.
-  bool open(const std::filesystem::path& path) {
-    out_.open(path, std::ios::binary | std::ios::trunc);
-    if (!out_) {
-      return false;
-    }
-    out_ << "frame\tguest_instrs\trun_frame_ms\tbudget_capped\tyield_reason\t"
-            "upscale_ms\tcomposite_ms\tupload_ms\tpresent_ms\tdirty_tiles\t"
-            "dirty_px\n";
-    return static_cast<bool>(out_);
-  }
+  bool open(const std::filesystem::path& path);
 
-  bool enabled() const { return out_.is_open(); }
+  bool enabled() const noexcept { return fp_ != nullptr; }
 
-  void write(const FrameProfileRow& r) {
-    char line[256];
-    std::snprintf(line, sizeof(line),
-                  "%llu\t%llu\t%.3f\t%d\t%s\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%llu\n",
-                  static_cast<unsigned long long>(r.frame),
-                  static_cast<unsigned long long>(r.guest_instrs),
-                  r.run_frame_ms, r.budget_capped ? 1 : 0, r.yield_reason,
-                  r.upscale_ms, r.composite_ms, r.upload_ms, r.present_ms,
-                  r.dirty_tiles, static_cast<unsigned long long>(r.dirty_px));
-    out_ << line;
-  }
+  void write(const FrameProfileRow& r);
 
-  void flush() { out_.flush(); }
+  void flush();
+
+  void close() noexcept;
 
  private:
-  std::ofstream out_;
+  std::unique_ptr<char[]> buf_;
+  std::FILE* fp_ = nullptr;
 };
 
 }  // namespace pal

@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-#include "upscaler.h"
+#include "upscale_types.h"
 
 namespace pal {
 

@@ -87,18 +87,26 @@ class GlyphLayer4x {
     std::uint16_t seg = 0xA000u;
     // 1x logical metadata (320x200)
     std::array<LogicalCell, VgaMode13Video::kVisibleBytes> cells{};
-    // 4x subpixel coverage (1280x800): low byte = fg_alpha, high byte = shadow_alpha
+    // 4x subpixel coverage (1280x800, lazily allocated):
+    // low byte = fg_alpha, high byte = shadow_alpha.
     std::vector<std::uint16_t> cov;
     std::array<std::uint8_t, kTileCount> active_tiles{};
     std::array<std::uint8_t, kTileCount> dirty_tiles{};
     int active_tile_count = 0;
+    bool has_dirty = false;
 
-    Canvas();
+    Canvas() = default;
+    void ensure_cov();
+    void clear_tile(int tx, int ty) noexcept;
     void clear();
   };
 
+  void stamp_padded_4x(int x, int y, int bw, int bh,
+                       const std::uint8_t* pad1, std::uint8_t fg_color,
+                       bool with_shadow, std::uint8_t style_mode,
+                       std::uint16_t dst_seg, VgaMode13Video& video);
   void stamp_bitmap_4x(Canvas& dst, int x, int y, int bw, int bh,
-                       const std::uint8_t* bits_1x, std::uint8_t fg_color,
+                       const std::uint8_t* pad1, std::uint8_t fg_color,
                        bool with_shadow, std::uint8_t style_mode,
                        VgaMode13Video* mark_video = nullptr);
   void clear_logical_cell(Canvas& dst, int lx, int ly) noexcept;
@@ -114,6 +122,9 @@ class GlyphLayer4x {
   std::array<std::uint64_t, kTileCount> latched_tile_gen_{};
   std::uint64_t latched_gen_ = 0u;
   std::uint32_t last_palette_gen_ = 0u;
+  const VgaMode13Video* last_video_ = nullptr;
+  std::uint64_t last_vram_gen_ = 0u;
+  std::array<std::uint64_t, kTileCount> last_vram_tile_gen_{};
   int latched_active_count_ = 0;
 };
 

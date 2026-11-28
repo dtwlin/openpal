@@ -11,67 +11,16 @@ std::uint64_t GpuFrameMailbox::changed_tile_rects(
     const std::array<std::uint64_t, kTileCount>& tile_gen,
     std::uint64_t since_gen, int tiles_x, int tiles_y, int tile_px, int w,
     int h, int halo_px, std::vector<UpscaleDirtyRect>& out) {
+  if (halo_px <= 0) {
+    return merge_changed_tile_rects_no_halo(tile_gen, since_gen, tiles_x,
+                                            tiles_y, tile_px, w, h, out);
+  }
   out.clear();
   if (w <= 0 || h <= 0 || tile_px <= 0 || tiles_x <= 0 || tiles_y <= 0) {
     return 0;
   }
   const int tx_lim = std::min(kTilesX, tiles_x);
   const int ty_lim = std::min(kTilesY, tiles_y);
-
-  if (halo_px <= 0) {
-    std::array<std::size_t, kTilesX> above{};
-    std::array<std::size_t, kTilesX> current{};
-    std::size_t n_above = 0;
-    std::uint64_t covered = 0;
-    for (int ty = 0; ty < ty_lim; ++ty) {
-      const std::uint64_t* row = tile_gen.data() + ty * kTilesX;
-      const int y0 = ty * tile_px;
-      const int y1 = std::min(h, y0 + tile_px);
-      if (y0 >= y1) {
-        break;
-      }
-      std::size_t n_current = 0;
-      std::size_t ai = 0;
-      int tx = 0;
-      while (tx < tx_lim) {
-        if (row[tx] <= since_gen) {
-          ++tx;
-          continue;
-        }
-        const int tx0 = tx;
-        while (tx < tx_lim && row[tx] > since_gen) {
-          ++tx;
-        }
-        const int x0 = tx0 * tile_px;
-        const int x1 = std::min(w, tx * tile_px);
-        if (x0 >= x1) {
-          continue;
-        }
-        while (ai < n_above && out[above[ai]].x < x0) {
-          ++ai;
-        }
-        if (ai < n_above && out[above[ai]].x == x0 &&
-            out[above[ai]].w == x1 - x0 &&
-            out[above[ai]].y + out[above[ai]].h == y0) {
-          out[above[ai]].h += y1 - y0;
-          current[n_current++] = above[ai++];
-        } else {
-          current[n_current++] = out.size();
-          out.push_back(UpscaleDirtyRect{.has_changes = true,
-                                         .resized = false,
-                                         .x = x0,
-                                         .y = y0,
-                                         .w = x1 - x0,
-                                         .h = y1 - y0});
-        }
-        covered += static_cast<std::uint64_t>(x1 - x0) *
-                   static_cast<std::uint64_t>(y1 - y0);
-      }
-      above = current;
-      n_above = n_current;
-    }
-    return covered;
-  }
 
   thread_local std::vector<UpscaleDirtyRect> raw;
   raw.clear();
@@ -136,11 +85,17 @@ void GpuFrameMailbox::copy_vram_tiles(Slot& slot, const std::uint8_t* src_vram) 
       }
       const int x0 = tx0 * kTileSize;
       const int x1 = std::min(slot.src_w, tx * kTileSize);
-      const auto n = static_cast<std::size_t>(x1 - x0);
-      for (int y = y0; y < y1; ++y) {
-        const std::size_t off =
-            static_cast<std::size_t>(y) * kStride + static_cast<std::size_t>(x0);
-        std::memcpy(dst + off, src_vram + off, n);
+      if (x0 == 0 && x1 == kStride) {
+        const std::size_t off = static_cast<std::size_t>(y0) * kStride;
+        std::memcpy(dst + off, src_vram + off,
+                    static_cast<std::size_t>(y1 - y0) * kStride);
+      } else {
+        const auto n = static_cast<std::size_t>(x1 - x0);
+        for (int y = y0; y < y1; ++y) {
+          const std::size_t off = static_cast<std::size_t>(y) * kStride +
+                                  static_cast<std::size_t>(x0);
+          std::memcpy(dst + off, src_vram + off, n);
+        }
       }
     }
   }
@@ -151,6 +106,28 @@ void GpuFrameMailbox::copy_text_tiles(Slot& slot,
   if (src_text == nullptr) {
     return;
   }
+  int first_dirty_ty = kTilesY;
+  int last_dirty_ty = -1;
+  int dirty_tiles = 0;
+  for (int ty = 0; ty < kTilesY; ++ty) {
+    const std::uint64_t* master = master_text_tile_gen_.data() + ty * kTilesX;
+    const std::uint64_t* have = slot.text_tile_gen.data() + ty * kTilesX;
+    int row_dirty = 0;
+    for (int tx = 0; tx < kTilesX; ++tx) {
+      if (master[tx] > have[tx]) {
+        ++row_dirty;
+      }
+    }
+    if (row_dirty > 0) {
+      if (ty < first_dirty_ty) first_dirty_ty = ty;
+      last_dirty_ty = ty;
+      dirty_tiles += row_dirty;
+    }
+  }
+  if (dirty_tiles == 0) {
+    return;
+  }
+
   constexpr int kTextBlock = kTileSize * kTextScale;  // 64
   std::uint32_t* const dst = slot.text_4x_argb.data();
   auto copy_rows = [&](int ty_begin, int ty_end) {
@@ -170,21 +147,36 @@ void GpuFrameMailbox::copy_text_tiles(Slot& slot,
           ++tx;
         }
         const auto hx0 = static_cast<std::size_t>(tx0 * kTextBlock);
-        const auto hn =
-            static_cast<std::size_t>(std::min(kTextCanvasW, tx * kTextBlock)) -
-            hx0;
-        for (int hy = hy0; hy < hy1; ++hy) {
+        const auto hx1 =
+            static_cast<std::size_t>(std::min(kTextCanvasW, tx * kTextBlock));
+        if (hx0 == 0u && hx1 == static_cast<std::size_t>(kTextCanvasW)) {
           const std::size_t off =
-              static_cast<std::size_t>(hy) * kTextCanvasW + hx0;
-          std::memcpy(dst + off, src_text + off, hn * sizeof(std::uint32_t));
+              static_cast<std::size_t>(hy0) * kTextCanvasW;
+          std::memcpy(dst + off, src_text + off,
+                      static_cast<std::size_t>(hy1 - hy0) * kTextCanvasW *
+                          sizeof(std::uint32_t));
+        } else {
+          const std::size_t hn = hx1 - hx0;
+          for (int hy = hy0; hy < hy1; ++hy) {
+            const std::size_t off =
+                static_cast<std::size_t>(hy) * kTextCanvasW + hx0;
+            std::memcpy(dst + off, src_text + off, hn * sizeof(std::uint32_t));
+          }
         }
       }
     }
   };
-  if (pool_ != nullptr) {
-    pool_->parallel_for(0, kTilesY, 1, copy_rows);
+
+  // Each 4x text tile is 64x64x4 = 16 KB; parallelize only when >= 256 KB.
+  constexpr int kMinParallelTiles = 16;
+  const int dirty_rows = last_dirty_ty - first_dirty_ty + 1;
+  if (pool_ != nullptr && pool_->size() > 1u &&
+      dirty_tiles >= kMinParallelTiles && dirty_rows > 1) {
+    const int workers = static_cast<int>(pool_->size());
+    const int grain = std::max(1, (dirty_rows + workers - 1) / workers);
+    pool_->parallel_for(first_dirty_ty, last_dirty_ty + 1, grain, copy_rows);
   } else {
-    copy_rows(0, kTilesY);
+    copy_rows(first_dirty_ty, last_dirty_ty + 1);
   }
 }
 
@@ -281,7 +273,7 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
     }
   }
 
-  Slot& slot = slots_[write_];
+  Slot& slot = tb_.write_slot();
   if (slot.src_w != video.src_w || slot.src_h != video.src_h) {
     slot.src_w = video.src_w;
     slot.src_h = video.src_h;
@@ -295,7 +287,9 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
   copy_vram_tiles(slot, video.vram);
   slot.vram_tile_gen = master_vram_tile_gen_;
 
-  slot.palette_argb = *video.palette_argb;
+  if (slot.palette_gen < master_palette_gen_) {
+    slot.palette_argb = *video.palette_argb;
+  }
   slot.palette_gen = master_palette_gen_;
 
   if (video.glyph_tiles != nullptr && slot.glyph_gen < master_glyph_gen_) {
@@ -307,8 +301,18 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
   if (text.active) {
     constexpr std::size_t kTextPx =
         static_cast<std::size_t>(kTextCanvasW) * kTextCanvasH;
-    if (slot.text_4x_argb.size() != kTextPx || slot.text_epoch != text_epoch_) {
-      slot.text_4x_argb.assign(kTextPx, 0u);
+    if (slot.text_4x_argb.size() != kTextPx) {
+      if (text.text_4x_argb != nullptr) {
+        slot.text_4x_argb.resize(kTextPx);
+      } else {
+        slot.text_4x_argb.assign(kTextPx, 0u);
+      }
+      slot.text_tile_gen.fill(0u);
+      slot.text_epoch = text_epoch_;
+    } else if (slot.text_epoch != text_epoch_) {
+      if (text.text_4x_argb == nullptr) {
+        std::fill(slot.text_4x_argb.begin(), slot.text_4x_argb.end(), 0u);
+      }
       slot.text_tile_gen.fill(0u);
       slot.text_epoch = text_epoch_;
     }
@@ -322,42 +326,20 @@ void GpuFrameMailbox::publish(const GpuVideoInput& video,
   slot.status = status;
   slot.profile = profile;
 
-  write_ = state_.exchange(write_ | kFresh, std::memory_order_acq_rel) &
-           kIndexMask;
-  {
-    std::lock_guard<std::mutex> lock(wait_mu_);
-  }
-  wait_cv_.notify_one();
+  tb_.commit_write();
 }
 
-const GpuFrameMailbox::Slot* GpuFrameMailbox::acquire() {
-  if ((state_.load(std::memory_order_acquire) & kFresh) == 0u) {
-    return nullptr;
-  }
-  read_ = state_.exchange(read_, std::memory_order_acq_rel) & kIndexMask;
-  return &slots_[read_];
-}
+const GpuFrameMailbox::Slot* GpuFrameMailbox::acquire() { return tb_.acquire(); }
 
 const GpuFrameMailbox::Slot* GpuFrameMailbox::current_acquired() const noexcept {
-  return (slots_[read_].gen > 0u) ? &slots_[read_] : nullptr;
+  return tb_.current_acquired();
 }
 
 bool GpuFrameMailbox::wait_for_fresh_until(
     std::chrono::steady_clock::time_point deadline) {
-  std::unique_lock<std::mutex> lock(wait_mu_);
-  wait_cv_.wait_until(lock, deadline, [this] {
-    return wake_ || (state_.load(std::memory_order_acquire) & kFresh) != 0u;
-  });
-  wake_ = false;
-  return (state_.load(std::memory_order_acquire) & kFresh) != 0u;
+  return tb_.wait_for_fresh_until(deadline);
 }
 
-void GpuFrameMailbox::notify_waiters() {
-  {
-    std::lock_guard<std::mutex> lock(wait_mu_);
-    wake_ = true;
-  }
-  wait_cv_.notify_one();
-}
+void GpuFrameMailbox::notify_waiters() { tb_.notify_waiters(); }
 
 }  // namespace pal

@@ -1,39 +1,21 @@
 #pragma once
 
 #include <array>
-#include <condition_variable>
 #include <cstdint>
-#include <exception>
-#include <mutex>
+#include <memory>
 #include <span>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 #include "glyph_layer.h"
+#include "upscale_types.h"
 #include "util/function_ref.h"
+#include "util/simd_blend.h"
 #include "video.h"
 
 namespace pal {
 
 class ThreadPool;
-
-enum class UpscaleMode : int {
-  Nearest = 0,  // 320x200 (1x)
-  Sharp2x = 1,  // 640x400 (2x integer + GPU linear downsample = Sharp-Bilinear)
-  Scale2x = 2,  // 640x400 (2x EPX)
-  Xbr2x = 3,    // 640x400 (2x dither/glyph-guarded xBR)
-  Xbr4x = 4,    // 1280x800 (4x dither/glyph-guarded xBR + native 4x Big5 text)
-};
-
-struct UpscaleDirtyRect {
-  bool has_changes = false;
-  bool resized = false;
-  int x = 0;
-  int y = 0;
-  int w = 0;
-  int h = 0;
-};
 
 enum class UpscaleDirtyPolicy : std::uint8_t {
   BoundingBox = 0,
@@ -73,7 +55,7 @@ class PixelUpscaler {
 
   // Upscales only the dirty tile region (+2px halo) from video's latched
   // 320x200 256-color frame into canvas_, and composites `glyph_layer` (if
-  // active) via AVX2 simd_blend over the exact re-rendered rects.
+  // active) via AVX2 simd_blend in-pass over the exact re-rendered spans.
   UpscaleDirtyRect upscale_from_video(
       VgaMode13Video& video, const GlyphLayer4x* glyph_layer = nullptr,
       bool force_full = false);
@@ -104,24 +86,31 @@ class PixelUpscaler {
     int y0 = 0;
     int y1 = 0;
   };
+  struct TextCompositeCtx {
+    const std::uint32_t* text_4x_argb = nullptr;
+    const std::uint8_t* active_tiles = nullptr;
+    simd::SimdLevel simd_level = simd::SimdLevel::Scalar;
+  };
   static constexpr std::size_t kMaxSpans =
       static_cast<std::size_t>(VgaMode13Video::kTilesY) *
       ((VgaMode13Video::kTilesX + 1) / 2);
 
-  void start_workers();
-  void shutdown_workers() noexcept;
-  void dispatch_rows(int sy0, int sy1, FunctionRef<void(int, int)> row_fn);
+  void ensure_dist_lut(const std::array<std::uint32_t, 256>& pal);
+  void dispatch_rows(int sy0, int sy1, int est_src_px, bool has_text,
+                     FunctionRef<void(int, int)> row_fn);
   void render_span_rows(
       int sy0, int sy1, const std::uint8_t* src,
       const std::array<std::uint32_t, 256>& pal,
-      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles);
+      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+      const TextCompositeCtx& text_ctx);
   void set_single_dirty_rect(const UpscaleDirtyRect& rect);
-  void composite_text_rect(const std::uint32_t* text_4x_argb,
-                           const UpscaleDirtyRect& r);
-  void render_rows(
+  void composite_text_band(int sy0, int sy1, int sx0, int sx1,
+                           const TextCompositeCtx& text_ctx);
+  void render_rows_and_composite(
       int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
       const std::array<std::uint32_t, 256>& pal,
-      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles);
+      const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
+      const TextCompositeCtx& text_ctx);
   void render_rows_nearest(int sy0, int sy1, int sx0, int sx1,
                            const std::uint8_t* src,
                            const std::array<std::uint32_t, 256>& pal);
@@ -132,11 +121,12 @@ class PixelUpscaler {
       int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
       const std::array<std::uint32_t, 256>& pal,
       const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles);
+  template <bool kIs4x>
   void render_rows_xbr(
       int sy0, int sy1, int sx0, int sx1, const std::uint8_t* src,
       const std::array<std::uint32_t, 256>& pal,
       const std::array<std::uint8_t, VgaMode13Video::kTileCount>* glyph_tiles,
-      bool is_4x);
+      simd::SimdLevel simd_level);
 
   UpscaleMode mode_ = UpscaleMode::Xbr4x;
   bool mode_dirty_ = true;
@@ -147,6 +137,11 @@ class PixelUpscaler {
   int out_h_ = VgaMode13Video::kHeight * 4;
   std::vector<std::uint32_t> canvas_;
 
+  // Lazily allocated 256x256 palette color-distance LUT for Xbr2x/Xbr4x.
+  std::vector<int> dist_lut_;
+  std::array<std::uint32_t, 256> dist_lut_pal_{};
+  bool dist_lut_valid_ = false;
+
   UpscaleDirtyPolicy dirty_policy_ = UpscaleDirtyPolicy::BoundingBox;
   std::array<UpscaleDirtyRect, kMaxSpans> dirty_rects_{};
   std::size_t dirty_rect_count_ = 0;
@@ -155,19 +150,8 @@ class PixelUpscaler {
   std::array<int, VgaMode13Video::kTilesY + 1> span_row_begin_{};
 
   ThreadPool* pool_ = nullptr;
-
+  std::unique_ptr<ThreadPool> owned_pool_;
   int num_threads_ = 4;
-  std::mutex pool_mu_;
-  std::condition_variable cv_start_;
-  std::condition_variable cv_done_;
-  bool stop_pool_ = false;
-  std::uint64_t job_epoch_ = 0;
-  int active_workers_ = 0;
-  int job_sy0_ = 0;
-  int job_sy1_ = 0;
-  const FunctionRef<void(int, int)>* job_fn_ = nullptr;
-  std::exception_ptr job_exception_;
-  std::vector<std::thread> workers_;
 };
 
 }  // namespace pal

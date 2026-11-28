@@ -11,6 +11,8 @@ set -euo pipefail
 #   4. Zero non-inbox DLL imports.
 #   5. When --verify-lto is passed: 100% LLVM bitcode in objects and archives.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 EXPECT_GUI=()
 EXPECT_CUI=()
 EXPECT_MANIFEST=()
@@ -101,7 +103,8 @@ if (( ${#PE_FILES[@]} == 0 )); then
   exit 2
 fi
 
-python3 - "${VERIFY_LTO}" "${BUILD_DIR}" "${STATIC_PREFIX}" \
+PYTHONPATH="${SCRIPT_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" \
+python3 -B - "${VERIFY_LTO}" "${BUILD_DIR}" "${STATIC_PREFIX}" \
   "$(printf '%s\n' "${EXPECT_GUI[@]:-}")" \
   "$(printf '%s\n' "${EXPECT_CUI[@]:-}")" \
   "$(printf '%s\n' "${EXPECT_MANIFEST[@]:-}")" \
@@ -112,6 +115,14 @@ import shutil
 import struct
 import subprocess
 import sys
+
+from verify_common import (
+    is_bitcode_bytes,
+    parse_ar,
+    scan_binary_leaks,
+    verify_cmake_bitcode_objects,
+    verify_internal_bitcode_archives,
+)
 
 ALLOWED_DLLS = {
     "advapi32.dll",
@@ -134,10 +145,6 @@ ALLOWED_DLLS = {
     "ws2_32.dll",
 }
 
-BC_RAW_MAGIC = b"BC\xc0\xde"
-BC_WRAP_MAGIC = b"\xde\xc0\x17\x0b"
-AR_MAGIC = b"!<arch>\n"
-
 
 def is_allowed_dll(name: str) -> bool:
     low = name.lower()
@@ -148,59 +155,12 @@ def is_allowed_dll(name: str) -> bool:
     return False
 
 
-def is_bitcode_bytes(buf: bytes) -> bool:
-    return buf[:4] in (BC_RAW_MAGIC, BC_WRAP_MAGIC)
-
-
 def find_llvm_readobj():
     for sfx in ("", "-23", "-22", "-21", "-20", "-19", "-18", "-17", "-16", "-15"):
         cand = shutil.which(f"llvm-readobj{sfx}")
         if cand:
             return cand
     return None
-
-
-def parse_ar(path: str):
-    data = open(path, "rb").read()
-    if not data.startswith(AR_MAGIC):
-        raise ValueError(f"{path}: not a valid ar archive")
-    pos = len(AR_MAGIC)
-    ext_names = b""
-    members = []
-    while pos + 60 <= len(data):
-        hdr = data[pos : pos + 60]
-        if hdr[58:60] != b"`\n":
-            raise ValueError(f"{path}: malformed ar member header at offset {pos}")
-        raw_name = hdr[0:16].decode("latin1")
-        size = int(hdr[48:58].decode("ascii").strip() or "0")
-        body_start = pos + 60
-        body_end = body_start + size
-        if body_end > len(data):
-            raise ValueError(f"{path}: truncated ar member at offset {pos}")
-        payload = data[body_start:body_end]
-        pos = body_end + (size & 1)
-
-        trimmed = raw_name.rstrip(" ")
-        if trimmed == "//":
-            ext_names = payload
-            continue
-        if trimmed in ("/", "/SYM64/") or trimmed.startswith("__.SYMDEF"):
-            members.append(("<symtab>", payload))
-            continue
-        if trimmed.startswith("#1/"):
-            nlen = int(trimmed[3:])
-            name = payload[:nlen].rstrip(b"\x00").decode("latin1")
-            payload = payload[nlen:]
-        elif trimmed.startswith("/") and trimmed[1:].isdigit() and ext_names:
-            off = int(trimmed[1:])
-            end = ext_names.find(b"/\n", off)
-            if end == -1:
-                end = ext_names.find(b"\n", off)
-            name = ext_names[off:end].decode("latin1") if end != -1 else trimmed
-        else:
-            name = trimmed.rstrip("/")
-        members.append((name, payload))
-    return members
 
 
 def rva_to_offset(rva: int, sections) -> int:
@@ -273,45 +233,13 @@ pe_files = sys.argv[7:]
 readobj_bin = find_llvm_readobj()
 errors = []
 
-FORBIDDEN_TOKENS = [
-    "/tmp/tmp.",
-    bytes([47, 103, 111, 111, 103, 108, 101, 47]).decode("ascii"),
-    bytes([103, 111, 111, 103, 108, 101, 114, 115]).decode("ascii"),
-    bytes([47, 117, 115, 114, 47, 108, 111, 99, 97, 108, 47, 103, 111, 111, 103, 108, 101]).decode("ascii"),
-]
-env_user = os.environ.get("USER", "").strip()
-USER_PATH_RE = None
-if len(env_user) >= 4 and env_user.lower() not in {"root", "user", "runner", "ubuntu", "debian", "admin", "builder", "test"}:
-    USER_PATH_RE = re.compile(rf"(?:/|\\){re.escape(env_user)}(?:/|\\)")
-
-USER_HOME_RE = re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+")
-WIN_HOME_RE = re.compile(r"[A-Za-z]:\\+Users\\+", re.IGNORECASE)
-ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{6,}")
-UTF16LE_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){6,}")
-
-
-def scan_binary_leaks(data: bytes):
-    leaks = []
-    for raw in ASCII_RUN_RE.findall(data):
-        s = raw.decode("ascii", errors="ignore")
-        if USER_HOME_RE.search(s) or WIN_HOME_RE.search(s) or (USER_PATH_RE and USER_PATH_RE.search(s)) or any(t in s for t in FORBIDDEN_TOKENS):
-            leaks.append(s[:120])
-            if len(leaks) >= 5:
-                return leaks
-    for raw in UTF16LE_RUN_RE.findall(data):
-        s = raw.decode("utf-16le", errors="ignore")
-        if USER_HOME_RE.search(s) or WIN_HOME_RE.search(s) or (USER_PATH_RE and USER_PATH_RE.search(s)) or any(t in s for t in FORBIDDEN_TOKENS):
-            leaks.append(s[:120])
-            if len(leaks) >= 5:
-                return leaks
-    return leaks
-
 for path in pe_files:
     abs_path = os.path.abspath(path)
     if not os.path.isfile(path):
         errors.append(f"{path}: file does not exist")
         continue
-    data = open(path, "rb").read()
+    with open(path, "rb") as rf:
+        data = rf.read()
     if len(data) < 0x40 or data[:2] != b"MZ":
         errors.append(f"{path}: missing MZ DOS header")
         continue
@@ -458,58 +386,18 @@ if verify_lto:
     if not build_dir:
         errors.append("--verify-lto requires --build-dir")
     else:
-        target_dirs = [
-            "pal_opl.dir",
-            "pal_core.dir",
-            "pal-linux.dir",
-            "pal_tests.dir",
-        ]
-        obj_files = []
-        skipped_res = 0
-        cmake_files_dir = os.path.join(build_dir, "CMakeFiles")
-        for td in target_dirs:
-            root = os.path.join(cmake_files_dir, td)
-            if not os.path.isdir(root):
-                continue
-            for dpath, _, fnames in os.walk(root):
-                for fn in sorted(fnames):
-                    if fn.endswith(".res"):
-                        skipped_res += 1
-                        continue
-                    if fn.endswith(".obj") or fn.endswith(".o"):
-                        obj_files.append(os.path.join(dpath, fn))
-
-        if not obj_files:
-            errors.append(f"no .obj/.o files found under {cmake_files_dir}")
-        else:
-            non_bc = []
-            for obj in obj_files:
-                head = open(obj, "rb").read(4)
-                if not is_bitcode_bytes(head):
-                    non_bc.append(f"{os.path.relpath(obj, build_dir)} (magic={head.hex()})")
-            if non_bc:
-                errors.append("non-bitcode object files in Win64 Clang LTO build: " + ", ".join(non_bc))
-            else:
-                print(
-                    f"[win64-verify] LTO objects: {len(obj_files)} .obj/.o verified as LLVM bitcode "
-                    f"(BC 0xc0de; skipped {skipped_res} .res resource object(s))"
-                )
-
-        for lib_name in ("libpal_opl.a", "libpal_core.a"):
-            lib_path = os.path.join(build_dir, lib_name)
-            if not os.path.isfile(lib_path):
-                errors.append(f"missing internal archive: {lib_path}")
-                continue
-            members = parse_ar(lib_path)
-            has_symtab = any(name == "<symtab>" for name, _ in members)
-            objs = [(n, p) for n, p in members if n != "<symtab>"]
-            if not has_symtab:
-                errors.append(f"{lib_name}: missing archive symbol table")
-            bad_members = [n for n, p in objs if not is_bitcode_bytes(p[:4])]
-            if bad_members:
-                errors.append(f"{lib_name}: non-bitcode members: {', '.join(bad_members)}")
-            else:
-                print(f"[win64-verify] {lib_name}: {len(objs)} bitcode member(s), symtab OK")
+        target_dirs = ("pal_opl.dir", "pal_core.dir", "pal-linux.dir", "pal_tests.dir")
+        errors.extend(
+            verify_cmake_bitcode_objects(
+                build_dir,
+                target_dirs,
+                (".obj", ".o"),
+                skip_exts=(".res",),
+                log_prefix="[win64-verify] LTO objects:",
+                err_label="Win64 Clang LTO build",
+            )
+        )
+        errors.extend(verify_internal_bitcode_archives(build_dir, log_prefix="[win64-verify]"))
 
     if static_prefix:
         lib_dir = os.path.join(static_prefix, "lib")

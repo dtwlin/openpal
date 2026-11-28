@@ -4,10 +4,42 @@
 #include <iostream>
 #include <utility>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
 namespace pal {
 namespace {
 
 constexpr unsigned kMaxThreads = 64u;
+
+#if defined(__SANITIZE_THREAD__)
+constexpr int kWorkerSpinIters = 16;
+constexpr int kCallerSpinIters = 16;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+constexpr int kWorkerSpinIters = 16;
+constexpr int kCallerSpinIters = 16;
+#else
+constexpr int kWorkerSpinIters = 512;
+constexpr int kCallerSpinIters = 128;
+#endif
+#else
+constexpr int kWorkerSpinIters = 512;
+constexpr int kCallerSpinIters = 128;
+#endif
+
+inline void cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+    defined(_M_IX86)
+  _mm_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
+}
 
 // Set while a thread executes pool work: always on workers, and on a
 // `parallel_for` caller while it participates in its own batch.
@@ -44,6 +76,7 @@ ThreadPool::ThreadPool(unsigned threads) {
     {
       std::lock_guard<std::mutex> lk(mu_);
       stop_ = true;
+      stop_flag_.store(true, std::memory_order_release);
     }
     cv_work_.notify_all();
     for (auto& th : workers_) {
@@ -60,7 +93,9 @@ ThreadPool::~ThreadPool() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     stop_ = true;
+    stop_flag_.store(true, std::memory_order_release);
     dropped.swap(jobs_);
+    has_jobs_.store(false, std::memory_order_release);
   }
   dropped.clear();
   cv_work_.notify_all();
@@ -71,19 +106,20 @@ ThreadPool::~ThreadPool() {
   }
 }
 
-void ThreadPool::run_chunks(Batch& batch) {
+void ThreadPool::run_chunks(const FunctionRef<void(int, int)>& fn, int end,
+                            int grain) {
   while (true) {
-    const int b = batch.next.fetch_add(batch.grain, std::memory_order_relaxed);
-    if (b >= batch.end) {
+    const int b = batch_next_.fetch_add(grain, std::memory_order_relaxed);
+    if (b >= end) {
       return;
     }
-    const int e = (batch.end - b > batch.grain) ? b + batch.grain : batch.end;
+    const int e = (end - b > grain) ? b + grain : end;
     try {
-      batch.fn(b, e);
+      fn(b, e);
     } catch (...) {
       std::lock_guard<std::mutex> lk(mu_);
-      if (!batch.error) {
-        batch.error = std::current_exception();
+      if (!batch_.error) {
+        batch_.error = std::current_exception();
       }
     }
   }
@@ -92,30 +128,53 @@ void ThreadPool::run_chunks(Batch& batch) {
 void ThreadPool::worker_loop() {
   tls_in_pool_work = true;
   std::uint64_t seen_epoch = 0;
-  std::unique_lock<std::mutex> lk(mu_);
-  while (true) {
-    cv_work_.wait(lk, [&]() {
-      return stop_ || (batch_ != nullptr && batch_epoch_ != seen_epoch) ||
-             (batch_ == nullptr && !jobs_.empty());
-    });
-    if (stop_) {
-      return;
-    }
-    if (batch_ != nullptr) {
-      seen_epoch = batch_epoch_;
-      Batch* batch = batch_;
-      ++workers_in_batch_;
-      lk.unlock();
-      run_chunks(*batch);
-      lk.lock();
-      if (--workers_in_batch_ == 0) {
-        cv_done_.notify_all();
+
+  auto try_join_batch = [&]() -> bool {
+    std::uint64_t s = state_.load(std::memory_order_acquire);
+    while ((s & kOpenBit) != 0u && (s >> kEpochShift) != seen_epoch &&
+           ((s >> kSlotsShift) & kSlotsMask) > 0u) {
+      const std::uint64_t next_s = (s - (1ull << kSlotsShift)) + 1ull;
+      if (state_.compare_exchange_weak(s, next_s, std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+        seen_epoch = (s >> kEpochShift);
+        const FunctionRef<void(int, int)>* fn = batch_.fn;
+        const int end = batch_.end;
+        const int grain = batch_.grain;
+        run_chunks(*fn, end, grain);
+
+        const std::uint64_t prev =
+            state_.fetch_sub(1ull, std::memory_order_acq_rel);
+        if ((prev & kOpenBit) == 0u && (prev & kActiveMask) == 1u) {
+          {
+            std::lock_guard<std::mutex> lk(mu_);
+          }
+          cv_done_.notify_one();
+        }
+        return true;
       }
-      continue;
     }
-    std::function<void()> job = std::move(jobs_.front());
-    jobs_.pop_front();
-    lk.unlock();
+    return false;
+  };
+
+  auto try_run_async_job = [&]() -> bool {
+    if (!has_jobs_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if ((state_.load(std::memory_order_acquire) & kOpenBit) != 0u) {
+      return false;
+    }
+    std::function<void()> job;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (stop_ ||
+          (state_.load(std::memory_order_acquire) & kOpenBit) != 0u ||
+          jobs_.empty()) {
+        return false;
+      }
+      job = std::move(jobs_.front());
+      jobs_.pop_front();
+      has_jobs_.store(!jobs_.empty(), std::memory_order_release);
+    }
     try {
       job();
     } catch (const std::exception& ex) {
@@ -123,8 +182,52 @@ void ThreadPool::worker_loop() {
     } catch (...) {
       std::cerr << "[pal-pool] async job threw a non-standard exception\n";
     }
-    job = nullptr;
-    lk.lock();
+    return true;
+  };
+
+  while (!stop_flag_.load(std::memory_order_acquire)) {
+    if (try_join_batch()) {
+      continue;
+    }
+    if (try_run_async_job()) {
+      continue;
+    }
+
+    // Short bounded spin catches back-to-back intra-frame parallel_for bursts
+    // without kernel futex wake overhead or mutex contention.
+    bool found_work = false;
+    for (int spin = 0; spin < kWorkerSpinIters; ++spin) {
+      if (stop_flag_.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (try_join_batch() || try_run_async_job()) {
+        found_work = true;
+        break;
+      }
+      cpu_relax();
+    }
+    if (found_work) {
+      continue;
+    }
+
+    // Park cleanly with Dekker seq_cst ordering against parallel_for().
+    std::unique_lock<std::mutex> lk(mu_);
+    sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
+    cv_work_.wait(lk, [&]() {
+      if (stop_) {
+        return true;
+      }
+      const std::uint64_t s = state_.load(std::memory_order_seq_cst);
+      if ((s & kOpenBit) != 0u) {
+        return (s >> kEpochShift) != seen_epoch &&
+               ((s >> kSlotsShift) & kSlotsMask) > 0u;
+      }
+      return !jobs_.empty();
+    });
+    sleeping_workers_.fetch_sub(1, std::memory_order_relaxed);
+    if (stop_) {
+      return;
+    }
   }
 }
 
@@ -134,37 +237,80 @@ void ThreadPool::parallel_for(int begin, int end, int grain,
     return;
   }
   grain = std::max(grain, 1);
-  if (end - begin <= grain || workers_.size() <= 1u || tls_in_pool_work) {
+  const int span = end - begin;
+  if (span <= grain || workers_.size() <= 1u || tls_in_pool_work) {
     fn(begin, end);
     return;
   }
 
+  // Exact number of chunks; the calling thread always claims at least one.
+  const int num_chunks = (span - 1) / grain + 1;
+  const unsigned needed_workers = std::min<unsigned>(
+      static_cast<unsigned>(workers_.size()),
+      static_cast<unsigned>(num_chunks - 1));
+
   std::lock_guard<std::mutex> dispatch_lk(dispatch_mutex_);
-  Batch batch{fn, end, grain, {begin}, nullptr};
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    batch_ = &batch;
-    ++batch_epoch_;
+  batch_.fn = &fn;
+  batch_.end = end;
+  batch_.grain = grain;
+  batch_.error = nullptr;
+  batch_next_.store(begin, std::memory_order_relaxed);
+
+  const std::uint64_t next_epoch = ++batch_epoch_;
+  const std::uint64_t open_state =
+      (next_epoch << kEpochShift) | kOpenBit |
+      (static_cast<std::uint64_t>(needed_workers) << kSlotsShift);
+  state_.store(open_state, std::memory_order_seq_cst);
+
+  // Wake only as many sleeping workers as needed (zero locks if spinning!).
+  const int sleeping = sleeping_workers_.load(std::memory_order_seq_cst);
+  if (sleeping > 0) {
+    const unsigned wake =
+        std::min<unsigned>(needed_workers, static_cast<unsigned>(sleeping));
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+    }
+    if (wake >= workers_.size()) {
+      cv_work_.notify_all();
+    } else {
+      for (unsigned i = 0; i < wake; ++i) {
+        cv_work_.notify_one();
+      }
+    }
   }
-  cv_work_.notify_all();
 
   {
     ScopedPoolWork scope;
-    run_chunks(batch);
+    run_chunks(fn, end, grain);
   }
 
-  bool jobs_pending = false;
-  std::exception_ptr error;
-  {
-    // Every chunk has been claimed; unpublish the batch so no new worker
-    // joins, then wait for the workers still running claimed chunks.
-    std::unique_lock<std::mutex> lk(mu_);
-    batch_ = nullptr;
-    cv_done_.wait(lk, [&]() { return workers_in_batch_ == 0; });
-    error = batch.error;
-    jobs_pending = !jobs_.empty();
+  // Unpublish the batch so no additional worker can join; wait for any
+  // workers currently running chunks to finish.
+  const std::uint64_t prev =
+      state_.fetch_and(~kOpenBit, std::memory_order_acq_rel);
+  if ((prev & kActiveMask) != 0u) {
+    for (int spin = 0; spin < kCallerSpinIters; ++spin) {
+      if ((state_.load(std::memory_order_acquire) & kActiveMask) == 0u) {
+        break;
+      }
+      cpu_relax();
+    }
+    if ((state_.load(std::memory_order_acquire) & kActiveMask) != 0u) {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_done_.wait(lk, [&]() {
+        return (state_.load(std::memory_order_acquire) & kActiveMask) == 0u;
+      });
+    }
   }
-  if (jobs_pending) {
+
+  std::exception_ptr error = batch_.error;
+  batch_.fn = nullptr;
+  batch_.error = nullptr;
+
+  if (has_jobs_.load(std::memory_order_acquire)) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+    }
     cv_work_.notify_all();
   }
   if (error) {
@@ -182,6 +328,7 @@ void ThreadPool::enqueue(std::function<void()> job) {
       return;
     }
     jobs_.push_back(std::move(job));
+    has_jobs_.store(true, std::memory_order_release);
   }
   cv_work_.notify_one();
 }

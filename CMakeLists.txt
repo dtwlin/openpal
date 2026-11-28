@@ -227,6 +227,29 @@ if(PAL_ENABLE_COVERAGE)
   set(PAL_COVERAGE_LINK_FLAGS -fprofile-instr-generate)
 endif()
 
+function(pal_apply_first_party_compile_flags target_name)
+  target_compile_options(${target_name} PRIVATE
+    ${PAL_WARNING_FLAGS}
+    ${PAL_ARCH_FLAGS}
+    ${PAL_LTO_COMPILE_FLAGS}
+    ${PAL_PGO_COMPILE_FLAGS}
+    ${PAL_SANITIZER_COMPILE_FLAGS}
+    ${PAL_COVERAGE_COMPILE_FLAGS}
+  )
+endfunction()
+
+function(pal_apply_tsan_env test_name)
+  if(PAL_ENABLE_TSAN)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+      set_tests_properties(${test_name} PROPERTIES ENVIRONMENT_MODIFICATION
+        "TSAN_OPTIONS=path_list_prepend:halt_on_error=1;TSAN_OPTIONS=path_list_append:suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp")
+    else()
+      set_tests_properties(${test_name} PROPERTIES ENVIRONMENT
+        "TSAN_OPTIONS=halt_on_error=1:suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp")
+    endif()
+  endif()
+endfunction()
+
 # Standalone GPL-2.0-or-later DBOPL synthesizer target
 add_library(pal_opl STATIC
   src/opl/dbopl.cpp
@@ -262,15 +285,25 @@ set(PAL_CORE_SOURCES
   src/dos/keyboard.cpp
   src/dos/mouse.cpp
   src/dos/dos_kernel.cpp
+  src/dos/dos_mcb.cpp
+  src/dos/dos_exec.cpp
+  src/dos/dos_file_io.cpp
+  src/dos/dos_console.cpp
   src/machine.cpp
+  src/machine_pal_hooks.cpp
   src/render_policy.cpp
   src/frame_mailbox.cpp
+  src/frame_profiler.cpp
   src/gpu/gl_loader.cpp
   src/gpu/gl_shaders.cpp
   src/gpu/gl_renderer.cpp
   src/gpu/gpu_frame_mailbox.cpp
   src/emu_session.cpp
   src/sdl_host.cpp
+  src/sdl_host_input.cpp
+  src/sdl_host_video.cpp
+  src/sdl_host_audio.cpp
+  src/sdl_host_headless.cpp
   src/util/png_io.cpp
   src/util/simd_blend.cpp
   src/util/thread_pool.cpp
@@ -303,14 +336,7 @@ target_link_libraries(pal_core PUBLIC
   ${PAL_ZLIB_LIBRARIES}
   Threads::Threads
 )
-target_compile_options(pal_core PRIVATE
-  ${PAL_WARNING_FLAGS}
-  ${PAL_ARCH_FLAGS}
-  ${PAL_LTO_COMPILE_FLAGS}
-  ${PAL_PGO_COMPILE_FLAGS}
-  ${PAL_SANITIZER_COMPILE_FLAGS}
-  ${PAL_COVERAGE_COMPILE_FLAGS}
-)
+pal_apply_first_party_compile_flags(pal_core)
 
 if(PAL_EMBED_ACTIVE)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -334,14 +360,7 @@ endif()
 
 add_executable(pal-linux src/main.cpp "${_PAL_RUNTIME_EMBED_SRC}")
 target_link_libraries(pal-linux PRIVATE pal_core)
-target_compile_options(pal-linux PRIVATE
-  ${PAL_WARNING_FLAGS}
-  ${PAL_ARCH_FLAGS}
-  ${PAL_LTO_COMPILE_FLAGS}
-  ${PAL_PGO_COMPILE_FLAGS}
-  ${PAL_SANITIZER_COMPILE_FLAGS}
-  ${PAL_COVERAGE_COMPILE_FLAGS}
-)
+pal_apply_first_party_compile_flags(pal-linux)
 target_link_options(pal-linux PRIVATE
   ${PAL_PGO_LINK_FLAGS}
   ${PAL_BOLT_LINK_FLAGS}
@@ -374,14 +393,7 @@ add_executable(pal_tests
 )
 target_include_directories(pal_tests PRIVATE tests)
 target_link_libraries(pal_tests PRIVATE pal_core)
-target_compile_options(pal_tests PRIVATE
-  ${PAL_WARNING_FLAGS}
-  ${PAL_ARCH_FLAGS}
-  ${PAL_LTO_COMPILE_FLAGS}
-  ${PAL_PGO_COMPILE_FLAGS}
-  ${PAL_SANITIZER_COMPILE_FLAGS}
-  ${PAL_COVERAGE_COMPILE_FLAGS}
-)
+pal_apply_first_party_compile_flags(pal_tests)
 target_link_options(pal_tests PRIVATE
   ${PAL_PGO_LINK_FLAGS}
   ${PAL_SANITIZER_LINK_FLAGS}
@@ -403,27 +415,11 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME pal_cli_entrypoints
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_entrypoints.sh"
       $<TARGET_FILE:pal-linux>)
-  if(PAL_ENABLE_TSAN)
-    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
-      set_tests_properties(pal_cli_entrypoints PROPERTIES ENVIRONMENT_MODIFICATION
-        "TSAN_OPTIONS=path_list_prepend:halt_on_error=1;TSAN_OPTIONS=path_list_append:suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp")
-    else()
-      set_tests_properties(pal_cli_entrypoints PROPERTIES ENVIRONMENT
-        "TSAN_OPTIONS=halt_on_error=1:suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp")
-    endif()
-  endif()
+  pal_apply_tsan_env(pal_cli_entrypoints)
 endif()
 if(NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR)
   add_test(NAME pal_unit_conformance COMMAND pal_tests)
-  if(PAL_ENABLE_TSAN)
-    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
-      set_tests_properties(pal_unit_conformance PROPERTIES ENVIRONMENT_MODIFICATION
-        "TSAN_OPTIONS=path_list_prepend:halt_on_error=1;TSAN_OPTIONS=path_list_append:suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp")
-    else()
-      set_tests_properties(pal_unit_conformance PROPERTIES ENVIRONMENT
-        "TSAN_OPTIONS=halt_on_error=1:suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp")
-    endif()
-  endif()
+  pal_apply_tsan_env(pal_unit_conformance)
 endif()
 
 if(PAL_LTO_ACTIVE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT WIN32)

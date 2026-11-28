@@ -4,31 +4,11 @@
 #include <cstring>
 
 #include "dos/keyboard.h"
-#include "dos/xms.h"
+#include "util/byte_util.h"
 #include "util/string_util.h"
 
 namespace pal {
 namespace {
-
-std::uint16_t read_le16(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint16_t>(p[0]) |
-         (static_cast<std::uint16_t>(p[1]) << 8);
-}
-
-void write_le16(std::uint8_t* p, std::uint16_t v) noexcept {
-  p[0] = static_cast<std::uint8_t>(v & 0xFFu);
-  p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
-}
-
-std::uint32_t read_le32(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint32_t>(read_le16(p)) |
-         (static_cast<std::uint32_t>(read_le16(p + 2u)) << 16);
-}
-
-void write_le32(std::uint8_t* p, std::uint32_t v) noexcept {
-  write_le16(p, static_cast<std::uint16_t>(v & 0xFFFFu));
-  write_le16(p + 2u, static_cast<std::uint16_t>((v >> 16) & 0xFFFFu));
-}
 
 // PlayerRoles field offsets (each field is 6 x uint16_t = 12 bytes).
 constexpr std::uint32_t kRoleOffName = 3u * 12u;          // +0x024
@@ -44,6 +24,17 @@ constexpr std::uint32_t kRoleOffDexterity = 20u * 12u;    // +0x0F0
 constexpr std::uint32_t kRoleOffFleeRate = 21u * 12u;     // +0x0FC
 constexpr std::uint32_t kRoleOffSpellStart = 31u * 12u;   // +0x174 (32 slots)
 constexpr int kMaxSpellSlots = 32;
+
+// DATA.MKF chunk 1 enemy table constants (154 enemies * 70 bytes).
+constexpr std::uint32_t kDataMkfEnemyOff = 0x01BAu;
+constexpr std::uint16_t kDataMkfEnemyBytes = 0x2A1Cu;
+constexpr std::uint32_t kEnemyStride = 70u;
+constexpr std::uint32_t kEnemyHpOff = 0x16u;
+
+// PAL!.EXE DGROUP offsets relative to `"MUS.MKF"` tag (+0x11D0).
+constexpr std::uint32_t kDgroupMusTagOff = 0x11D0u;
+constexpr std::uint32_t kDgroupCashOff = 0x0E08u;
+constexpr std::uint32_t kDgroupExpDeltaFromRoles = 0x180u;
 
 // Curated signature DOS PAL spell IDs (Healing, Sword Arts, Elemental, Buffs)
 // from DATA.MKF object table so `--cheat-all-spells` populates usable spells.
@@ -121,11 +112,7 @@ void CheatEngine::set_config(const CheatConfig& cfg) {
 
 void CheatEngine::clear_data_anchors() noexcept {
   roles_lin_ = 0u;
-  cash_lin_ = 0u;
-  chase_range_lin_ = 0u;
-  exp_lin_ = 0u;
-  poison_lin_ = 0u;
-  inventory_lin_ = 0u;
+  anchors_ = DataAnchors{};
   have_prev_cash_ = false;
   prev_cash_ = 0u;
   have_prev_exp_ = false;
@@ -133,11 +120,7 @@ void CheatEngine::clear_data_anchors() noexcept {
 }
 
 void CheatEngine::clear_pending_rpg_anchors() noexcept {
-  pending_cash_lin_ = 0u;
-  pending_chase_range_lin_ = 0u;
-  pending_exp_lin_ = 0u;
-  pending_poison_lin_ = 0u;
-  pending_inventory_lin_ = 0u;
+  pending_anchors_ = DataAnchors{};
   rpg_load_committed_ = false;
 }
 
@@ -193,18 +176,20 @@ bool CheatEngine::validate_roles_at(const std::uint8_t* ram,
     return false;
   }
   for (int i = 0; i < kMaxHeroes; ++i) {
-    const std::uint16_t name_id =
-        read_le16(ram + roles_lin + kRoleOffName + static_cast<std::uint32_t>(i * 2));
+    const std::uint16_t name_id = util::read_le16(
+        ram + roles_lin + kRoleOffName + static_cast<std::uint32_t>(i * 2));
     if (name_id != kHeroNameIds[static_cast<std::size_t>(i)]) {
       return false;
     }
   }
   // Sanity-check Hero 0 (Li Xiaoyao) stats so we never match a static ROM table
   // with zeroed HP/level.
-  const std::uint16_t lv0 = read_le16(ram + roles_lin + kRoleOffLevel);
-  const std::uint16_t max_hp0 = read_le16(ram + roles_lin + kRoleOffMaxHp);
-  const std::uint16_t hp0 = read_le16(ram + roles_lin + kRoleOffHp);
-  const std::uint16_t max_mp0 = read_le16(ram + roles_lin + kRoleOffMaxMp);
+  const std::uint16_t lv0 = util::read_le16(ram + roles_lin + kRoleOffLevel);
+  const std::uint16_t max_hp0 =
+      util::read_le16(ram + roles_lin + kRoleOffMaxHp);
+  const std::uint16_t hp0 = util::read_le16(ram + roles_lin + kRoleOffHp);
+  const std::uint16_t max_mp0 =
+      util::read_le16(ram + roles_lin + kRoleOffMaxMp);
   return (lv0 >= 1u && lv0 <= 99u && max_hp0 >= 10u && max_hp0 <= 9999u &&
           hp0 <= 9999u && max_mp0 <= 9999u);
 }
@@ -221,18 +206,16 @@ void CheatEngine::on_file_io(std::string_view dos_name_upper, bool is_write,
   // patch in-memory enemy HP (`wHealth` at +0x16) to 1 for --cheat-one-hit
   // without ever modifying DATA.MKF on disk.
   if (dos_name_upper == "DATA.MKF" && cfg_.one_hit_kill &&
-      file_offset == 0x01BAu && count == 0x2A1Cu &&
+      file_offset == kDataMkfEnemyOff && count == kDataMkfEnemyBytes &&
       static_cast<std::uint64_t>(guest_lin) + count <= ram_size) {
-    constexpr std::uint32_t kEnemyStride = 70u;
-    constexpr std::uint32_t kEnemyHpOff = 0x16u;
     const std::uint32_t enemy_count = count / kEnemyStride;
     for (std::uint32_t i = 0; i < enemy_count; ++i) {
       const std::size_t hp_lin =
           static_cast<std::size_t>(guest_lin) +
           static_cast<std::size_t>(i) * kEnemyStride + kEnemyHpOff;
-      const std::uint16_t hp = read_le16(guest_ram + hp_lin);
+      const std::uint16_t hp = util::read_le16(guest_ram + hp_lin);
       if (hp > 1u && hp < 60000u) {
-        write_le16(guest_ram + hp_lin, 1u);
+        util::write_le16(guest_ram + hp_lin, 1u);
       }
     }
     return;
@@ -252,25 +235,28 @@ void CheatEngine::on_file_io(std::string_view dos_name_upper, bool is_write,
 
   const std::uint64_t file_off64 = file_offset;
   const std::uint64_t file_end64 = file_off64 + static_cast<std::uint64_t>(count);
-  auto capture_if_inside = [&](std::uint32_t save_off, std::uint32_t span,
-                               std::uint32_t& out_lin) {
-    const std::uint64_t save_off64 = save_off;
-    const std::uint64_t span64 = span;
-    if (file_off64 <= save_off64 && save_off64 + span64 <= file_end64) {
-      const std::uint64_t lin64 =
-          static_cast<std::uint64_t>(guest_lin) + (save_off64 - file_off64);
-      if (lin64 <= 0xFFFFFFFFu && lin64 + span64 <= ram_size) {
-        out_lin = static_cast<std::uint32_t>(lin64);
+  auto capture_subblocks = [&](DataAnchors& dst) {
+    auto capture_if_inside = [&](std::uint32_t save_off, std::uint32_t span,
+                                 std::uint32_t& out_lin) {
+      const std::uint64_t save_off64 = save_off;
+      const std::uint64_t span64 = span;
+      if (file_off64 <= save_off64 && save_off64 + span64 <= file_end64) {
+        const std::uint64_t lin64 =
+            static_cast<std::uint64_t>(guest_lin) + (save_off64 - file_off64);
+        if (lin64 <= 0xFFFFFFFFu && lin64 + span64 <= ram_size) {
+          out_lin = static_cast<std::uint32_t>(lin64);
+        }
       }
-    }
+    };
+    capture_if_inside(kSaveOffChaseRange, 2u, dst.chase_range_lin);
+    capture_if_inside(kSaveOffCash, 4u, dst.cash_lin);
+    capture_if_inside(kSaveOffExp, 0x90u, dst.exp_lin);
+    capture_if_inside(kSaveOffPoison, 0x140u, dst.poison_lin);
+    capture_if_inside(kSaveOffInventory, kInventorySlots * 6u,
+                      dst.inventory_lin);
   };
 
-  capture_if_inside(kSaveOffChaseRange, 2u, pending_chase_range_lin_);
-  capture_if_inside(kSaveOffCash, 4u, pending_cash_lin_);
-  capture_if_inside(kSaveOffExp, 0x90u, pending_exp_lin_);
-  capture_if_inside(kSaveOffPoison, 0x140u, pending_poison_lin_);
-  capture_if_inside(kSaveOffInventory, kInventorySlots * 6u,
-                    pending_inventory_lin_);
+  capture_subblocks(pending_anchors_);
 
   const std::uint64_t roles_off64 = kSaveOffPlayerRoles;
   if (file_off64 <= roles_off64 &&
@@ -282,11 +268,7 @@ void CheatEngine::on_file_io(std::string_view dos_name_upper, bool is_write,
                           static_cast<std::uint32_t>(cand64))) {
       clear_data_anchors();
       roles_lin_ = static_cast<std::uint32_t>(cand64);
-      chase_range_lin_ = pending_chase_range_lin_;
-      cash_lin_ = pending_cash_lin_;
-      exp_lin_ = pending_exp_lin_;
-      poison_lin_ = pending_poison_lin_;
-      inventory_lin_ = pending_inventory_lin_;
+      anchors_ = pending_anchors_;
       rpg_load_committed_ = true;
       // Reset one-shot flags on confirmed save load so --cheat-cash /
       // --cheat-all-items / --cheat-all-spells re-apply cleanly.
@@ -300,11 +282,7 @@ void CheatEngine::on_file_io(std::string_view dos_name_upper, bool is_write,
   // If this `.RPG` read is a subsequent chunk of an already-committed load
   // (after PlayerRoles validated), propagate newly read trailing blocks.
   if (rpg_load_committed_) {
-    capture_if_inside(kSaveOffChaseRange, 2u, chase_range_lin_);
-    capture_if_inside(kSaveOffCash, 4u, cash_lin_);
-    capture_if_inside(kSaveOffExp, 0x90u, exp_lin_);
-    capture_if_inside(kSaveOffPoison, 0x140u, poison_lin_);
-    capture_if_inside(kSaveOffInventory, kInventorySlots * 6u, inventory_lin_);
+    capture_subblocks(anchors_);
   }
 }
 
@@ -322,18 +300,21 @@ bool CheatEngine::try_anchor_conventional_ram(std::uint8_t* guest_ram,
     return false;
   }
 
+  const std::uint8_t* const scan_begin = guest_ram + scan_start;
+  const std::uint8_t* const scan_end = guest_ram + kScanEnd;
+
   // Discover PAL!.EXE's unique map-tile obstacle check (`and ax, 0x2000;
   // je +3; mov ax, 0xFFFF; xor ax, 0xFFFF`) dynamically for Shift-gated noclip.
   if (cfg_.noclip && noclip_site_lin_ == 0u) {
-    const auto* obs_hit = std::search(guest_ram + scan_start,
-                                      guest_ram + kScanEnd,
-                                      std::begin(kObstacleSig),
-                                      std::end(kObstacleSig));
-    if (obs_hit != guest_ram + kScanEnd) {
+    const auto* obs_hit = util::find_bytes(scan_begin, scan_end, kObstacleSig);
+    if (obs_hit != scan_end) {
       noclip_site_lin_ = static_cast<std::uint32_t>(obs_hit - guest_ram);
     }
   }
 
+  if (!cfg_.needs_data_anchors()) {
+    return false;
+  }
   if (roles_lin_ != 0u && validate_roles_at(guest_ram, ram_size, roles_lin_)) {
     return true;
   }
@@ -342,12 +323,10 @@ bool CheatEngine::try_anchor_conventional_ram(std::uint8_t* guest_ram,
       36u, 0u, 37u, 0u, 38u, 0u, 40u, 0u, 39u, 0u, 41u, 0u,
   };
 
-  const std::uint8_t* cur = guest_ram + scan_start;
-  const std::uint8_t* const end = guest_ram + kScanEnd;
-  while (cur < end) {
-    const auto* hit =
-        std::search(cur, end, std::begin(kNamePattern), std::end(kNamePattern));
-    if (hit == end) {
+  const std::uint8_t* cur = scan_begin;
+  while (cur < scan_end) {
+    const auto* hit = util::find_bytes(cur, scan_end, kNamePattern);
+    if (hit == scan_end) {
       break;
     }
     const auto hit_lin = static_cast<std::uint32_t>(hit - guest_ram);
@@ -358,39 +337,40 @@ bool CheatEngine::try_anchor_conventional_ram(std::uint8_t* guest_ram,
         // Check whether live PAL!.EXE DGROUP is present (anchored via "MUS.MKF"
         // at DGROUP+0x11D0) so New Game also anchors dwCash at DGROUP+0x0E08
         // and AllExperience immediately preceding PlayerRoles (-0x180).
-        static constexpr std::uint8_t kMusTag[7] = {'M', 'U', 'S', '.', 'M', 'K', 'F'};
-        const auto* mus_hit = std::search(guest_ram + scan_start,
-                                          guest_ram + kScanEnd,
-                                          std::begin(kMusTag), std::end(kMusTag));
-        if (mus_hit != guest_ram + kScanEnd) {
+        static constexpr std::uint8_t kMusTag[7] = {'M', 'U', 'S', '.',
+                                                    'M', 'K', 'F'};
+        const auto* mus_hit = util::find_bytes(scan_begin, scan_end, kMusTag);
+        if (mus_hit != scan_end) {
           const auto mus_lin = static_cast<std::uint32_t>(mus_hit - guest_ram);
-          if (mus_lin >= 0x11D0u) {
-            const std::uint32_t dgroup_lin = mus_lin - 0x11D0u;
-            if (cash_lin_ == 0u && dgroup_lin + 0x0E0Cu <= 0xA0000u) {
-              cash_lin_ = dgroup_lin + 0x0E08u;
+          if (mus_lin >= kDgroupMusTagOff) {
+            const std::uint32_t dgroup_lin = mus_lin - kDgroupMusTagOff;
+            if (anchors_.cash_lin == 0u &&
+                dgroup_lin + kDgroupCashOff + 4u <= 0xA0000u) {
+              anchors_.cash_lin = dgroup_lin + kDgroupCashOff;
             }
           }
-          if (exp_lin_ == 0u && cand_roles >= 0x180u) {
-            exp_lin_ = cand_roles - 0x180u;
+          if (anchors_.exp_lin == 0u && cand_roles >= kDgroupExpDeltaFromRoles) {
+            anchors_.exp_lin = cand_roles - kDgroupExpDeltaFromRoles;
           }
         } else if (cand_roles >= kSaveOffPlayerRoles) {
           // Contiguous SAVEDGAME layout fallback (used by synthetic tests).
           const std::uint32_t save_base = cand_roles - kSaveOffPlayerRoles;
-          if (chase_range_lin_ == 0u) {
-            chase_range_lin_ = save_base + kSaveOffChaseRange;
+          if (anchors_.chase_range_lin == 0u) {
+            anchors_.chase_range_lin = save_base + kSaveOffChaseRange;
           }
-          if (cash_lin_ == 0u) {
-            cash_lin_ = save_base + kSaveOffCash;
+          if (anchors_.cash_lin == 0u) {
+            anchors_.cash_lin = save_base + kSaveOffCash;
           }
-          if (exp_lin_ == 0u) {
-            exp_lin_ = save_base + kSaveOffExp;
+          if (anchors_.exp_lin == 0u) {
+            anchors_.exp_lin = save_base + kSaveOffExp;
           }
-          if (poison_lin_ == 0u) {
-            poison_lin_ = save_base + kSaveOffPoison;
+          if (anchors_.poison_lin == 0u) {
+            anchors_.poison_lin = save_base + kSaveOffPoison;
           }
-          if (inventory_lin_ == 0u &&
-              save_base + kSaveOffInventory + kInventorySlots * 6u <= 0xA0000u) {
-            inventory_lin_ = save_base + kSaveOffInventory;
+          if (anchors_.inventory_lin == 0u &&
+              save_base + kSaveOffInventory + kInventorySlots * 6u <=
+                  0xA0000u) {
+            anchors_.inventory_lin = save_base + kSaveOffInventory;
           }
         }
         return true;
@@ -409,18 +389,20 @@ void CheatEngine::apply_party_cheats(std::uint8_t* ram, std::size_t ram_size) {
 
   for (int i = 0; i < kMaxHeroes; ++i) {
     const auto off = static_cast<std::uint32_t>(i * 2);
-    const std::uint16_t max_hp = read_le16(ram + roles_lin_ + kRoleOffMaxHp + off);
-    const std::uint16_t max_mp = read_le16(ram + roles_lin_ + kRoleOffMaxMp + off);
+    const std::uint16_t max_hp =
+        util::read_le16(ram + roles_lin_ + kRoleOffMaxHp + off);
+    const std::uint16_t max_mp =
+        util::read_le16(ram + roles_lin_ + kRoleOffMaxMp + off);
 
     if (cfg_.max_stats) {
-      write_le16(ram + roles_lin_ + kRoleOffLevel + off, 99u);
-      write_le16(ram + roles_lin_ + kRoleOffMaxHp + off, 999u);
-      write_le16(ram + roles_lin_ + kRoleOffMaxMp + off, 999u);
-      write_le16(ram + roles_lin_ + kRoleOffAttack + off, 999u);
-      write_le16(ram + roles_lin_ + kRoleOffMagic + off, 999u);
-      write_le16(ram + roles_lin_ + kRoleOffDefense + off, 999u);
-      write_le16(ram + roles_lin_ + kRoleOffDexterity + off, 999u);
-      write_le16(ram + roles_lin_ + kRoleOffFleeRate + off, 999u);
+      util::write_le16(ram + roles_lin_ + kRoleOffLevel + off, 99u);
+      util::write_le16(ram + roles_lin_ + kRoleOffMaxHp + off, 999u);
+      util::write_le16(ram + roles_lin_ + kRoleOffMaxMp + off, 999u);
+      util::write_le16(ram + roles_lin_ + kRoleOffAttack + off, 999u);
+      util::write_le16(ram + roles_lin_ + kRoleOffMagic + off, 999u);
+      util::write_le16(ram + roles_lin_ + kRoleOffDefense + off, 999u);
+      util::write_le16(ram + roles_lin_ + kRoleOffDexterity + off, 999u);
+      util::write_le16(ram + roles_lin_ + kRoleOffFleeRate + off, 999u);
     }
 
     const std::uint16_t eff_max_hp =
@@ -428,10 +410,10 @@ void CheatEngine::apply_party_cheats(std::uint8_t* ram, std::size_t ram_size) {
     const std::uint16_t eff_max_mp = cfg_.max_stats ? 999u : max_mp;
 
     if (cfg_.god_mode || cfg_.inf_hp) {
-      write_le16(ram + roles_lin_ + kRoleOffHp + off, eff_max_hp);
+      util::write_le16(ram + roles_lin_ + kRoleOffHp + off, eff_max_hp);
     }
     if (cfg_.god_mode || cfg_.inf_mp) {
-      write_le16(ram + roles_lin_ + kRoleOffMp + off, eff_max_mp);
+      util::write_le16(ram + roles_lin_ + kRoleOffMp + off, eff_max_mp);
     }
 
     if (cfg_.all_spells && !all_spells_applied_) {
@@ -441,9 +423,9 @@ void CheatEngine::apply_party_cheats(std::uint8_t* ram, std::size_t ram_size) {
         const std::uint32_t slot_lin =
             roles_lin_ + kRoleOffSpellStart +
             static_cast<std::uint32_t>(s * 12) + off;
-        if (read_le16(ram + slot_lin) == 0u) {
-          write_le16(ram + slot_lin,
-                     kSignatureSpellIds[static_cast<std::size_t>(s)]);
+        if (util::read_le16(ram + slot_lin) == 0u) {
+          util::write_le16(ram + slot_lin,
+                           kSignatureSpellIds[static_cast<std::size_t>(s)]);
         }
       }
     }
@@ -454,26 +436,26 @@ void CheatEngine::apply_party_cheats(std::uint8_t* ram, std::size_t ram_size) {
   }
 
   // Clear poison slots in god mode
-  if (cfg_.god_mode && poison_lin_ != 0u &&
-      static_cast<std::size_t>(poison_lin_) + 0x140u <= ram_size) {
-    std::memset(ram + poison_lin_, 0, 0x140u);
+  if (cfg_.god_mode && anchors_.poison_lin != 0u &&
+      static_cast<std::size_t>(anchors_.poison_lin) + 0x140u <= ram_size) {
+    std::memset(ram + anchors_.poison_lin, 0, 0x140u);
   }
 
   // Suppress overworld enemy chase range when --cheat-no-encounters is active
-  if (cfg_.no_encounters && chase_range_lin_ != 0u &&
-      static_cast<std::size_t>(chase_range_lin_) + 2u <= ram_size) {
-    write_le16(ram + chase_range_lin_, 0u);
+  if (cfg_.no_encounters && anchors_.chase_range_lin != 0u &&
+      static_cast<std::size_t>(anchors_.chase_range_lin) + 2u <= ram_size) {
+    util::write_le16(ram + anchors_.chase_range_lin, 0u);
   }
 }
 
 void CheatEngine::apply_cash_and_exp_multipliers(std::uint8_t* ram,
                                                  std::size_t ram_size) {
-  if (cash_lin_ != 0u &&
-      static_cast<std::size_t>(cash_lin_) + 4u <= ram_size) {
-    std::uint32_t cash = read_le32(ram + cash_lin_);
+  if (anchors_.cash_lin != 0u &&
+      static_cast<std::size_t>(anchors_.cash_lin) + 4u <= ram_size) {
+    std::uint32_t cash = util::read_le32(ram + anchors_.cash_lin);
     if (cfg_.start_cash.has_value() && !start_cash_applied_) {
       cash = *cfg_.start_cash;
-      write_le32(ram + cash_lin_, cash);
+      util::write_le32(ram + anchors_.cash_lin, cash);
       start_cash_applied_ = true;
       prev_cash_ = cash;
       have_prev_cash_ = true;
@@ -482,7 +464,7 @@ void CheatEngine::apply_cash_and_exp_multipliers(std::uint8_t* ram,
       constexpr std::uint32_t kRichCash = 9999999u;
       if (cash < kRichCash) {
         cash = kRichCash;
-        write_le32(ram + cash_lin_, cash);
+        util::write_le32(ram + anchors_.cash_lin, cash);
       }
       prev_cash_ = cash;
       have_prev_cash_ = true;
@@ -496,7 +478,7 @@ void CheatEngine::apply_cash_and_exp_multipliers(std::uint8_t* ram,
                 static_cast<std::uint64_t>(cfg_.gold_mult);
         cash = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(boosted, 9999999u));
-        write_le32(ram + cash_lin_, cash);
+        util::write_le32(ram + anchors_.cash_lin, cash);
       }
       prev_cash_ = cash;
       have_prev_cash_ = true;
@@ -505,22 +487,24 @@ void CheatEngine::apply_cash_and_exp_multipliers(std::uint8_t* ram,
 
   // Primary EXP table at SAVEDGAME+0x7C: 6 heroes x 8 bytes (first word =
   // primary EXP counter). Multiply positive EXP gains cleanly in 64-bit math.
-  if (cfg_.xp_mult > 1 && exp_lin_ != 0u &&
-      static_cast<std::size_t>(exp_lin_) + 48u <= ram_size) {
+  if (cfg_.xp_mult > 1 && anchors_.exp_lin != 0u &&
+      static_cast<std::size_t>(anchors_.exp_lin) + 48u <= ram_size) {
     for (int i = 0; i < kMaxHeroes; ++i) {
-      const std::uint32_t slot = exp_lin_ + static_cast<std::uint32_t>(i * 8);
-      std::uint16_t cur = read_le16(ram + slot);
+      const std::uint32_t slot =
+          anchors_.exp_lin + static_cast<std::uint32_t>(i * 8);
+      std::uint16_t cur = util::read_le16(ram + slot);
       if (have_prev_exp_ && cur > prev_exp_[static_cast<std::size_t>(i)] &&
-          static_cast<std::uint32_t>(cur - prev_exp_[static_cast<std::size_t>(i)]) <
+          static_cast<std::uint32_t>(cur -
+                                     prev_exp_[static_cast<std::size_t>(i)]) <
               20000u) {
-        const std::uint64_t delta =
-            static_cast<std::uint64_t>(cur - prev_exp_[static_cast<std::size_t>(i)]);
+        const std::uint64_t delta = static_cast<std::uint64_t>(
+            cur - prev_exp_[static_cast<std::size_t>(i)]);
         const std::uint64_t boosted = std::min<std::uint64_t>(
             65000u,
             static_cast<std::uint64_t>(prev_exp_[static_cast<std::size_t>(i)]) +
                 delta * static_cast<std::uint64_t>(cfg_.xp_mult));
         cur = static_cast<std::uint16_t>(boosted);
-        write_le16(ram + slot, cur);
+        util::write_le16(ram + slot, cur);
       }
       prev_exp_[static_cast<std::size_t>(i)] = cur;
     }
@@ -530,8 +514,8 @@ void CheatEngine::apply_cash_and_exp_multipliers(std::uint8_t* ram,
 
 void CheatEngine::apply_inventory_cheats(std::uint8_t* ram,
                                          std::size_t ram_size) {
-  if (inventory_lin_ == 0u ||
-      static_cast<std::size_t>(inventory_lin_) +
+  if (anchors_.inventory_lin == 0u ||
+      static_cast<std::size_t>(anchors_.inventory_lin) +
               static_cast<std::size_t>(kInventorySlots * 6) >
           ram_size) {
     return;
@@ -543,10 +527,10 @@ void CheatEngine::apply_inventory_cheats(std::uint8_t* ram,
       bool found = false;
       for (int s = 0; s < kInventorySlots; ++s) {
         const std::uint32_t slot_lin =
-            inventory_lin_ + static_cast<std::uint32_t>(s * 6);
-        const std::uint16_t cur_id = read_le16(ram + slot_lin);
+            anchors_.inventory_lin + static_cast<std::uint32_t>(s * 6);
+        const std::uint16_t cur_id = util::read_le16(ram + slot_lin);
         if (cur_id == item_id) {
-          write_le16(ram + slot_lin + 2u, 99u);
+          util::write_le16(ram + slot_lin + 2u, 99u);
           found = true;
           break;
         }
@@ -556,10 +540,10 @@ void CheatEngine::apply_inventory_cheats(std::uint8_t* ram,
       }
       if (!found && empty_slot >= 0) {
         const std::uint32_t slot_lin =
-            inventory_lin_ + static_cast<std::uint32_t>(empty_slot * 6);
-        write_le16(ram + slot_lin + 0u, item_id);
-        write_le16(ram + slot_lin + 2u, 99u);
-        write_le16(ram + slot_lin + 4u, 0u);
+            anchors_.inventory_lin + static_cast<std::uint32_t>(empty_slot * 6);
+        util::write_le16(ram + slot_lin + 0u, item_id);
+        util::write_le16(ram + slot_lin + 2u, 99u);
+        util::write_le16(ram + slot_lin + 4u, 0u);
       }
     }
     all_items_applied_ = true;
@@ -568,11 +552,11 @@ void CheatEngine::apply_inventory_cheats(std::uint8_t* ram,
   if (cfg_.inf_items) {
     for (int s = 0; s < kInventorySlots; ++s) {
       const std::uint32_t slot_lin =
-          inventory_lin_ + static_cast<std::uint32_t>(s * 6);
-      const std::uint16_t item_id = read_le16(ram + slot_lin + 0u);
-      const std::uint16_t amount = read_le16(ram + slot_lin + 2u);
+          anchors_.inventory_lin + static_cast<std::uint32_t>(s * 6);
+      const std::uint16_t item_id = util::read_le16(ram + slot_lin + 0u);
+      const std::uint16_t amount = util::read_le16(ram + slot_lin + 2u);
       if (item_id != 0u && amount > 0u && amount < 99u) {
-        write_le16(ram + slot_lin + 2u, 99u);
+        util::write_le16(ram + slot_lin + 2u, 99u);
       }
     }
   }
@@ -619,18 +603,21 @@ void CheatEngine::tick(std::uint8_t* guest_ram, std::size_t ram_size,
   }
   ++tick_count_;
 
+  const bool need_data = cfg_.needs_data_anchors();
+  const bool need_noclip_site = cfg_.noclip && noclip_site_lin_ == 0u;
+
   // Re-anchor at most every 30 frames when not yet anchored.
-  if ((roles_lin_ == 0u || (cfg_.noclip && noclip_site_lin_ == 0u)) &&
+  if (((need_data && roles_lin_ == 0u) || need_noclip_site) &&
       (tick_count_ == 1u || (tick_count_ % 30u) == 0u)) {
     try_anchor_conventional_ram(guest_ram, ram_size, load_seg);
-  } else if (roles_lin_ != 0u && (tick_count_ % 60u) == 0u) {
+  } else if (need_data && roles_lin_ != 0u && (tick_count_ % 60u) == 0u) {
     if (!validate_roles_at(guest_ram, ram_size, roles_lin_)) {
       clear_data_anchors();
       try_anchor_conventional_ram(guest_ram, ram_size, load_seg);
     }
   }
 
-  if (roles_lin_ != 0u) {
+  if (need_data && roles_lin_ != 0u) {
     apply_party_cheats(guest_ram, ram_size);
     apply_cash_and_exp_multipliers(guest_ram, ram_size);
     apply_inventory_cheats(guest_ram, ram_size);

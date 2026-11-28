@@ -1,16 +1,14 @@
 #pragma once
 
 #include <array>
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
-#include <mutex>
 #include <span>
 #include <vector>
 
 #include "frame_profiler.h"
 #include "host_channel.h"
+#include "triple_buffer.h"
 #include "upscaler.h"
 #include "video.h"
 
@@ -61,29 +59,18 @@ class FrameMailbox {
                                      std::vector<UpscaleDirtyRect>& out);
 
  private:
-  static constexpr std::uint32_t kIndexMask = 3u;
-  static constexpr std::uint32_t kFresh = 4u;
-
   void mark_dirty_tiles(std::span<const UpscaleDirtyRect> dirty, int scale,
                         int w, int h);
   void copy_tiles(Slot& slot, const std::uint32_t* src);
 
-  std::array<Slot, 3> slots_{};
-  std::atomic<std::uint32_t> state_{1u};
+  TripleBufferState<Slot> tb_{};
 
-  std::uint32_t write_ = 0;
   std::uint64_t gen_ = 0;
   int cur_w_ = 0;
   int cur_h_ = 0;
   UpscaleMode cur_mode_ = UpscaleMode::Xbr4x;
   std::array<std::uint64_t, kTileCount> master_tile_gen_{};
   ThreadPool* pool_ = nullptr;
-
-  std::uint32_t read_ = 2;
-
-  std::mutex wait_mu_;
-  std::condition_variable wait_cv_;
-  bool wake_ = false;
 };
 
 }  // namespace pal

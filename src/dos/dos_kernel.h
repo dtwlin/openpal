@@ -113,6 +113,7 @@ class DosKernel {
     const std::uint8_t* mem_data = nullptr;
     std::size_t mem_size = 0;
     std::size_t mem_pos = 0;
+    std::uint64_t disk_pos = 0;
     std::filesystem::path host_path;
     std::fstream stream;
   };
@@ -195,10 +196,15 @@ class DosKernel {
   void int21_open_or_create(x86emu_t* emu, bool create_mode, std::uint8_t al,
                             std::string_view explicit_path = {});
   void int21_extended_open(x86emu_t* emu);
+  void int21_close_file(x86emu_t* emu);
   void int21_read_file(x86emu_t* emu);
   void int21_write_file(x86emu_t* emu);
+  void int21_delete_file(x86emu_t* emu);
   void int21_seek_file(x86emu_t* emu, std::uint8_t al);
+  void int21_file_attr(x86emu_t* emu, std::uint8_t al);
   void int21_ioctl(x86emu_t* emu, std::uint8_t al);
+  void int21_rename_file(x86emu_t* emu);
+  void int21_commit_file(x86emu_t* emu);
   void int21_exec(x86emu_t* emu, std::uint8_t al);
   void int21_find_first_next(x86emu_t* emu, std::uint8_t ah);
   void int21_memory_ops(x86emu_t* emu, std::uint8_t ah, std::uint8_t al);

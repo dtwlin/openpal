@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -80,6 +81,8 @@ class EmbeddedGameVfs {
   std::size_t total_bytes() const noexcept { return blob_.size(); }
 
   bool contains_file(std::string_view norm_relpath) const noexcept;
+  std::optional<std::span<const std::uint8_t>> try_find_file(
+      std::string_view norm_relpath) const noexcept;
   std::span<const std::uint8_t> find_file(
       std::string_view norm_relpath) const noexcept;
   std::vector<EntryView> entries() const;

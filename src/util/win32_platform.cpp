@@ -10,18 +10,19 @@
 #include <windows.h>
 #include <guiddef.h>
 #include <shellapi.h>
+
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <iostream>
+#include <memory>
 #else
 #include <unistd.h>
 #endif
 
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
-#include <cstring>
-#include <cwchar>
 #include <fstream>
-#include <iostream>
-#include <memory>
 #include <system_error>
 
 #include "util/string_util.h"
@@ -38,6 +39,62 @@ void restore_console_output_cp_on_exit() noexcept {
   }
 }
 
+std::wstring utf8_to_wide(std::string_view sv) {
+  if (sv.empty()) {
+    return {};
+  }
+  const int n = MultiByteToWideChar(
+      CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), nullptr, 0);
+  if (n <= 0) {
+    return {};
+  }
+  std::wstring out(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()),
+                      out.data(), n);
+  return out;
+}
+
+std::string wide_to_utf8(std::wstring_view ws) {
+  if (ws.empty()) {
+    return {};
+  }
+  const int len = WideCharToMultiByte(CP_UTF8, 0, ws.data(),
+                                      static_cast<int>(ws.size()), nullptr, 0,
+                                      nullptr, nullptr);
+  if (len <= 0) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(len), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()),
+                      out.data(), len, nullptr, nullptr);
+  return out;
+}
+
+struct ScopedModule {
+  HMODULE mod = nullptr;
+  bool owned = false;
+
+  ScopedModule(HMODULE m, bool own) noexcept : mod(m), owned(own) {}
+
+  static ScopedModule load(const wchar_t* name) noexcept {
+    HMODULE h = GetModuleHandleW(name);
+    if (h != nullptr) {
+      return ScopedModule(h, false);
+    }
+    h = LoadLibraryW(name);
+    return ScopedModule(h, h != nullptr);
+  }
+
+  ~ScopedModule() {
+    if (owned && mod != nullptr) {
+      FreeLibrary(mod);
+    }
+  }
+
+  ScopedModule(const ScopedModule&) = delete;
+  ScopedModule& operator=(const ScopedModule&) = delete;
+};
+
 std::optional<std::filesystem::path> get_known_local_appdata_path() {
   // FOLDERID_LocalAppData = {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
   static constexpr GUID kFolderIdLocalAppData = {
@@ -48,33 +105,12 @@ std::optional<std::filesystem::path> get_known_local_appdata_path() {
   };
   constexpr DWORD kKfFlagCreate = 0x00008000u;
 
-  HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
-  bool free_shell32 = false;
-  if (shell32 == nullptr) {
-    shell32 = LoadLibraryW(L"shell32.dll");
-    free_shell32 = (shell32 != nullptr);
-  }
-  struct ModuleGuard {
-    HMODULE mod = nullptr;
-    bool owned = false;
-    ~ModuleGuard() {
-      if (owned && mod != nullptr) {
-        FreeLibrary(mod);
-      }
-    }
-  } shell_guard{shell32, free_shell32};
-  if (shell32 == nullptr) {
+  const auto shell32 = ScopedModule::load(L"shell32.dll");
+  if (shell32.mod == nullptr) {
     return std::nullopt;
   }
-
-  HMODULE ole32 = GetModuleHandleW(L"ole32.dll");
-  bool free_ole32 = false;
-  if (ole32 == nullptr) {
-    ole32 = LoadLibraryW(L"ole32.dll");
-    free_ole32 = (ole32 != nullptr);
-  }
-  ModuleGuard ole_guard{ole32, free_ole32};
-  if (ole32 == nullptr) {
+  const auto ole32 = ScopedModule::load(L"ole32.dll");
+  if (ole32.mod == nullptr) {
     return std::nullopt;
   }
 
@@ -83,9 +119,9 @@ std::optional<std::filesystem::path> get_known_local_appdata_path() {
   using CoTaskMemFreeFn = void(WINAPI*)(LPVOID);
   auto get_known = reinterpret_cast<ShGetKnownFolderPathFn>(
       reinterpret_cast<void*>(
-          GetProcAddress(shell32, "SHGetKnownFolderPath")));
+          GetProcAddress(shell32.mod, "SHGetKnownFolderPath")));
   auto free_mem = reinterpret_cast<CoTaskMemFreeFn>(
-      reinterpret_cast<void*>(GetProcAddress(ole32, "CoTaskMemFree")));
+      reinterpret_cast<void*>(GetProcAddress(ole32.mod, "CoTaskMemFree")));
   if (get_known == nullptr || free_mem == nullptr) {
     return std::nullopt;
   }
@@ -148,6 +184,40 @@ bool is_same_or_inside(const std::filesystem::path& cand,
 }
 
 }  // namespace
+
+unsigned long current_process_id() noexcept {
+#ifdef _WIN32
+  return static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  return static_cast<unsigned long>(getpid());
+#endif
+}
+
+std::filesystem::path create_temp_directory(std::string_view prefix) noexcept {
+  try {
+    std::error_code ec;
+    const std::filesystem::path tmp_root =
+        std::filesystem::temp_directory_path(ec);
+    if (ec || tmp_root.empty()) {
+      return {};
+    }
+    const unsigned long pid = current_process_id();
+    const auto tick = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string base = std::string(prefix) + std::to_string(pid) + "_" +
+                             std::to_string(tick) + "_";
+    for (unsigned attempt = 0; attempt < 32u; ++attempt) {
+      std::filesystem::path cand = tmp_root / (base + std::to_string(attempt));
+      ec.clear();
+      if (std::filesystem::create_directories(cand, ec) && !ec) {
+        return cand;
+      }
+    }
+    return {};
+  } catch (...) {
+    return {};
+  }
+}
 
 void init_process() noexcept {
 #ifdef _WIN32
@@ -224,22 +294,8 @@ void show_error_dialog(std::string_view title,
         !(no_dlg[0] == L'0' && no_dlg[1] == L'\0')) {
       return;
     }
-    auto to_wide = [](std::string_view sv) -> std::wstring {
-      if (sv.empty()) {
-        return std::wstring();
-      }
-      const int n = MultiByteToWideChar(
-          CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()), nullptr, 0);
-      if (n <= 0) {
-        return std::wstring();
-      }
-      std::wstring out(static_cast<std::size_t>(n), L'\0');
-      MultiByteToWideChar(CP_UTF8, 0, sv.data(), static_cast<int>(sv.size()),
-                          out.data(), n);
-      return out;
-    };
-    const std::wstring wtitle = to_wide(title);
-    const std::wstring wmsg = to_wide(message);
+    const std::wstring wtitle = utf8_to_wide(title);
+    const std::wstring wmsg = utf8_to_wide(message);
     MessageBoxW(nullptr, wmsg.c_str(), wtitle.c_str(),
                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
   } catch (...) {
@@ -269,18 +325,8 @@ std::vector<std::string> get_utf8_argv(int argc, char** argv) {
       const wchar_t* ws = wargv[i];
       if (ws == nullptr || *ws == L'\0') {
         out.emplace_back();
-        continue;
-      }
-      const int wlen = static_cast<int>(std::wcslen(ws));
-      const int len = WideCharToMultiByte(CP_UTF8, 0, ws, wlen, nullptr, 0,
-                                          nullptr, nullptr);
-      if (len > 0) {
-        std::string utf8(static_cast<std::size_t>(len), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, ws, wlen, utf8.data(), len, nullptr,
-                            nullptr);
-        out.push_back(std::move(utf8));
       } else {
-        out.emplace_back();
+        out.push_back(wide_to_utf8(ws));
       }
     }
     return out;
@@ -327,13 +373,10 @@ std::optional<std::filesystem::path> get_env_path(const char* name) {
     return std::nullopt;
   }
 #ifdef _WIN32
-  const int nlen = static_cast<int>(std::strlen(name));
-  const int wlen = MultiByteToWideChar(CP_UTF8, 0, name, nlen, nullptr, 0);
-  if (wlen <= 0) {
+  const std::wstring wname = utf8_to_wide(name);
+  if (wname.empty()) {
     return std::nullopt;
   }
-  std::wstring wname(static_cast<std::size_t>(wlen), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, name, nlen, wname.data(), wlen);
   const wchar_t* val = _wgetenv(wname.c_str());
   if (val == nullptr || *val == L'\0') {
     return std::nullopt;
@@ -391,12 +434,7 @@ bool is_directory_writable(const std::filesystem::path& dir) noexcept {
       return false;
     }
 
-#ifdef _WIN32
-    const unsigned long pid =
-        static_cast<unsigned long>(GetCurrentProcessId());
-#else
-    const unsigned long pid = static_cast<unsigned long>(getpid());
-#endif
+    const unsigned long pid = current_process_id();
     const auto tick = static_cast<unsigned long long>(
         std::chrono::steady_clock::now().time_since_epoch().count());
     const std::filesystem::path probe =
@@ -451,12 +489,6 @@ std::filesystem::path select_user_save_dir(
         return cand;
       }
     }
-    if (!exe_dir.empty()) {
-      std::filesystem::path exe_saves = exe_dir / "saves";
-      if (try_candidate(exe_saves)) {
-        return exe_saves;
-      }
-    }
 #else
     if (auto xdg = get_env_path("XDG_DATA_HOME");
         xdg && !xdg->empty() && xdg->is_absolute()) {
@@ -472,13 +504,13 @@ std::filesystem::path select_user_save_dir(
         return cand;
       }
     }
+#endif
     if (!exe_dir.empty()) {
       std::filesystem::path exe_saves = exe_dir / "saves";
       if (try_candidate(exe_saves)) {
         return exe_saves;
       }
     }
-#endif
     return {};
   } catch (...) {
     return {};

@@ -1,10 +1,22 @@
 #include "emu_session.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <utility>
 
+#include "audio.h"
+#include "frame_mailbox.h"
+#include "frame_profiler.h"
+#include "gpu/gpu_frame_mailbox.h"
+#include "machine.h"
+#include "upscaler.h"
+
 namespace pal {
+
+static_assert(HostStatus{}.active_w == VgaMode13Video::kWidth &&
+                  HostStatus{}.active_h == VgaMode13Video::kHeight,
+              "HostStatus default dimensions must match Mode 13h");
 
 void discard_buffered_audio(MixedAudio& audio) {
   audio.set_output_enabled(false);
@@ -92,17 +104,17 @@ void EmuSession::produce_gpu_frame(bool& force_full, GpuFrameMailbox& mailbox,
   std::array<std::uint8_t, VgaMode13Video::kTileCount> dirty{};
   bool pal_changed = false;
   machine_.video().consume_dirty_tiles(dirty, pal_changed);
-  int dirty_count = 0;
-  if (force_full || pal_changed) {
-    dirty_count = VgaMode13Video::kTileCount;
-  } else {
-    for (std::uint8_t v : dirty) {
-      if (v != 0u) {
-        ++dirty_count;
+  if (row != nullptr) {
+    int dirty_count = 0;
+    if (force_full || pal_changed) {
+      dirty_count = VgaMode13Video::kTileCount;
+    } else {
+      for (std::uint8_t v : dirty) {
+        if (v != 0u) {
+          ++dirty_count;
+        }
       }
     }
-  }
-  if (row != nullptr) {
     row->upscale_ms = 0.0;
     row->composite_ms = 0.0;
     row->dirty_tiles = dirty_count;
@@ -143,15 +155,10 @@ HostStatus EmuSession::status() const {
   };
 }
 
-void EmuSession::run_loop(FrameMailbox& mailbox, HostCommandQueue& cmds,
-                          const LoopOptions& opts) {
-  const std::atomic<bool> never_stop{false};
-  run_loop(mailbox, cmds, opts, never_stop);
-}
-
-void EmuSession::run_loop(FrameMailbox& mailbox, HostCommandQueue& cmds,
-                          const LoopOptions& opts,
-                          const std::atomic<bool>& stop) {
+void EmuSession::run_loop_impl(
+    HostCommandQueue& cmds, const LoopOptions& opts,
+    const std::atomic<bool>& stop,
+    FunctionRef<void(bool&, FrameProfileRow*)> publish_frame) {
   using Clock = std::chrono::steady_clock;
   const auto tick = std::chrono::duration_cast<Clock::duration>(
       std::chrono::duration<double>(kFrameSec));
@@ -189,10 +196,7 @@ void EmuSession::run_loop(FrameMailbox& mailbox, HostCommandQueue& cmds,
     FrameProfileRow row{};
     FrameProfileRow* const row_ptr = opts.profiling ? &row : nullptr;
     run_guest_frame(dt, opts.guest_budget_sec, row_ptr);
-    produce_frame(force_full, row_ptr);
-    mailbox.publish(upscaler_.output_argb(), upscaler_.output_width(),
-                    upscaler_.output_height(), upscaler_.mode(), frame_rects_,
-                    status(), row);
+    publish_frame(force_full, row_ptr);
     if (machine_.exited()) {
       machine_.cheats().restore_noclip(machine_.guest_ram(),
                                        X86Machine::kGuestRamBytes);
@@ -201,8 +205,13 @@ void EmuSession::run_loop(FrameMailbox& mailbox, HostCommandQueue& cmds,
 
     const auto now = Clock::now();
     if (machine_.effective_speed_multiplier() > 1) {
-      std::this_thread::sleep_until(start + min_frame);
-      next_tick = Clock::now() + tick;
+      const auto target = start + min_frame;
+      if (now < target) {
+        std::this_thread::sleep_until(target);
+        next_tick = target + tick;
+      } else {
+        next_tick = now + tick;
+      }
       continue;
     }
     if (now < next_tick) {
@@ -213,6 +222,40 @@ void EmuSession::run_loop(FrameMailbox& mailbox, HostCommandQueue& cmds,
       next_tick = now + tick;
     }
   }
+}
+
+void EmuSession::run_loop(FrameMailbox& mailbox, HostCommandQueue& cmds,
+                          const LoopOptions& opts) {
+  const std::atomic<bool> never_stop{false};
+  run_loop(mailbox, cmds, opts, never_stop);
+}
+
+void EmuSession::run_loop(FrameMailbox& mailbox, HostCommandQueue& cmds,
+                          const LoopOptions& opts,
+                          const std::atomic<bool>& stop) {
+  run_loop_impl(cmds, opts, stop,
+                [this, &mailbox](bool& force_full, FrameProfileRow* row) {
+                  FrameProfiler::Clock::time_point t0;
+                  if (row != nullptr) {
+                    t0 = FrameProfiler::Clock::now();
+                  }
+                  upscaler_.upscale_from_video(
+                      machine_.video(), &machine_.glyph_layer(), force_full);
+                  force_full = false;
+                  if (row != nullptr) {
+                    row->upscale_ms = FrameProfiler::ms_between(
+                        t0, FrameProfiler::Clock::now());
+                    row->composite_ms = 0.0;
+                    row->dirty_tiles = upscaler_.last_dirty_tile_count();
+                  }
+                  // FrameMailbox::mark_dirty_tiles stamps tile IDs idempotently,
+                  // so pass raw upscaler spans directly without sweep-line union.
+                  mailbox.publish(upscaler_.output_argb(),
+                                  upscaler_.output_width(),
+                                  upscaler_.output_height(), upscaler_.mode(),
+                                  upscaler_.dirty_rects(), status(),
+                                  row != nullptr ? *row : FrameProfileRow{});
+                });
 }
 
 void EmuSession::run_gpu_loop(GpuFrameMailbox& mailbox, HostCommandQueue& cmds,
@@ -224,67 +267,30 @@ void EmuSession::run_gpu_loop(GpuFrameMailbox& mailbox, HostCommandQueue& cmds,
 void EmuSession::run_gpu_loop(GpuFrameMailbox& mailbox, HostCommandQueue& cmds,
                               const LoopOptions& opts,
                               const std::atomic<bool>& stop) {
-  using Clock = std::chrono::steady_clock;
-  const auto tick = std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(kFrameSec));
-  const auto min_frame = std::chrono::duration_cast<Clock::duration>(
-      std::chrono::duration<double>(kMinFrameSec));
-  bool force_full = true;
-  drain_audio_ = opts.drain_audio;
-  if (drain_audio_) {
-    discard_buffered_audio(machine_.audio());
-  }
-  std::vector<HostCmd> batch;
-  auto prev = Clock::now();
-  auto next_tick = prev + tick;
-
-  while (true) {
-    const auto start = Clock::now();
-    const double dt = std::clamp(
-        std::chrono::duration<double>(start - prev).count(), kMinFrameSec,
-        kMaxFrameSec);
-    prev = start;
-
-    cmds.drain(batch);
-    for (const HostCmd& cmd : batch) {
-      apply(cmd);
-    }
-    if (stop.load(std::memory_order_acquire)) {
-      quit_ = true;
-    }
-    if (quit_) {
-      machine_.cheats().restore_noclip(machine_.guest_ram(),
-                                       X86Machine::kGuestRamBytes);
-      return;
-    }
-
-    FrameProfileRow row{};
-    FrameProfileRow* const row_ptr = opts.profiling ? &row : nullptr;
-    run_guest_frame(dt, opts.guest_budget_sec, row_ptr);
-    produce_gpu_frame(force_full, mailbox, row_ptr);
-    if (machine_.exited()) {
-      machine_.cheats().restore_noclip(machine_.guest_ram(),
-                                       X86Machine::kGuestRamBytes);
-      return;
-    }
-
-    const auto now = Clock::now();
-    if (machine_.effective_speed_multiplier() > 1) {
-      std::this_thread::sleep_until(start + min_frame);
-      next_tick = Clock::now() + tick;
-      continue;
-    }
-    if (now < next_tick) {
-      std::this_thread::sleep_until(next_tick);
-    }
-    next_tick += tick;
-    if (next_tick < now) {
-      next_tick = now + tick;
-    }
-  }
+  run_loop_impl(cmds, opts, stop,
+                [this, &mailbox](bool& force_full, FrameProfileRow* row) {
+                  produce_gpu_frame(force_full, mailbox, row);
+                });
 }
 
 EmuThread::~EmuThread() { shutdown(); }
+
+template <typename MailboxT>
+void EmuThread::start_with_mailbox(Body body, MailboxT& mailbox) {
+  shutdown();
+  stop_requested_.store(false, std::memory_order_release);
+  finished_.store(false, std::memory_order_release);
+  error_ = nullptr;
+  thread_ = std::thread([this, body = std::move(body), &mailbox] {
+    try {
+      body(stop_requested_);
+    } catch (...) {
+      error_ = std::current_exception();
+    }
+    finished_.store(true, std::memory_order_release);
+    mailbox.notify_waiters();
+  });
+}
 
 void EmuThread::start(EmuSession& session, FrameMailbox& mailbox,
                       HostCommandQueue& cmds,
@@ -307,35 +313,11 @@ void EmuThread::start(EmuSession& session, GpuFrameMailbox& mailbox,
 }
 
 void EmuThread::start(Body body, FrameMailbox& mailbox) {
-  shutdown();
-  stop_requested_.store(false, std::memory_order_release);
-  finished_.store(false, std::memory_order_release);
-  error_ = nullptr;
-  thread_ = std::thread([this, body = std::move(body), &mailbox] {
-    try {
-      body(stop_requested_);
-    } catch (...) {
-      error_ = std::current_exception();
-    }
-    finished_.store(true, std::memory_order_release);
-    mailbox.notify_waiters();
-  });
+  start_with_mailbox(std::move(body), mailbox);
 }
 
 void EmuThread::start(Body body, GpuFrameMailbox& mailbox) {
-  shutdown();
-  stop_requested_.store(false, std::memory_order_release);
-  finished_.store(false, std::memory_order_release);
-  error_ = nullptr;
-  thread_ = std::thread([this, body = std::move(body), &mailbox] {
-    try {
-      body(stop_requested_);
-    } catch (...) {
-      error_ = std::current_exception();
-    }
-    finished_.store(true, std::memory_order_release);
-    mailbox.notify_waiters();
-  });
+  start_with_mailbox(std::move(body), mailbox);
 }
 
 void EmuThread::shutdown() noexcept {

@@ -149,12 +149,18 @@ class X86Machine {
   std::uint64_t irq7_count() const noexcept { return irq7_count_; }
 
  private:
+  static constexpr std::uint16_t kBiosRomSeg = 0xF000u;
+  static constexpr std::uint8_t kTrapBiosInt09 = 0xF3u;
+  static constexpr std::uint8_t kTrapPalBig5Glyph = 0xF4u;
+
   void install_bios_rom();
   void scan_and_install_pal_hooks();
   void advance_pal_speed_counters();
+  void step_intro_skip();
   void handle_bios_int09_trap();
   void handle_pal_big5_glyph_trap();
-  double current_pit_period_sec() const;
+  void update_pit_period() noexcept;
+  double current_pit_period_sec() const noexcept { return pit_period_sec_; }
   std::uint16_t current_pit_ch0_count() const;
   void on_bda_byte_read(std::uint32_t addr);
   void record_idle_poll(bool stop_emu_immediately);
@@ -166,6 +172,10 @@ class X86Machine {
   static int intr_thunk(x86emu_t* emu, std::uint8_t num, unsigned type);
 
   unsigned on_memio(std::uint32_t addr, std::uint32_t* val, unsigned type);
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  unsigned on_memio_slow(std::uint32_t addr, std::uint32_t* val, unsigned type);
   int on_interrupt(std::uint8_t num, unsigned type);
   std::uint8_t port_in8(std::uint16_t port);
   void port_out8(std::uint16_t port, std::uint8_t val);
@@ -201,6 +211,7 @@ class X86Machine {
   std::uint16_t pit_ch0_latched_count_ = 0u;
   std::uint16_t pit_ch0_unlatched_snap_ = 0u;
   std::uint8_t pit_ch0_lo_ = 0u;
+  double pit_period_sec_ = 65536.0 / kPitBaseHz;
   double pit_accum_sec_ = 0.0;
   double audio_accum_sec_ = 0.0;
   std::uint64_t pit_tsc_anchor_ = 0u;
