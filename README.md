@@ -29,7 +29,7 @@
 
 ## Dependencies
 
-On Debian / Ubuntu:
+On Debian / Ubuntu (native Linux build):
 
 ```bash
 sudo apt-get update
@@ -43,6 +43,30 @@ sudo apt-get install -y clang lld llvm
 SDL `2.0.12` or newer is required; with SDL older than `2.0.18`, VSync is unavailable and frames are paced by the host.
 
 If you are on a machine without root privileges where `libpng-dev` is present, run `./scripts/bootstrap_deps.sh` to fetch and unpack `libsdl2-dev` and `libx86emu` locally into untracked `third_party/` (upstream DOSBox `src/opl/dbopl.{h,cpp}` are already vendored in-tree; `bootstrap_deps.sh` only re-extracts them from `apt-get source dosbox` if removed and `deb-src` is enabled).
+
+For **Windows 11 (`pal.exe`) cross-compilation** on Debian / Ubuntu (Linux `-dev` packages such as `libsdl2-dev`, `libx86emu-dev`, and `libpng-dev` are not required because `scripts/build_static_deps.sh` compiles `zlib`, `libpng`, `libx86emu`, and `SDL2` from source for `win64`):
+
+```bash
+sudo apt-get update
+# Default Clang + LLD LTO cross-build (./scripts/build_win64_static.sh --clang-lto):
+sudo apt-get install -y \
+  cmake make curl python3 xz-utils ca-certificates \
+  clang lld llvm \
+  mingw-w64-common mingw-w64-x86-64-dev \
+  gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+
+# Alternative MinGW-w64 GCC cross-build (./scripts/build_win64_static.sh --gcc; no clang/lld/llvm needed):
+sudo apt-get install -y \
+  cmake make curl python3 xz-utils ca-certificates \
+  mingw-w64-common mingw-w64-x86-64-dev \
+  gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix \
+  binutils-mingw-w64-x86-64
+
+# Optional: run pal_tests.exe under Wine during --test / ctest:
+sudo apt-get install -y wine64
+```
+
+Without root privileges (or if the `mingw-w64` packages are not installed system-wide), `scripts/ensure_mingw64.sh` automatically downloads and extracts the required MinGW-w64 `.deb` packages into untracked `third_party/mingw64/` via `apt-get download` and `dpkg-deb`.
 
 ## Building
 
@@ -147,7 +171,7 @@ Cross-compile (or natively build under MSYS2 MinGW-w64) a self-contained `x86_64
 # => build-win64/pal.exe, build-win64/THIRD_PARTY_LICENSES.txt, build-win64/pal-win64-portable.zip
 ```
 
-- **Rootless MinGW-w64 Bootstrap**: If `/usr/x86_64-w64-mingw32` is not installed system-wide, `scripts/ensure_mingw64.sh` automatically unpacks Debian/Ubuntu's `mingw-w64-x86-64-dev`, `gcc-mingw-w64-x86-64-posix`, and `g++-mingw-w64-x86-64-posix` archives into untracked `third_party/mingw64/`.
+- **Cross-Build Prerequisites & Rootless MinGW-w64 Bootstrap**: Install the Debian/Ubuntu cross-build packages listed in [Dependencies](#dependencies) (Linux `-dev` packages are not needed). If `/usr/x86_64-w64-mingw32` is not installed system-wide, `scripts/ensure_mingw64.sh` automatically unpacks Debian/Ubuntu's `mingw-w64-common`, `mingw-w64-x86-64-dev`, `gcc-mingw-w64-x86-64-posix`, and `g++-mingw-w64-x86-64-posix` (plus `binutils-mingw-w64-x86-64` under `--gcc`) archives into untracked `third_party/mingw64/`. Install optional `wine64` to run `pal_tests.exe` via `--test`.
 - **Windows 11 Subsystem, Manifest & Security Hardening**:
   - `pal.exe` links as `IMAGE_SUBSYSTEM_WINDOWS_GUI` (no console flash when double-clicked in File Explorer) while attaching automatically to a parent `wt.exe` / PowerShell / `cmd.exe` console when run from a terminal.
   - Embeds `src/win32/pal.manifest` declaring `PerMonitorV2` DPI awareness and `<activeCodePage>UTF-8</activeCodePage>`, parses `CommandLineToArgvW` UTF-16 CLI arguments to UTF-8, and links with `HIGH_ENTROPY_VA`, `DYNAMIC_BASE`, `NX_COMPAT`, `--no-insert-timestamp`, and `16 MB` stack reserve.

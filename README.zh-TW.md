@@ -29,7 +29,7 @@
 
 ## 相依套件
 
-在 Debian / Ubuntu 系統上安裝建置相依套件：
+在 Debian / Ubuntu 系統上安裝原生 Linux 建置相依套件：
 
 ```bash
 sudo apt-get update
@@ -43,6 +43,30 @@ sudo apt-get install -y clang lld llvm
 需求 SDL 版本為 `2.0.12` 以上；若使用早於 `2.0.18` 的 SDL 版本，則無法啟用垂直同步（VSync），影格將一律由宿主端進行時間步調控制。
 
 若您在無 root 權限的機器上建置（且系統已具備 `libpng-dev`），可執行 `./scripts/bootstrap_deps.sh`，將 `libsdl2-dev` 與 `libx86emu` 自動下載並解壓縮至未納入版本控制的本機 `third_party/`（上游 DOSBox 的 `src/opl/dbopl.{h,cpp}` 已內建於儲存庫中；僅在移除且啟用 `deb-src` 時才會重新從 `apt-get source dosbox` 擷取）。
+
+若要在 Debian / Ubuntu 系統上進行 **Windows 11（`pal.exe`）交叉編譯**（無須安裝 Linux 版 `libsdl2-dev`、`libx86emu-dev`、`libpng-dev` 等 `-dev` 套件，`scripts/build_static_deps.sh` 會自動為 `win64` 從原始碼編譯 `zlib`、`libpng`、`libx86emu` 與 `SDL2`）：
+
+```bash
+sudo apt-get update
+# 預設 Clang + LLD LTO 交叉建置（./scripts/build_win64_static.sh --clang-lto）：
+sudo apt-get install -y \
+  cmake make curl python3 xz-utils ca-certificates \
+  clang lld llvm \
+  mingw-w64-common mingw-w64-x86-64-dev \
+  gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+
+# 替代方案 MinGW-w64 GCC 交叉建置（./scripts/build_win64_static.sh --gcc；無須 clang/lld/llvm）：
+sudo apt-get install -y \
+  cmake make curl python3 xz-utils ca-certificates \
+  mingw-w64-common mingw-w64-x86-64-dev \
+  gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix \
+  binutils-mingw-w64-x86-64
+
+# 選用：於 --test／ctest 期間透過 Wine 執行 pal_tests.exe：
+sudo apt-get install -y wine64
+```
+
+若無 root 權限（或未於系統全域安裝 `mingw-w64` 套件），`scripts/ensure_mingw64.sh` 會自動透過 `apt-get download` 與 `dpkg-deb` 下載並解壓縮所需的 MinGW-w64 `.deb` 套件至未納入版本控制的 `third_party/mingw64/`。
 
 ## 編譯建置
 
@@ -147,7 +171,7 @@ ctest --test-dir build-tsan --output-on-failure
 # => build-win64/pal.exe、build-win64/THIRD_PARTY_LICENSES.txt、build-win64/pal-win64-portable.zip
 ```
 
-- **免 Root 自動部署 MinGW-w64 工具鏈**：若系統未安裝全域 `/usr/x86_64-w64-mingw32` sysroot，`scripts/ensure_mingw64.sh` 會自動解壓縮 Debian/Ubuntu 的 `mingw-w64-x86-64-dev`、`gcc-mingw-w64-x86-64-posix` 與 `g++-mingw-w64-x86-64-posix` 套件至未納入版本控制的 `third_party/mingw64/`。
+- **交叉建置相依套件與免 Root 自動部署 MinGW-w64 工具鏈**：請先安裝[相依套件](#相依套件)所列之 Debian/Ubuntu 交叉編譯套件（無須安裝 Linux `-dev` 套件）。若系統未安裝全域 `/usr/x86_64-w64-mingw32` sysroot，`scripts/ensure_mingw64.sh` 會自動解壓縮 Debian/Ubuntu 的 `mingw-w64-common`、`mingw-w64-x86-64-dev`、`gcc-mingw-w64-x86-64-posix` 與 `g++-mingw-w64-x86-64-posix`（使用 `--gcc` 時另含 `binutils-mingw-w64-x86-64`）套件至未納入版本控制的 `third_party/mingw64/`。若需於 `--test` 執行 `pal_tests.exe`，可另外安裝選用的 `wine64`。
 - **Windows 11 子系統、應用程式資訊清單與安全性強化**：
   - `pal.exe` 連結為 `IMAGE_SUBSYSTEM_WINDOWS_GUI`（檔案總管雙擊不閃黑窗），從 `wt.exe`／PowerShell／`cmd.exe` 執行時會自動掛接回父層主控台輸出訊息。
   - 內嵌 `src/win32/pal.manifest`，宣告 `PerMonitorV2` 多螢幕高 DPI 感知與 `<activeCodePage>UTF-8</activeCodePage>`，使用 `CommandLineToArgvW` 轉換 UTF-8 命令列參數，並啟用 `HIGH_ENTROPY_VA`、`DYNAMIC_BASE`、`NX_COMPAT`、`--no-insert-timestamp` 與 `16 MB` 堆疊保留空間。
