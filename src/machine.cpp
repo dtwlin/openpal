@@ -231,6 +231,11 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   pal_tick_b_lin_ = 0u;
   pal_glyph_hooked_ = false;
   pal_glyph_fn_lin_ = 0u;
+  pal_screen_hooks_installed_ = false;
+  pal_rle_num_hooked_ = false;
+  pal_rle_num_target_seg_ = 0u;
+  pal_rle_num_target_off_ = 0u;
+  pal_battle_exp_hooked_ = false;
   intro_skip_sent_ = false;
   intro_skip_boosting_ = false;
   intro_skip_space_held_ = false;
@@ -1113,6 +1118,10 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
 
     case kTrapPalRleNum:
       handle_pal_rle_num_trap();
+      return 1;
+
+    case kTrapPalBattleExp:
+      handle_pal_battle_exp_trap();
       return 1;
 
     // Vector guest-hooked interrupts through guest IVT:

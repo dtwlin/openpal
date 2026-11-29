@@ -1566,6 +1566,7 @@ void test_machine_audio_video_xms_comprehensive() {
     cfg.speed_multiplier = 4;
     cfg.deterministic = true;
     cfg.cheats.god_mode = true;
+    cfg.cheats.xp_mult = 5;
     X86Machine m(cfg);
     EXT_TRUE(m.boot("M.COM"));
     EXT_TRUE(!m.guest_hooked_int09());
@@ -1642,6 +1643,25 @@ void test_machine_audio_video_xms_comprehensive() {
     static constexpr std::uint8_t kSynthRleStub[] = {0xCAu, 0x10u, 0x00u};  // retf 0x10
     std::memcpy(m.guest_ram() + rle_stub_lin, kSynthRleStub, sizeof(kSynthRleStub));
 
+    // Place synthetic `PAL_AwardBattleExp(int16_t* pExpGained)` matching the
+    // exact QuickBASIC entry signature so trap 0xF8 installs and runs!
+    const std::uint32_t exp_fn_lin = start_lin + 0x28800u;
+    const std::uint16_t qb_stub_seg = static_cast<std::uint16_t>((start_lin + 0x27000u) >> 4);
+    m.guest_ram()[(static_cast<std::uint32_t>(qb_stub_seg) << 4) + 0x1C97u] = 0xCBu;  // retf
+    const std::uint8_t kSynthBattleExpFn[] = {
+        0xB9u, 0x38u, 0x00u,                    // mov cx, 0x0038 -> patched to CD F8 90
+        0xBBu, 0x01u, 0x00u,                    // mov bx, 0x0001
+        0x9Au, 0x97u, 0x1Cu,
+        static_cast<std::uint8_t>(qb_stub_seg & 0xFFu),
+        static_cast<std::uint8_t>(qb_stub_seg >> 8),
+        0xC7u, 0x46u, 0xECu, 0x4Cu, 0x00u,      // mov word [bp-14h], 0x4C
+        0xC7u, 0x46u, 0xEAu, 0x3Cu, 0x00u,      // mov word [bp-16h], 0x3C
+        0xC7u, 0x46u, 0xE8u, 0x08u, 0x00u,      // mov word [bp-18h], 0x08
+        0xC7u, 0x46u, 0xE6u, 0xFFu, 0xFFu,      // mov word [bp-1Ah], 0xFFFF
+        0xCAu, 0x02u, 0x00u,                    // retf 2
+    };
+    std::memcpy(m.guest_ram() + exp_fn_lin, kSynthBattleExpFn, sizeof(kSynthBattleExpFn));
+
     // Inject modifier-only key first to verify INT 09h modifier filter does NOT enqueue a key,
     // then shifted 'a' -> 'A', plus a 1-byte SB DMA probe so IRQ0, IRQ1, IRQ7 all fire!
     m.inject_key_scancode(0x2Au, true);   // Left Shift (make)
@@ -1674,6 +1694,11 @@ void test_machine_audio_video_xms_comprehensive() {
     EXT_EQ(m.guest_ram()[restore_fn_lin + 1], 0xF6u);
     EXT_EQ(m.guest_ram()[rle_site_lin + 19u + 0u], 0xCDu);
     EXT_EQ(m.guest_ram()[rle_site_lin + 19u + 1u], 0xF7u);
+    EXT_TRUE(m.pal_battle_exp_hooked());
+    EXT_TRUE(m.cheats().battle_exp_hooked());
+    EXT_EQ(m.guest_ram()[exp_fn_lin + 0u], 0xCDu);
+    EXT_EQ(m.guest_ram()[exp_fn_lin + 1u], 0xF8u);
+    EXT_EQ(m.guest_ram()[exp_fn_lin + 2u], 0x90u);
     EXT_EQ(std::string(font_scale_mode_name(FontScaleMode::Unscaled)), "unscaled");
     EXT_EQ(std::string(font_scale_mode_name(FontScaleMode::Scaled)), "scaled");
     EXT_EQ(std::string(font_scale_mode_name(FontScaleMode::Hd4x)), "hd4x");
@@ -1817,6 +1842,80 @@ void test_machine_audio_video_xms_comprehensive() {
     call_glyph.push_back(static_cast<std::uint8_t>(rle_cseg >> 8));
     EXT_EQ(static_cast<std::uint16_t>(0x0100u + call_glyph.size()), ret_off);
     call_glyph.insert(call_glyph.end(), {0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u});
+
+    // Exercise hooked `PAL_AwardBattleExp` (`0xF8`) BEFORE `call_glyph` exits via INT 21h 4Ch:
+    //  1. Normal case (raw=100, x5 -> *pExpGained == 500, CX == 0x0038)
+    //  2. Zero case (raw=0 -> stays 0)
+    //  3. Overflow case (raw=1000, x50 -> *pExpGained == 32767, living hero 0
+    //     primary + secondary dwExp pre-boosted by 17233, dead hero 1 untouched!)
+    {
+      const std::uint16_t exp_fn_seg = static_cast<std::uint16_t>(exp_fn_lin >> 4);
+      const std::uint16_t exp_fn_off = static_cast<std::uint16_t>(exp_fn_lin & 0x0Fu);
+      const std::uint16_t dgroup_seg = 0x5000u;
+      const std::uint32_t dgroup_lin = static_cast<std::uint32_t>(dgroup_seg) << 4;
+      const std::uint16_t arrays_seg = 0x5400u;
+      const std::uint32_t arrays_lin = static_cast<std::uint32_t>(arrays_seg) << 4;
+      // Party array at arrays_seg:0x0000 (stride 10): slot 0 = hero 0, slot 1 = hero 1
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x0E2Cu, 1u);  // wMaxPartyMemberIndex = 1
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x049Cu + 0x02u, arrays_seg);
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x049Cu + 0x0Au, 0x0000u);
+      ext_write_le16(m.guest_ram() + arrays_lin + 0u, 0u);   // hero 0
+      ext_write_le16(m.guest_ram() + arrays_lin + 10u, 1u);  // hero 1
+      // PlayerRoles at arrays_seg:0x0100 (stride 6): HP at field 9 (+0x6C)
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x0976u + 0x02u, arrays_seg);
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x0976u + 0x0Au, 0x0100u);
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x0976u + 0x12u, 6u);
+      ext_write_le16(m.guest_ram() + arrays_lin + 0x0100u + 0x6Cu + 0u, 100u);  // hero 0 alive
+      ext_write_le16(m.guest_ram() + arrays_lin + 0x0100u + 0x6Cu + 2u, 0u);    // hero 1 dead
+      // AllExperience at arrays_seg:0x0600 (8 stats x 6 heroes x 8 bytes, stride 6)
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x0862u + 0x02u, arrays_seg);
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x0862u + 0x0Au, 0x0600u);
+      ext_write_le16(m.guest_ram() + dgroup_lin + 0x0862u + 0x12u, 6u);
+      const std::uint32_t exp_arr = arrays_lin + 0x0600u;
+      ext_write_le32(m.guest_ram() + exp_arr + (0u * 6u + 0u) * 8u, 1000u);  // hero 0 primary
+      ext_write_le32(m.guest_ram() + exp_arr + (0u * 6u + 1u) * 8u, 500u);   // hero 1 primary
+      ext_write_le16(m.guest_ram() + exp_arr + (1u * 6u + 0u) * 8u + 6u, 3u);  // hero 0 stat1 wCount=3
+      ext_write_le16(m.guest_ram() + exp_arr + (3u * 6u + 0u) * 8u + 6u, 1u);  // hero 0 stat3 wCount=1
+
+      auto run_battle_exp = [&](std::uint16_t raw_val) {
+        ext_write_le16(m.guest_ram() + dgroup_lin + 0x0E42u, raw_val);
+        std::vector<std::uint8_t> call_exp = {
+            0xB8u,
+            static_cast<std::uint8_t>(dgroup_seg & 0xFFu),
+            static_cast<std::uint8_t>(dgroup_seg >> 8),
+            0x8Eu, 0xD8u,              // mov ds, dgroup_seg
+            0xBDu, 0x00u, 0x0Fu,       // mov bp, 0x0F00 (scratch frame for tail writes)
+            0x31u, 0xC9u,              // xor cx, cx (trap must set CX = 0x0038)
+            0x68u, 0x42u, 0x0Eu,       // push 0x0E42 (&wBattleExp)
+            0x9Au,
+            static_cast<std::uint8_t>(exp_fn_off & 0xFFu),
+            static_cast<std::uint8_t>(exp_fn_off >> 8),
+            static_cast<std::uint8_t>(exp_fn_seg & 0xFFu),
+            static_cast<std::uint8_t>(exp_fn_seg >> 8),
+            0x89u, 0x0Eu, 0x50u, 0x0Eu,  // mov [0x0E50], cx (verify CX == 0x0038)
+            0xEBu, 0xFEu,                // jmp $
+        };
+        m.load_synthetic_code(0x4000u, 0x0300u, call_exp, 0x4000u, 0x0FFEu);
+        m.step_instructions(100);
+      };
+
+      run_battle_exp(100u);
+      EXT_EQ(ext_read_le16(m.guest_ram() + dgroup_lin + 0x0E42u), 500u);
+      EXT_EQ(ext_read_le16(m.guest_ram() + dgroup_lin + 0x0E50u), 0x0038u);
+
+      run_battle_exp(0u);
+      EXT_EQ(ext_read_le16(m.guest_ram() + dgroup_lin + 0x0E42u), 0u);
+
+      CheatConfig ovf_cfg = m.cheats().config();
+      ovf_cfg.xp_mult = 50;
+      m.cheats().set_config(ovf_cfg);
+      run_battle_exp(1000u);
+      EXT_EQ(ext_read_le16(m.guest_ram() + dgroup_lin + 0x0E42u), 32767u);
+      EXT_EQ(ext_read_le32(m.guest_ram() + exp_arr + (0u * 6u + 0u) * 8u), 1000u + 17233u);
+      EXT_EQ(ext_read_le32(m.guest_ram() + exp_arr + (1u * 6u + 0u) * 8u), (17233u * 2u * 3u) / 4u);
+      EXT_EQ(ext_read_le32(m.guest_ram() + exp_arr + (3u * 6u + 0u) * 8u), (17233u * 2u * 1u) / 4u);
+      EXT_EQ(ext_read_le32(m.guest_ram() + exp_arr + (0u * 6u + 1u) * 8u), 500u);
+    }
 
     // Paint matching 0x5F VRAM under (16,16) so hooked 0x286D0 glyph reconciles live
     for (int r = 0; r < 15; ++r) {
@@ -2193,6 +2292,10 @@ void test_vfs_manifest_cheats_gpu_upscaler_cli() {
     constexpr std::uint32_t kDgroup = 0x20000u;
     std::memcpy(ram.data() + kDgroup + 0x11D0u, "MUS.MKF", 7);
     ext_write_le32(ram.data() + kDgroup + 0x0E08u, 250u);  // dwCash
+    // QuickBASIC AllExperience descriptor at DGROUP+0x0862 -> 0x3400:0x0000
+    ext_write_le16(ram.data() + kDgroup + 0x0862u + 0x02u, 0x3400u);
+    ext_write_le16(ram.data() + kDgroup + 0x0862u + 0x0Au, 0x0000u);
+    ext_write_le32(ram.data() + 0x34000u, 100u);
     constexpr std::uint32_t kRoles = 0x35000u;
     for (int i = 0; i < 6; ++i) {
       ext_write_le16(ram.data() + kRoles + 3u * 12u + i * 2, CheatEngine::kHeroNameIds[static_cast<std::size_t>(i)]);
@@ -2203,12 +2306,16 @@ void test_vfs_manifest_cheats_gpu_upscaler_cli() {
     CheatConfig cc;
     cc.inf_cash = true;
     cc.inf_hp = true;
+    cc.xp_mult = 4;
     CheatEngine ce(cc);
     XmsManager xms;
     Keyboard8042 kbd;
     ce.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);
     EXT_TRUE(ce.anchored());
     EXT_EQ(ext_read_le32(ram.data() + kDgroup + 0x0E08u), 9999999u);
+    ext_write_le32(ram.data() + 0x34000u, 125u);
+    ce.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);
+    EXT_EQ(ext_read_le32(ram.data() + 0x34000u), 200u);
 
     // .RPG load observation via on_file_io
     ce.reset();

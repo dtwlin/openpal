@@ -1771,10 +1771,25 @@ void test_cheats() {
   EXPECT_EQ(read_le16(ram.data() + kSaveBase + CheatEngine::kSaveOffExp), 100u + 100u);
   // Spike guards (>= 500000 gold delta, >= 20000 EXP delta) must NOT be multiplied
   write_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffCash, 12345u + 500u + 600000u);
-  write_le16(ram.data() + kSaveBase + CheatEngine::kSaveOffExp, 100u + 100u + 25000u);
+  write_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp, 100u + 100u + 25000u);
   eng2.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);
   EXPECT_EQ(read_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffCash), 12345u + 500u + 600000u);
-  EXPECT_EQ(read_le16(ram.data() + kSaveBase + CheatEngine::kSaveOffExp), 100u + 100u + 25000u);
+  EXPECT_EQ(read_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp), 100u + 100u + 25000u);
+  // 32-bit dwExp (> 65535) must not truncate to 16-bit or cap at 65000
+  write_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp, 70000u);
+  eng2.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);  // spike guard -> baseline 70000
+  EXPECT_EQ(read_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp), 70000u);
+  write_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp, 70000u + 500u);
+  eng2.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);
+  EXPECT_EQ(read_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp), 70000u + 2500u);
+  // When PAL_AwardBattleExp hook is active, polling EXP multiplier must skip
+  // to avoid double-multiplying battle EXP.
+  eng2.set_battle_exp_hooked(true);
+  EXPECT_TRUE(eng2.battle_exp_hooked());
+  write_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp, 72500u + 100u);
+  eng2.tick(ram.data(), ram.size(), xms, kbd, 0x0400u);
+  EXPECT_EQ(read_le32(ram.data() + kSaveBase + CheatEngine::kSaveOffExp), 72600u);
+  eng2.set_battle_exp_hooked(false);
 
   // Sibling anchor invalidation when PlayerRoles signature disappears (re-validated every 60 frames)
   write_le16(ram.data() + kRolesLin + 3u * 12u, 0xFFFFu);

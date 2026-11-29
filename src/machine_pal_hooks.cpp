@@ -52,6 +52,31 @@ constexpr std::uint8_t kPalRleNumPrefix[19] = {
 };
 constexpr std::uint8_t kPalRleNumSuffix[4] = {0x83u, 0x6Eu, 0xE6u, 0x06u};
 
+// PAL!.EXE unpacked `PAL_AwardBattleExp(int16_t* pExpGained)` entry signature
+// (`0x10587` in unpacked image): QuickBASIC frame setup (`mov cx, 0x38;
+// mov bx, 1; lcall <seg>:0x1C97`) followed by the victory EXP dialog geometry
+// constants (`x=0x4C, y=0x3C, w=8, -1`). The 2-byte segment after `9A 97 1C`
+// is relocated by the DOS loader and wildcarded during matching.
+constexpr std::uint8_t kPalBattleExpHead[9] = {
+    0xB9u, 0x38u, 0x00u, 0xBBu, 0x01u, 0x00u, 0x9Au, 0x97u, 0x1Cu,
+};
+constexpr std::uint8_t kPalBattleExpTail[20] = {
+    0xC7u, 0x46u, 0xECu, 0x4Cu, 0x00u, 0xC7u, 0x46u, 0xEAu, 0x3Cu, 0x00u,
+    0xC7u, 0x46u, 0xE8u, 0x08u, 0x00u, 0xC7u, 0x46u, 0xE6u, 0xFFu, 0xFFu,
+};
+constexpr std::uint16_t kPalBattleExpPrologueCx = 0x0038u;
+
+// PAL!.EXE QuickBASIC DGROUP offsets used by `handle_pal_battle_exp_trap()`
+// when `base_exp * xp_mult > 32767` needs overflow pre-addition into 32-bit
+// `AllExperience[stat][hero].dwExp` before `PAL_AwardBattleExp` runs.
+constexpr std::uint16_t kDgroupPartyDescOff = 0x049Cu;
+constexpr std::uint16_t kDgroupExpDescOff = 0x0862u;
+constexpr std::uint16_t kDgroupRolesDescOff = 0x0976u;
+constexpr std::uint16_t kDgroupMaxPartyIdxOff = 0x0E2Cu;
+constexpr std::uint16_t kQbDescSegOff = 0x02u;
+constexpr std::uint16_t kQbDescAdjOff = 0x0Au;
+constexpr std::uint16_t kQbDescDim0StrideOff = 0x12u;
+
 // `--skip-intro` synthetic Space tap countdowns (XT Set 1 scancode 0x39).
 constexpr std::uint8_t kXtScancodeSpace = 0x39u;
 
@@ -258,6 +283,44 @@ void X86Machine::scan_and_install_pal_hooks() {
       pal_rle_num_hooked_ = true;
     }
   }
+
+  // 5. Hook PAL!.EXE's `PAL_AwardBattleExp(int16_t* pExpGained)` entry when
+  //    `--cheat-xp-mult` > 1 so battle EXP is multiplied BEFORE the victory
+  //    dialog displays it, BEFORE primary & secondary stat EXP are awarded,
+  //    and BEFORE the native level-up loop immediately consumes ExpTable[lv].
+  if (!pal_battle_exp_hooked_ && pal_ticks_found_ &&
+      cheats_.config().xp_mult > 1) {
+    const std::uint8_t* scan = guest_ram_.data() + start_lin;
+    const std::uint8_t* const img_end = guest_ram_.data() + kConvMemEndLin;
+    constexpr std::size_t kSigLen =
+        sizeof(kPalBattleExpHead) + 2u + sizeof(kPalBattleExpTail);
+    while (scan < img_end) {
+      const auto* hit = util::find_bytes(scan, img_end, kPalBattleExpHead);
+      if (hit == img_end) {
+        break;
+      }
+      const auto fn_lin = static_cast<std::uint32_t>(hit - guest_ram_.data());
+      if (fn_lin + kSigLen <= kConvMemEndLin &&
+          std::equal(std::begin(kPalBattleExpTail), std::end(kPalBattleExpTail),
+                     guest_ram_.data() + fn_lin + sizeof(kPalBattleExpHead) +
+                         2u)) {
+        // Patch `mov cx, 0x0038` (`B9 38 00`, zero relocations) ->
+        // `int 0xF8; nop` (`CD F8 90`).
+        guest_ram_[fn_lin + 0u] = 0xCDu;
+        guest_ram_[fn_lin + 1u] = kTrapPalBattleExp;
+        guest_ram_[fn_lin + 2u] = 0x90u;
+        pal_battle_exp_hooked_ = true;
+        cheats_.set_battle_exp_hooked(true);
+        if (hook_trace_enabled()) {
+          std::cerr << "[pal-hook] hooked PAL_AwardBattleExp at 0x" << std::hex
+                    << fn_lin << std::dec
+                    << " (xp_mult=" << cheats_.config().xp_mult << ")\n";
+        }
+        break;
+      }
+      scan = hit + 1;
+    }
+  }
 }
 
 void X86Machine::handle_pal_big5_glyph_trap() {
@@ -430,6 +493,154 @@ void X86Machine::handle_pal_rle_num_trap() {
   emu_->x86.R_SP = sp_ip;
   x86emu_set_seg_register(emu_, emu_->x86.R_CS_SEL, pal_rle_num_target_seg_);
   emu_->x86.R_IP = pal_rle_num_target_off_;
+}
+
+void X86Machine::handle_pal_battle_exp_trap() {
+  // Emulate the replaced 3-byte entry instruction `mov cx, 0x0038` (no flags).
+  emu_->x86.R_CX = kPalBattleExpPrologueCx;
+
+  const int mult = cheats_.config().xp_mult;
+  if (mult <= 1) {
+    return;
+  }
+
+  // Far-call entry stack before QuickBASIC B$ENFA runs:
+  //   SS:[SP+0] = ret IP, SS:[SP+2] = ret CS, SS:[SP+4] = DS-near &wExpGained.
+  const std::uint32_t ss_sp =
+      util::real_mode_linear(emu_->x86.R_SS, emu_->x86.R_SP);
+  if (ss_sp + 6u > guest_ram_.size()) {
+    return;
+  }
+  const std::uint16_t arg_off = util::read_le16(guest_ram_.data() + ss_sp + 4u);
+  const std::uint32_t ds_base = static_cast<std::uint32_t>(emu_->x86.R_DS) << 4;
+  const std::uint32_t exp_arg_lin = ds_base + arg_off;
+  if (exp_arg_lin + 2u > guest_ram_.size()) {
+    return;
+  }
+
+  const auto raw_exp = static_cast<std::int16_t>(
+      util::read_le16(guest_ram_.data() + exp_arg_lin));
+  if (raw_exp <= 0) {
+    return;
+  }
+
+  constexpr std::uint64_t kMaxBoostedBattleExp = 10000000u;
+  constexpr std::uint64_t kMaxInt16Exp = 32767u;
+  const std::uint64_t boosted = std::min<std::uint64_t>(
+      static_cast<std::uint64_t>(raw_exp) * static_cast<std::uint64_t>(mult),
+      kMaxBoostedBattleExp);
+  const std::uint16_t arg_exp =
+      static_cast<std::uint16_t>(std::min<std::uint64_t>(boosted, kMaxInt16Exp));
+  util::write_le16(guest_ram_.data() + exp_arg_lin, arg_exp);
+
+  // `PAL_AwardBattleExp` sign-extends `*pExpGained` (`int16_t`), so values
+  // above 32767 cannot fit in `*pExpGained` without going negative. Pre-add
+  // the overflow (`boosted - 32767`) directly into each living party member's
+  // 32-bit `AllExperience[stat][hero].dwExp` so `PAL_AwardBattleExp` still
+  // awards the full multiplied EXP and triggers all earned level-ups natively.
+  if (boosted > kMaxInt16Exp &&
+      ds_base + kDgroupMaxPartyIdxOff + 2u <= kConvMemEndLin) {
+    const std::uint64_t overflow = boosted - kMaxInt16Exp;
+    const auto max_party_idx = static_cast<std::int16_t>(
+        util::read_le16(guest_ram_.data() + ds_base + kDgroupMaxPartyIdxOff));
+    const std::uint16_t party_seg = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupPartyDescOff + kQbDescSegOff);
+    const std::uint16_t party_off = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupPartyDescOff + kQbDescAdjOff);
+    const std::uint16_t roles_seg = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupRolesDescOff + kQbDescSegOff);
+    const std::uint16_t roles_off = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupRolesDescOff + kQbDescAdjOff);
+    const std::uint16_t roles_stride = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupRolesDescOff + kQbDescDim0StrideOff);
+    const std::uint16_t exp_seg = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupExpDescOff + kQbDescSegOff);
+    const std::uint16_t exp_off = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupExpDescOff + kQbDescAdjOff);
+    const std::uint16_t exp_stride = util::read_le16(
+        guest_ram_.data() + ds_base + kDgroupExpDescOff + kQbDescDim0StrideOff);
+
+    if (max_party_idx >= 0 && max_party_idx <= 4 && party_seg != 0u &&
+        roles_seg != 0u && exp_seg != 0u && roles_stride == 6u &&
+        exp_stride == 6u) {
+      auto exp_entry_lin = [&](int stat, int hero) -> std::uint32_t {
+        const auto disp = static_cast<std::uint16_t>(
+            (stat * static_cast<int>(exp_stride) + hero) * 8);
+        return util::real_mode_linear(
+            exp_seg, static_cast<std::uint16_t>(exp_off + disp));
+      };
+      auto add_dw_exp = [&](std::uint32_t entry_lin, std::uint64_t extra) {
+        if (entry_lin + 8u <= kConvMemEndLin) {
+          const auto cur = static_cast<std::int32_t>(
+              util::read_le32(guest_ram_.data() + entry_lin));
+          const std::int64_t next = std::min<std::int64_t>(
+              static_cast<std::int64_t>(cur) + static_cast<std::int64_t>(extra),
+              1000000000LL);
+          util::write_le32(guest_ram_.data() + entry_lin,
+                           static_cast<std::uint32_t>(next));
+        }
+      };
+
+      for (int p = 0; p <= static_cast<int>(max_party_idx); ++p) {
+        const std::uint32_t party_lin = util::real_mode_linear(
+            party_seg,
+            static_cast<std::uint16_t>(party_off + static_cast<std::uint16_t>(p * 10)));
+        if (party_lin + 2u > kConvMemEndLin) {
+          continue;
+        }
+        const auto hero = static_cast<std::int16_t>(
+            util::read_le16(guest_ram_.data() + party_lin));
+        if (hero < 0 || hero >= CheatEngine::kMaxHeroes) {
+          continue;
+        }
+        // Living-member check: `PlayerRoles.rgwHP[hero] > 0` (field 9).
+        const auto hp_disp = static_cast<std::uint16_t>(
+            (9 * static_cast<int>(roles_stride) + static_cast<int>(hero)) * 2);
+        const std::uint32_t hp_lin = util::real_mode_linear(
+            roles_seg, static_cast<std::uint16_t>(roles_off + hp_disp));
+        if (hp_lin + 2u > kConvMemEndLin) {
+          continue;
+        }
+        const auto hp = static_cast<std::int16_t>(
+            util::read_le16(guest_ram_.data() + hp_lin));
+        if (hp <= 0) {
+          continue;
+        }
+
+        add_dw_exp(exp_entry_lin(0, hero), overflow);
+
+        std::int64_t total_count = 0;
+        for (int s = 1; s <= 7; ++s) {
+          const std::uint32_t lin = exp_entry_lin(s, hero);
+          if (lin + 8u <= kConvMemEndLin) {
+            total_count += static_cast<std::int16_t>(
+                util::read_le16(guest_ram_.data() + lin + 6u));
+          }
+        }
+        if (total_count <= 0) {
+          total_count = 1;
+        }
+        for (int s = 1; s <= 7; ++s) {
+          const std::uint32_t lin = exp_entry_lin(s, hero);
+          if (lin + 8u <= kConvMemEndLin) {
+            const auto count = static_cast<std::int16_t>(
+                util::read_le16(guest_ram_.data() + lin + 6u));
+            if (count > 0) {
+              const std::uint64_t sec_extra =
+                  (overflow * 2u * static_cast<std::uint64_t>(count)) /
+                  static_cast<std::uint64_t>(total_count);
+              add_dw_exp(lin, sec_extra);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (hook_trace_enabled()) {
+    std::cerr << "[pal-hook] PAL_AwardBattleExp raw=" << raw_exp << " x" << mult
+              << " -> boosted=" << boosted << " (arg=" << arg_exp << ")\n";
+  }
 }
 
 void X86Machine::advance_pal_speed_counters() {

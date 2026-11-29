@@ -72,6 +72,10 @@ class CheatEngine {
 
   void set_config(const CheatConfig& cfg);
   const CheatConfig& config() const noexcept { return cfg_; }
+  void set_battle_exp_hooked(bool hooked) noexcept {
+    battle_exp_hooked_ = hooked;
+  }
+  bool battle_exp_hooked() const noexcept { return battle_exp_hooked_; }
   void reset(std::uint8_t* ram = nullptr, std::size_t ram_size = 0);
 
   // Immediately restores patched obstacle-check bytes if active.
@@ -143,7 +147,8 @@ class CheatEngine {
   bool have_prev_cash_ = false;
   std::uint32_t prev_cash_ = 0u;
   bool have_prev_exp_ = false;
-  std::array<std::uint16_t, kMaxHeroes> prev_exp_{};
+  std::array<std::uint32_t, kMaxHeroes> prev_exp_{};
+  bool battle_exp_hooked_ = false;
 
   // Optional dynamic obstacle-check patch site for Shift-gated --cheat-noclip
   std::uint32_t noclip_site_lin_ = 0u;

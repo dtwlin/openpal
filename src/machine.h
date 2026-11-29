@@ -144,6 +144,7 @@ class X86Machine {
   const CaseInsensitiveVfs& vfs() const { return vfs_; }
 
   bool pal_hooks_installed() const noexcept { return pal_ticks_found_; }
+  bool pal_battle_exp_hooked() const noexcept { return pal_battle_exp_hooked_; }
   std::uint64_t irq0_count() const noexcept { return irq0_count_; }
   std::uint64_t irq1_count() const noexcept { return irq1_count_; }
   std::uint64_t irq7_count() const noexcept { return irq7_count_; }
@@ -155,6 +156,7 @@ class X86Machine {
   static constexpr std::uint8_t kTrapPalSaveScreen = 0xF5u;
   static constexpr std::uint8_t kTrapPalRestoreScreen = 0xF6u;
   static constexpr std::uint8_t kTrapPalRleNum = 0xF7u;
+  static constexpr std::uint8_t kTrapPalBattleExp = 0xF8u;
 
   void install_bios_rom();
   void scan_and_install_pal_hooks();
@@ -165,6 +167,7 @@ class X86Machine {
   void handle_pal_save_screen_trap();
   void handle_pal_restore_screen_trap();
   void handle_pal_rle_num_trap();
+  void handle_pal_battle_exp_trap();
   void update_pit_period() noexcept;
   double current_pit_period_sec() const noexcept { return pit_period_sec_; }
   std::uint16_t current_pit_ch0_count() const;
@@ -240,6 +243,7 @@ class X86Machine {
   bool pal_rle_num_hooked_ = false;
   std::uint16_t pal_rle_num_target_seg_ = 0u;
   std::uint16_t pal_rle_num_target_off_ = 0u;
+  bool pal_battle_exp_hooked_ = false;
 
   int base_speed_mult_ = 1;
   bool turbo_held_ = false;

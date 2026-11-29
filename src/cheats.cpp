@@ -33,6 +33,7 @@ constexpr std::uint32_t kEnemyHpOff = 0x16u;
 
 // PAL!.EXE DGROUP offsets relative to `"MUS.MKF"` tag (+0x11D0).
 constexpr std::uint32_t kDgroupMusTagOff = 0x11D0u;
+constexpr std::uint32_t kDgroupExpDescOff = 0x0862u;
 constexpr std::uint32_t kDgroupCashOff = 0x0E08u;
 constexpr std::uint32_t kDgroupExpDeltaFromRoles = 0x180u;
 
@@ -132,6 +133,7 @@ void CheatEngine::reset(std::uint8_t* ram, std::size_t ram_size) {
   start_cash_applied_ = false;
   all_items_applied_ = false;
   all_spells_applied_ = false;
+  battle_exp_hooked_ = false;
   noclip_site_lin_ = 0u;
   noclip_orig_bytes_.fill(0u);
   noclip_patched_ = false;
@@ -348,6 +350,18 @@ bool CheatEngine::try_anchor_conventional_ram(std::uint8_t* guest_ram,
                 dgroup_lin + kDgroupCashOff + 4u <= 0xA0000u) {
               anchors_.cash_lin = dgroup_lin + kDgroupCashOff;
             }
+            if (anchors_.exp_lin == 0u &&
+                dgroup_lin + kDgroupExpDescOff + 0x0Cu <= 0xA0000u) {
+              const std::uint16_t exp_seg = util::read_le16(
+                  guest_ram + dgroup_lin + kDgroupExpDescOff + 0x02u);
+              const std::uint16_t exp_off = util::read_le16(
+                  guest_ram + dgroup_lin + kDgroupExpDescOff + 0x0Au);
+              const std::uint32_t exp_lin =
+                  util::real_mode_linear(exp_seg, exp_off);
+              if (exp_seg != 0u && exp_lin + 0x180u <= 0xA0000u) {
+                anchors_.exp_lin = exp_lin;
+              }
+            }
           }
           if (anchors_.exp_lin == 0u && cand_roles >= kDgroupExpDeltaFromRoles) {
             anchors_.exp_lin = cand_roles - kDgroupExpDeltaFromRoles;
@@ -485,26 +499,26 @@ void CheatEngine::apply_cash_and_exp_multipliers(std::uint8_t* ram,
     }
   }
 
-  // Primary EXP table at SAVEDGAME+0x7C: 6 heroes x 8 bytes (first word =
-  // primary EXP counter). Multiply positive EXP gains cleanly in 64-bit math.
-  if (cfg_.xp_mult > 1 && anchors_.exp_lin != 0u &&
+  // Primary EXP table at SAVEDGAME+0x7C: 6 heroes x 8 bytes (`int32_t dwExp`,
+  // `uint16_t wLevel`, `uint16_t wCount`). When X86Machine has installed the
+  // `PAL_AwardBattleExp` entry hook, battle EXP is already multiplied natively
+  // before display & immediate level-up, so skip polling to avoid double-boost.
+  if (cfg_.xp_mult > 1 && !battle_exp_hooked_ && anchors_.exp_lin != 0u &&
       static_cast<std::size_t>(anchors_.exp_lin) + 48u <= ram_size) {
     for (int i = 0; i < kMaxHeroes; ++i) {
       const std::uint32_t slot =
           anchors_.exp_lin + static_cast<std::uint32_t>(i * 8);
-      std::uint16_t cur = util::read_le16(ram + slot);
+      std::uint32_t cur = util::read_le32(ram + slot);
       if (have_prev_exp_ && cur > prev_exp_[static_cast<std::size_t>(i)] &&
-          static_cast<std::uint32_t>(cur -
-                                     prev_exp_[static_cast<std::size_t>(i)]) <
-              20000u) {
+          (cur - prev_exp_[static_cast<std::size_t>(i)]) < 20000u) {
         const std::uint64_t delta = static_cast<std::uint64_t>(
             cur - prev_exp_[static_cast<std::size_t>(i)]);
         const std::uint64_t boosted = std::min<std::uint64_t>(
-            65000u,
+            10000000u,
             static_cast<std::uint64_t>(prev_exp_[static_cast<std::size_t>(i)]) +
                 delta * static_cast<std::uint64_t>(cfg_.xp_mult));
-        cur = static_cast<std::uint16_t>(boosted);
-        util::write_le16(ram + slot, cur);
+        cur = static_cast<std::uint32_t>(boosted);
+        util::write_le32(ram + slot, cur);
       }
       prev_exp_[static_cast<std::size_t>(i)] = cur;
     }
