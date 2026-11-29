@@ -11,6 +11,7 @@
 
 #include "dos/embedded_vfs.h"
 #include "game_manifest.h"
+#include "midi_synth.h"
 #include "render_policy.h"
 #include "sdl_host.h"
 #include "upscaler.h"
@@ -147,7 +148,7 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "Clean-room native runtime for The Legend of Sword and Fairy / Chinese Paladin (DOS 1995).\n"
       << "Requires a user-supplied copy of the original DOS game files (BYOG).\n\n"
       << "General Options:\n"
-      << "  --game-dir <DIR>       Path to original DOS PAL game directory\n"
+      << "  --game-dir <DIR>       Path to original DOS PAL game directory (or $PAL_GAME_DIR)\n"
       << "  --save-dir <DIR>       Directory for 1.RPG..5.RPG writes (default: user data dir)\n"
       << "  --load-save <PATH|N>   Stage a bookmark save (e.g. 15 -> SAVES/15.rpg) as virtual 1.RPG\n"
       << "  --exe <NAME>           Launch specific DOS EXE (default: PAL!.EXE)\n"
@@ -162,7 +163,9 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  --no-smooth-fade       Disable 24-bit palette smoothing (use raw stepped 6-bit DAC)\n"
       << "  --window-scale <1..8>  Initial window multiplier (default: 4 -> 1280x960 4:3)\n"
       << "  --speed <1|2|4>        Initial gameplay speed multiplier (default: 1)\n"
-      << "  --music-vol <0..100>   OPL2 RIX music volume percent (default: 100)\n"
+      << "  --music <opl|midi>     Music engine: opl (YM3812 FM default) | midi (General MIDI)\n"
+      << "  --soundfont <PATH>     SoundFont 2 (.sf2) for General MIDI (or $PAL_SOUNDFONT; implies --music midi)\n"
+      << "  --music-vol <0..100>   Music volume percent (OPL2/MIDI, default: 100)\n"
       << "  --sfx-vol <0..100>     Sound Blaster VOC SFX volume percent (default: 100)\n"
       << "  --wasd                 Map W/A/S/D to directional arrows (default preserves PAL keys)\n"
       << "  --fullscreen           Start in borderless desktop fullscreen\n"
@@ -191,7 +194,7 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  --cheat-xp-mult <N>    Multiply battle EXP gains (1..100)\n"
       << "  --cheat-gold-mult <N>  Multiply gold gains (1..100)\n\n"
       << "In-Game Hotkeys:\n"
-      << "  F4                     Cycle gameplay speed (1x / 2x / 4x, OPL2 music stays 1.0x)\n"
+      << "  F4                     Cycle gameplay speed (1x / 2x / 4x, OPL2/MIDI music stays 1.0x)\n"
       << "  Hold Tab               16x Turbo fast-forward while held\n"
       << "  F5                     Cycle upscaler (nearest / sharp2x / sharp4x / scale2x / xbr2x / xbr4x)\n"
       << "  F7                     Toggle display aspect ratio (4:3 CRT / 16:10 square)\n"
@@ -350,6 +353,17 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
         return 2;
       }
       out.opts.speed_multiplier = parsed_int;
+    } else if ((m = match_value_flag("--music")) != 0) {
+      if (m < 0) return 2;
+      if (!parse_music_mode(opt_val, out.opts.music_mode)) {
+        err_stream << "[pal] Unknown --music mode: " << opt_val
+                   << " (expected opl or midi)\n";
+        return 2;
+      }
+      out.explicit_music = true;
+    } else if ((m = match_value_flag("--soundfont")) != 0) {
+      if (m < 0) return 2;
+      out.opts.soundfont_path = util::utf8_to_path(opt_val);
     } else if ((m = parse_int_flag("--music-vol", 0, 100, "0..100",
                                    parsed_int)) != 0) {
       if (m < 0) return 2;
@@ -398,6 +412,10 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
       err_stream << "[pal] Unknown option: " << arg << " (try --help)\n";
       return 2;
     }
+  }
+
+  if (!out.opts.soundfont_path.empty() && !out.explicit_music) {
+    out.opts.music_mode = MusicMode::Midi;
   }
 
   if (out.opts.deterministic && out.opts.headless_script.empty()) {
@@ -471,6 +489,52 @@ int run_runtime_cli(const std::vector<std::string>& utf8_args,
     }
 
     opts.game_dir = resolved_game_dir;
+
+    if (opts.music_mode == MusicMode::Midi && opts.midi_synth == nullptr) {
+      if (!opts.soundfont_path.empty()) {
+        std::string sf_err;
+        auto synth = TsfMidiSynth::create_from_file(
+            opts.soundfont_path, MixedAudio::kSampleRate, &sf_err);
+        if (!synth) {
+          report_cli_error(err_stream, show_dialogs, "[pal] " + sf_err + "\n");
+          return 1;
+        }
+        opts.midi_synth = std::move(synth);
+        out_stream << "[pal-midi] backend=TinySoundFont soundfont="
+                   << util::path_to_utf8(opts.soundfont_path.filename())
+                   << "\n";
+      } else {
+        const SoundFontSearchResult sf = resolve_soundfont_path(
+            {}, exe_dir, resolved_game_dir, /*allow_system_paths=*/true);
+        if (!sf.warning.empty()) {
+          err_stream << "[pal-midi] warning: " << sf.warning << "\n";
+        }
+        for (const std::filesystem::path& cand : sf.candidates) {
+          std::string sf_err;
+          if (auto synth = TsfMidiSynth::create_from_file(
+                  cand, MixedAudio::kSampleRate, &sf_err)) {
+            opts.soundfont_path = cand;
+            opts.midi_synth = std::move(synth);
+            out_stream << "[pal-midi] backend=TinySoundFont soundfont="
+                       << util::path_to_utf8(cand.filename()) << "\n";
+            break;
+          }
+          err_stream << "[pal-midi] warning: " << sf_err << "\n";
+        }
+        if (opts.midi_synth == nullptr && opts.headless_script.empty()) {
+          if (auto winmm = try_create_winmm_midi_synth()) {
+            opts.midi_synth = std::move(winmm);
+            out_stream << "[pal-midi] backend=WinMM (MIDI_MAPPER)\n";
+          }
+        }
+        if (opts.midi_synth == nullptr) {
+          err_stream
+              << "[pal-midi] No .sf2 SoundFont found; falling back to OPL2 FM "
+                 "music. Pass --soundfont <FILE.sf2> or set PAL_SOUNDFONT.\n";
+          opts.music_mode = MusicMode::Opl;
+        }
+      }
+    }
 
     auto host = std::make_unique<SdlHost>(opts);
     return host->run();

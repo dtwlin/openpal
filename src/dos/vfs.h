@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "dos/embedded_vfs.h"
+#include "midi_synth.h"
 
 namespace pal {
 
@@ -50,9 +51,13 @@ class CaseInsensitiveVfs {
   bool stage_bookmark_save(std::string_view spec,
                            std::string* out_error = nullptr);
 
-  // Installs an in-memory normalized `SETUP.DAT` (OPL2 music + Sound Blaster
-  // IRQ 7 port 0x220) if the existing `SETUP.DAT` does not select OPL2 + SB.
-  void ensure_opl_sb_setup_override();
+  // Installs an in-memory normalized `SETUP.DAT` for either OPL2 RIX (`mode ==
+  // MusicMode::Opl`: flags=1, sfx=1, irq=7, sb=0x220, mpu=0) or General MIDI
+  // (`mode == MusicMode::Midi`: flags=3, sfx=1, irq=7, sb=0x220, mpu=0x330).
+  void ensure_audio_setup_override(MusicMode mode);
+  void ensure_opl_sb_setup_override() {
+    ensure_audio_setup_override(MusicMode::Opl);
+  }
 
   const std::filesystem::path& root_dir() const { return root_dir_; }
   const std::filesystem::path& save_dir() const { return save_dir_; }

@@ -344,7 +344,7 @@ bool CaseInsensitiveVfs::stage_bookmark_save(std::string_view spec,
   return true;
 }
 
-void CaseInsensitiveVfs::ensure_opl_sb_setup_override() {
+void CaseInsensitiveVfs::ensure_audio_setup_override(MusicMode mode) {
   std::vector<std::uint8_t> setup;
   if (!read_all_bytes("SETUP.DAT", setup) || setup.size() != 20u) {
     setup.assign(20u, 0u);
@@ -354,18 +354,24 @@ void CaseInsensitiveVfs::ensure_opl_sb_setup_override() {
     setup[4] = 0x4Du;
     setup[6] = 0x50u;
   }
+  const std::uint16_t want_music_flags = (mode == MusicMode::Midi) ? 3u : 1u;
+  const std::uint16_t want_mpu_port =
+      (mode == MusicMode::Midi) ? Mpu401Device::kDataPort : 0x0000u;
+
   const std::uint16_t music_mode = util::read_le16(setup.data() + 8u);
   const std::uint16_t sfx_mode = util::read_le16(setup.data() + 10u);
   const std::uint16_t sb_irq = util::read_le16(setup.data() + 12u);
   const std::uint16_t sb_port = util::read_le16(setup.data() + 14u);
-  if (music_mode == 1u && sfx_mode == 1u && sb_irq == 7u && sb_port == 0x220u) {
+  const std::uint16_t mpu_port = util::read_le16(setup.data() + 16u);
+  if (music_mode == want_music_flags && sfx_mode == 1u && sb_irq == 7u &&
+      sb_port == 0x0220u && mpu_port == want_mpu_port) {
     return;
   }
-  // Normalize to OPL2 RIX music + Sound Blaster IRQ 7 @ 0x220.
-  util::write_le16(setup.data() + 8u, 1u);
+  util::write_le16(setup.data() + 8u, want_music_flags);
   util::write_le16(setup.data() + 10u, 1u);
   util::write_le16(setup.data() + 12u, 7u);
   util::write_le16(setup.data() + 14u, 0x0220u);
+  util::write_le16(setup.data() + 16u, want_mpu_port);
   set_memory_override("SETUP.DAT", std::move(setup));
 }
 

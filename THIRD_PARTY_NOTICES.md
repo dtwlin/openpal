@@ -4,7 +4,7 @@ OpenPal (`pal-linux`, `pal.exe`) is licensed under the GNU General Public Licens
 
 ## Bundled / Linked Third-Party Components
 
-OpenPal links against the following components dynamically by default, or statically when built with `-DPAL_STATIC=ON`:
+OpenPal compiles in-tree vendored synthesizer sources (`DBOPL`, `TinySoundFont`) statically into all builds, and links external libraries dynamically by default or statically when built with `-DPAL_STATIC=ON`:
 
 1. **DBOPL YM3812 / YMF262 FM Synthesizer (`src/opl/dbopl.h`, `src/opl/dbopl.cpp`)**
    - Upstream: DOSBox Team (DOSBox 0.74-3, https://www.dosbox.com/)
@@ -37,6 +37,30 @@ OpenPal links against the following components dynamically by default, or static
 7. **MinGW-w64 Runtime & `winpthreads` (`libwinpthread.a`, statically linked in Windows `-DPAL_STATIC=ON` builds)**
    - Upstream: MinGW-w64 Project (https://www.mingw-w64.org/)
    - License: Zope Public License 2.1 (`ZPL-2.1`) / MIT / BSD-3-Clause (see bundled `mingw-w64-common` and `mingw-w64-x86-64-dev` copyright notices in `THIRD_PARTY_LICENSES.txt`)
+
+8. **TinySoundFont (`src/midi/tsf.h`, `src/midi/tsf_impl.cpp`)**
+   - Upstream: Bernhard Schelling (https://github.com/schellingb/TinySoundFont, commit `a3621a19c6504885cd9583e6e26c35bc954fc8ec`)
+   - Modifications: Includes OpenPal memory-safety, UBSan/C++20 compliance, and General MIDI / SoundFont 2 bank-select hardening fixes (2026).
+   - Copyright: Copyright (C) 2017-2025 Bernhard Schelling; based on SFZero, Copyright (C) 2012 Steve Folta (https://github.com/stevefolta/SFZero)
+   - License: MIT License (`MIT`)
+
+   ```text
+   Permission is hereby granted, free of charge, to any person obtaining a copy of this
+   software and associated documentation files (the "Software"), to deal in the Software
+   without restriction, including without limitation the rights to use, copy, modify, merge,
+   publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+   to whom the Software is furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+   PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+   USE OR OTHER DEALINGS IN THE SOFTWARE.
+   ```
 
 ## Clean-Room & Non-Affiliation Notice
 

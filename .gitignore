@@ -4,6 +4,8 @@ third_party/
 game/
 pal/
 saves/
+soundfonts/
+SOUNDFONTS/
 *.exe
 *.com
 *.mkf
@@ -16,6 +18,12 @@ saves/
 *.ASC
 *.drv
 *.DRV
+*.sf2
+*.SF2
+*.sf3
+*.SF3
+*.dls
+*.DLS
 *.msg
 *.MSG
 *.dat

@@ -64,8 +64,105 @@ void MixedAudio::attach_guest_ram(const std::uint8_t* guest_ram,
   ram_size_ = ram_size;
 }
 
+void MixedAudio::attach_midi_synth(std::shared_ptr<MidiEventSink> synth) {
+  if (midi_synth_ != nullptr && midi_synth_ != synth) {
+    midi_synth_->all_sound_off();
+  }
+  midi_synth_ = std::move(synth);
+  mpu401_.set_sink(midi_synth_.get());
+  mpu401_.reset(/*reset_sink=*/false);
+  if (midi_synth_ != nullptr) {
+    midi_synth_->set_volume_percent(
+        music_vol_pct_.load(std::memory_order_relaxed));
+    midi_synth_->set_realtime_output_enabled(
+        output_enabled_.load(std::memory_order_acquire));
+  }
+}
+
+void MixedAudio::reset_midi() {
+  if (midi_synth_ != nullptr) {
+    midi_synth_->all_sound_off();
+  }
+  mpu401_.reset(/*reset_sink=*/true);
+}
+
+void MixedAudio::reset_for_boot() {
+  chip_ = DBOPL::Chip{};
+  chip_.Setup(kSampleRate);
+  opl_written_ = false;
+  reg_index_ = 0u;
+  timer1_preset_ = 0u;
+  timer2_preset_ = 0u;
+  timer_ctrl_ = 0u;
+  timer1_rem_us_ = 0.0;
+  timer2_rem_us_ = 0.0;
+  timer1_expired_ = false;
+  timer2_expired_ = false;
+
+  dsp_in_reset_ = false;
+  dsp_read_buf_.fill(0u);
+  dsp_read_head_ = 0u;
+  dsp_read_count_ = 0u;
+  dsp_last_read_ = 0xAAu;
+  dsp_cmd_ = 0u;
+  dsp_params_needed_ = 0;
+  dsp_params_got_ = 0;
+  dsp_params_.fill(0u);
+  sb_test_reg_ = 0u;
+  sb_speaker_on_ = false;
+  sb_irq_pending_ = false;
+  sb_mixer_index_ = 0u;
+  sb_mixer_regs_.fill(0u);
+  sb_mixer_regs_[0x04u] = 0xEEu;
+  sb_mixer_regs_[0x22u] = 0xEEu;
+  sb_mixer_regs_[0x26u] = 0xEEu;
+
+  sb_sample_rate_ = 11025.0;
+  sb_phase_accum_ = 0.0;
+  sb_dma_active_ = false;
+  sb_dma_autoinit_ = false;
+  sb_dma_paused_ = false;
+  sb_dma_silence_ = false;
+  sb_dma_block_len_ = 0u;
+  sb_dma_remaining_ = 0u;
+  sb_autoinit_block_len_ = 2048u;
+  sb_cur_sample_ = 0x80u;
+  sb_prev_sample_ = 0x80u;
+  update_sb_step();
+
+  dma_flipflop_ = false;
+  dma_page_ = 0u;
+  dma_base_addr_ = 0u;
+  dma_cur_addr_ = 0u;
+  dma_base_count_ = 0u;
+  dma_cur_count_ = 0u;
+  dma_masked_ = true;
+  dma_autoinit_ = false;
+  dma_status_ = 0u;
+
+  port61_ = 0u;
+  pit_ch2_reload_ = 1193u;
+  pit_ch2_access_mode_ = 3u;
+  pit_ch2_msb_ = false;
+  pit_ch2_read_msb_ = false;
+  pit_ch2_latched_ = false;
+  pit_ch2_latched_val_ = 1193u;
+  pit_ch2_lo_ = 0u;
+  spk_phase_ = 0.0;
+  spk_env_ = 0.0f;
+  update_spk_inc();
+
+  sample_accum_ = 0.0;
+  io_activity_ = 0u;
+  reset_midi();
+}
+
 void MixedAudio::set_music_volume(int percent) noexcept {
-  music_vol_pct_.store(std::clamp(percent, 0, 100), std::memory_order_relaxed);
+  const int clamped = std::clamp(percent, 0, 100);
+  music_vol_pct_.store(clamped, std::memory_order_relaxed);
+  if (midi_synth_ != nullptr) {
+    midi_synth_->set_volume_percent(clamped);
+  }
 }
 
 void MixedAudio::set_sfx_volume(int percent) noexcept {
@@ -74,6 +171,9 @@ void MixedAudio::set_sfx_volume(int percent) noexcept {
 
 void MixedAudio::set_output_enabled(bool enabled) noexcept {
   output_enabled_.store(enabled, std::memory_order_release);
+  if (midi_synth_ != nullptr) {
+    midi_synth_->set_realtime_output_enabled(enabled);
+  }
 }
 
 void MixedAudio::drain_consumer() noexcept {
@@ -147,7 +247,6 @@ void MixedAudio::trigger_sb_irq() {
 }
 
 void MixedAudio::start_sb_dma(std::uint32_t len, bool autoinit, bool silence) {
-  flush_accumulated_samples();
   sb_dma_block_len_ = std::max<std::uint32_t>(1u, len);
   sb_dma_remaining_ = sb_dma_block_len_;
   sb_dma_active_ = true;
@@ -226,7 +325,6 @@ void MixedAudio::handle_dsp_write(std::uint8_t val) {
 
     switch (cmd) {
       case 0x10u:  // Direct 8-bit DAC sample
-        flush_accumulated_samples();
         sb_prev_sample_ = sb_cur_sample_;
         sb_cur_sample_ = dsp_params_[0];
         break;
@@ -436,6 +534,11 @@ std::uint8_t MixedAudio::port_in8(std::uint16_t port) {
       }
       return (dsp_read_count_ == 0u) ? 0x7Fu : 0xFFu;
 
+    // Roland MPU-401 MIDI Data (0x330) & Status (0x331)
+    case Mpu401Device::kDataPort:
+    case Mpu401Device::kStatusPort:
+      return (midi_synth_ != nullptr) ? mpu401_.port_in8(port) : 0xFFu;
+
     default:
       return (port <= 0x000Fu) ? 0x00u : 0xFFu;
   }
@@ -522,7 +625,6 @@ void MixedAudio::port_out8(std::uint16_t port, std::uint8_t val,
     case 0x0221u:
     case 0x0223u:
     case 0x0229u:
-      flush_accumulated_samples();
       if (reg_index_ == 0x02u) {
         timer1_preset_ = val;
       } else if (reg_index_ == 0x03u) {
@@ -542,7 +644,16 @@ void MixedAudio::port_out8(std::uint16_t port, std::uint8_t val,
           }
         }
       } else {
+        opl_written_ = true;
         chip_.WriteReg(reg_index_, val);
+      }
+      return;
+
+    // Roland MPU-401 MIDI Data (0x330) & Command (0x331)
+    case Mpu401Device::kDataPort:
+    case Mpu401Device::kStatusPort:
+      if (midi_synth_ != nullptr) {
+        mpu401_.port_out8(port, val);
       }
       return;
 
@@ -585,14 +696,6 @@ void MixedAudio::port_out8(std::uint16_t port, std::uint8_t val,
   }
 }
 
-void MixedAudio::flush_accumulated_samples() {
-  const auto whole = static_cast<std::uint32_t>(sample_accum_);
-  if (whole > 0u) {
-    sample_accum_ -= static_cast<double>(whole);
-    render_frames(whole);
-  }
-}
-
 void MixedAudio::advance_seconds(double dt_sec) {
   if (!std::isfinite(dt_sec) || !(dt_sec > 0.0)) {
     return;
@@ -600,7 +703,11 @@ void MixedAudio::advance_seconds(double dt_sec) {
   dt_sec = std::min(dt_sec, 0.250);
   step_adlib_timers(dt_sec * 1e6);
   sample_accum_ += dt_sec * static_cast<double>(kSampleRate);
-  flush_accumulated_samples();
+  const auto whole = static_cast<std::uint32_t>(sample_accum_);
+  if (whole > 0u) {
+    sample_accum_ -= static_cast<double>(whole);
+    render_frames(whole);
+  }
 }
 
 std::uint32_t MixedAudio::buffered_frames() const {
@@ -613,6 +720,7 @@ void MixedAudio::render_frames(std::uint32_t frames) {
   static constexpr std::uint32_t kChunk = 256;
   static constexpr float kEnvStep = 1.0f / (0.002f * static_cast<float>(kSampleRate));
   Bit32s opl_buf[kChunk * 2];
+  float midi_buf[kChunk * 2];
 
   const bool spk_on = ((port61_ & 0x03u) == 0x03u);
   const double spk_inc = spk_inc_;
@@ -621,6 +729,9 @@ void MixedAudio::render_frames(std::uint32_t frames) {
   const int mvol = music_vol_pct_.load(std::memory_order_relaxed);
   const int svol = sfx_vol_pct_.load(std::memory_order_relaxed);
   const int mscale = 2 * mvol;
+  const float midi_scale = (32767.0f * static_cast<float>(mvol)) / 100.0f;
+  const bool has_midi =
+      (midi_synth_ != nullptr && midi_synth_->renders_to_mixer());
 
   std::int32_t local_peak = peak_abs_sample_.load(std::memory_order_relaxed);
   std::int32_t local_music_peak =
@@ -633,10 +744,16 @@ void MixedAudio::render_frames(std::uint32_t frames) {
     frames -= n;
 
     const bool opl3_active = (chip_.opl3Active != 0);
-    if (opl3_active) {
-      chip_.GenerateBlock3(n, opl_buf);
-    } else {
-      chip_.GenerateBlock2(n, opl_buf);
+    const bool run_opl = opl_written_;
+    if (run_opl) {
+      if (opl3_active) {
+        chip_.GenerateBlock3(n, opl_buf);
+      } else {
+        chip_.GenerateBlock2(n, opl_buf);
+      }
+    }
+    if (has_midi) {
+      midi_synth_->render_stereo_f32(midi_buf, n);
     }
 
     const bool emit_ring = output_enabled_.load(std::memory_order_acquire);
@@ -653,7 +770,21 @@ void MixedAudio::render_frames(std::uint32_t frames) {
                          (sb_speaker_on_ && sb_cur_sample_ != 0x80u) ||
                          spk_on || (spk_env_ > 0.0f);
 
-    if (!has_sfx && !opl3_active) {
+    if (!run_opl && !has_midi && !has_sfx) {
+      // Pure silent fast path (before any OPL2 write or when an external
+      // non-mixer MIDI backend is active with no SFX/speaker output).
+      std::uint32_t i = 0u;
+      while (i < writable) {
+        const std::uint32_t start = w & kRingMask;
+        const std::uint32_t batch =
+            std::min(writable - i, kRingFrames - start);
+        std::fill_n(ring_.data() + start * 2u,
+                    static_cast<std::size_t>(batch) * 2u,
+                    static_cast<std::int16_t>(0));
+        w += batch;
+        i += batch;
+      }
+    } else if (run_opl && !has_sfx && !opl3_active && !has_midi) {
       // Fast mono OPL2-only path (common gameplay case): no SFX/speaker work.
       std::uint32_t i = 0u;
       while (i < writable) {
@@ -686,12 +817,24 @@ void MixedAudio::render_frames(std::uint32_t frames) {
       for (std::uint32_t i = 0u; i < n; ++i) {
         std::int32_t ml = 0;
         std::int32_t mr = 0;
-        if (opl3_active) {
-          ml = (opl_buf[i * 2u + 0u] * mscale) / 100;
-          mr = (opl_buf[i * 2u + 1u] * mscale) / 100;
-        } else {
-          ml = (opl_buf[i] * mscale) / 100;
-          mr = ml;
+        if (run_opl) {
+          if (opl3_active) {
+            ml = (opl_buf[i * 2u + 0u] * mscale) / 100;
+            mr = (opl_buf[i * 2u + 1u] * mscale) / 100;
+          } else {
+            ml = (opl_buf[i] * mscale) / 100;
+            mr = ml;
+          }
+        }
+        if (has_midi) {
+          const float raw_l = midi_buf[i * 2u + 0u];
+          const float raw_r = midi_buf[i * 2u + 1u];
+          const float safe_l =
+              std::isfinite(raw_l) ? std::clamp(raw_l, -4.0f, 4.0f) : 0.0f;
+          const float safe_r =
+              std::isfinite(raw_r) ? std::clamp(raw_r, -4.0f, 4.0f) : 0.0f;
+          ml += static_cast<std::int32_t>(safe_l * midi_scale);
+          mr += static_cast<std::int32_t>(safe_r * midi_scale);
         }
         local_music_peak =
             std::max(local_music_peak, std::max(std::abs(ml), std::abs(mr)));

@@ -159,12 +159,74 @@ sys.exit(1)
 PYEOF
 }
 
+generate_training_sf2() {
+  local out_sf2="$1"
+  python3 - "${out_sf2}" << 'PYEOF'
+import math, struct, sys
+
+def chunk(tag: bytes, body: bytes) -> bytes:
+    return tag + struct.pack("<I", len(body)) + body
+
+def riff_list(list_id: bytes, body: bytes) -> bytes:
+    return b"LIST" + struct.pack("<I", 4 + len(body)) + list_id + body
+
+def str20(s: str) -> bytes:
+    b = s.encode("ascii")[:19]
+    return b + b"\x00" * (20 - len(b))
+
+info = chunk(b"ifil", struct.pack("<HH", 2, 1)) + chunk(b"INAM", b"OpenPalPgo\x00\x00")
+
+samples = [int(round(24000.0 * math.sin(2.0 * math.pi * i / 100.0))) for i in range(100)] + [0] * 46
+sdta = chunk(b"smpl", struct.pack(f"<{len(samples)}h", *samples))
+
+phdr = bytearray()
+pbag = bytearray()
+pgen = bytearray()
+for p in range(128):
+    phdr += str20(f"GM{p}") + struct.pack("<HHHIII", p, 0, p, 0, 0, 0)
+    pbag += struct.pack("<HH", p, 0)
+    pgen += struct.pack("<HH", 41, 0)
+phdr += str20("Drums") + struct.pack("<HHHIII", 0, 128, 128, 0, 0, 0)
+pbag += struct.pack("<HH", 128, 0)
+pgen += struct.pack("<HH", 41, 0)
+phdr += str20("EOP") + struct.pack("<HHHIII", 0, 0, 129, 0, 0, 0)
+pbag += struct.pack("<HH", 129, 0)
+pgen += struct.pack("<HH", 0, 0)
+
+inst = str20("SineInst") + struct.pack("<H", 0) + str20("EOI") + struct.pack("<H", 1)
+ibag = struct.pack("<HHHH", 0, 0, 4, 0)
+igen = (
+    struct.pack("<Hh", 8, 8500)
+    + struct.pack("<Hh", 38, -1200)
+    + struct.pack("<HHHHHH", 54, 1, 53, 0, 0, 0)
+)
+shdr = (
+    str20("SineWave") + struct.pack("<IIIIIBbHH", 0, 100, 0, 100, 44100, 60, 0, 0, 1)
+    + str20("EOS") + struct.pack("<IIIIIBbHH", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+)
+pdta = (
+    chunk(b"phdr", bytes(phdr))
+    + chunk(b"pbag", bytes(pbag))
+    + chunk(b"pmod", b"\x00" * 10)
+    + chunk(b"pgen", bytes(pgen))
+    + chunk(b"inst", inst)
+    + chunk(b"ibag", ibag)
+    + chunk(b"imod", b"\x00" * 10)
+    + chunk(b"igen", igen)
+    + chunk(b"shdr", shdr)
+)
+sfbk = riff_list(b"INFO", info) + riff_list(b"sdta", sdta) + riff_list(b"pdta", pdta)
+with open(sys.argv[1], "wb") as wf:
+    wf.write(b"RIFF" + struct.pack("<I", 4 + len(sfbk)) + b"sfbk" + sfbk)
+PYEOF
+}
+
 if (( ! NO_GAME )) && has_pal_exe "${GAME_DIR}"; then
   # Run 1: Boot PAL!.EXE -> title bamboo scroll -> New Game opening dialog
-  # (exercises PKLITE+EXEPACK unpack, x86emu_run, OPL2 RIX, SB VOC, xBR4x, 4x Big5 font)
+  # (exercises PKLITE+EXEPACK unpack, x86emu_run, OPL2 RIX, SB VOC, xBR4x, 1x crisp Big5 font)
   NEWGAME_SCRIPT="frames:120;key:space;frames:340;key:space;frames:120;key:space;frames:240;key:space;frames:120;stats;quit"
   for scale_mode in sharp4x xbr4x xbr2x; do
-    log "Run 1 (${scale_mode}): Deterministic PAL!.EXE New Game replay (x86emu + DBOPL + 4x Big5 + ${scale_mode})"
+    log "Run 1 (${scale_mode}): Deterministic PAL!.EXE New Game replay (x86emu + DBOPL + 1x crisp Big5 + ${scale_mode})"
     timeout 120s "${PAL_BIN}" \
       --deterministic --skip-intro \
       --game-dir "${GAME_DIR}" \
@@ -172,6 +234,21 @@ if (( ! NO_GAME )) && has_pal_exe "${GAME_DIR}"; then
       --scale "${scale_mode}" \
       --headless-script "${NEWGAME_SCRIPT}"
   done
+
+  # Run 1b: General MIDI (MPU401.DRV + int 0xFA + Mpu401Device + TinySoundFont + StereoRoomReverb)
+  TRAIN_SF2="${TMP_SAVE_DIR}/pgo_train.sf2"
+  generate_training_sf2 "${TRAIN_SF2}"
+  MIDI_SCRIPT="frames:120;key:space;frames:340;key:space;frames:120;stats;quit"
+  log "Run 1b (midi + sharp4x): Deterministic PAL!.EXE General MIDI replay (MPU401.DRV + TinySoundFont + Reverb)"
+  timeout 120s "${PAL_BIN}" \
+    --deterministic --skip-intro \
+    --game-dir "${GAME_DIR}" \
+    --save-dir "${TMP_SAVE_DIR}" \
+    --music midi \
+    --soundfont "${TRAIN_SF2}" \
+    --scale sharp4x \
+    --headless-script "${MIDI_SCRIPT}"
+  rm -f "${TRAIN_SF2}"
 
   # Run 2: Bookmark save load (if SAVES/15.rpg exists) -> overworld movement + status menu + cheats
   if [[ -f "${GAME_DIR}/SAVES/15.rpg" || -f "${GAME_DIR}/SAVES/15.RPG" ]]; then

@@ -89,6 +89,7 @@ X86Machine::X86Machine(const MachineConfig& cfg)
       dos_(vfs_, ems_),
       cheats_(cfg.cheats),
       default_exe_(cfg.exe_name),
+      configured_music_mode_(cfg.music_mode),
       skip_intro_(cfg.skip_intro) {
   set_base_speed_multiplier(cfg.speed_multiplier);
   set_deterministic(cfg.deterministic);
@@ -97,9 +98,22 @@ X86Machine::X86Machine(const MachineConfig& cfg)
   glyph_layer_.set_mode(cfg.font_scale_mode);
   audio_.set_music_volume(cfg.music_vol);
   audio_.set_sfx_volume(cfg.sfx_vol);
+  if (cfg.midi_synth != nullptr) {
+    audio_.attach_midi_synth(cfg.midi_synth);
+  } else if (cfg.music_mode == MusicMode::Midi &&
+             !cfg.soundfont_path.empty()) {
+    if (auto synth = TsfMidiSynth::create_from_file(cfg.soundfont_path,
+                                                    MixedAudio::kSampleRate)) {
+      audio_.attach_midi_synth(std::move(synth));
+    }
+  }
 
   if (!cfg.game_dir.empty() || cfg.embedded_vfs != nullptr) {
-    vfs_.ensure_opl_sb_setup_override();
+    if (CaseInsensitiveVfs::dos_basename_upper(cfg.exe_name) != "INSTALL.EXE") {
+      const MusicMode eff_music =
+          audio_.midi_active() ? configured_music_mode_ : MusicMode::Opl;
+      vfs_.ensure_audio_setup_override(eff_music);
+    }
     if (!cfg.load_save_spec.empty()) {
       std::string err;
       if (!vfs_.stage_bookmark_save(cfg.load_save_spec, &err)) {
@@ -241,11 +255,20 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   pal_rle_num_target_seg_ = 0u;
   pal_rle_num_target_off_ = 0u;
   pal_battle_exp_hooked_ = false;
+  pal_mpu401_pb_hooked_ = false;
+  pal_mpu401_drv_seg_ = 0u;
   intro_skip_sent_ = false;
   intro_skip_boosting_ = false;
   intro_skip_space_held_ = false;
   intro_skip_countdown_ = skip_intro_ ? 450 : 0;
   intro_skip_accum_sec_ = 0.0;
+  if ((!vfs_.root_dir().empty() || vfs_.embedded_vfs() != nullptr) &&
+      CaseInsensitiveVfs::dos_basename_upper(target) != "INSTALL.EXE") {
+    const MusicMode eff_music =
+        audio_.midi_active() ? configured_music_mode_ : MusicMode::Opl;
+    vfs_.ensure_audio_setup_override(eff_music);
+  }
+  audio_.reset_for_boot();
   glyph_layer_.reset();
   cheats_.reset(guest_ram_.data(), guest_ram_.size());
   return dos_.boot_program(target, cmd_tail);
@@ -903,8 +926,11 @@ void X86Machine::port_out8(std::uint16_t port, std::uint8_t val) {
     return;
   }
   if (audio_.handles_port(port)) {
-    // Background RIX/OPL2 writes inside INT 08h and port 0x61 acks inside
-    // INT 09h execute with `pic_isr_ != 0` and must not prevent mainline
+    if (port == Mpu401Device::kStatusPort && val == 0x3Fu) {
+      try_install_mpu401_pitch_bend_hook();
+    }
+    // Background RIX/OPL2 and MPU-401 writes inside INT 08h and port 0x61 acks
+    // inside INT 09h execute with `pic_isr_ != 0` and must not prevent mainline
     // idle-poll yielding or clobber prior mainline audio activity on EOI.
     audio_.port_out8(port, val, /*count_activity=*/pic_isr_ == 0u);
     return;
@@ -1159,6 +1185,13 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
 
     case kTrapPalKeyPoll:
       handle_pal_key_poll_trap();
+      return 1;
+
+    case kTrapPalMidiPitchBendMsb:
+      if (!pal_mpu401_pb_hooked_ || emu_->x86.R_CS != pal_mpu401_drv_seg_) {
+        return 0;
+      }
+      handle_pal_midi_pitch_bend_trap();
       return 1;
 
     // Vector guest-hooked interrupts through guest IVT:

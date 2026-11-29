@@ -5,7 +5,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <string_view>
 
+#include "mpu401.h"
 #include "opl/dbopl.h"
 
 namespace pal {
@@ -13,11 +16,13 @@ namespace pal {
 // Mixed 44.1 kHz stereo audio synthesizer combining:
 //   1. DBOPL YM3812 OPL2 FM music (`0x388`/`0x389`, `0x220..0x223`, `0x228..0x229`)
 //      with 80 us / 320 us hardware timers & ISA bus cycle timing
-//   2. Sound Blaster 2.0/Pro DSP (`0x224..0x227`, `0x22A..0x22F`) + 8237 DMA
+//   2. Optional Roland MPU-401 (`0x330`/`0x331`) General MIDI synthesis
+//      (TinySoundFont `.sf2` + Schroeder reverb, or Windows WinMM fallback)
+//   3. Sound Blaster 2.0/Pro DSP (`0x224..0x227`, `0x22A..0x22F`) + 8237 DMA
 //      Channel 1 (`0x00..0x0F`, `0x83`) with live `IN 0x03` count readback and
 //      IRQ 7 (`INT 0Fh`) completion callbacks (required by PAL!.EXE Auto-IRQ)
-//   3. PC Speaker (`0x42`, `0x61`) with soft anti-pop envelope
-//   4. Lock-free 4096-frame SPSC stereo ring buffer for SDL2 audio playback.
+//   4. PC Speaker (`0x42`, `0x61`) with soft anti-pop envelope
+//   5. Lock-free 4096-frame SPSC stereo ring buffer for SDL2 audio playback.
 class MixedAudio {
  public:
   static constexpr int kSampleRate = 44100;
@@ -30,6 +35,31 @@ class MixedAudio {
   void attach_guest_ram(const std::uint8_t* guest_ram, std::size_t ram_size);
   void set_sb_irq_callback(std::function<void()> cb) {
     sb_irq_cb_ = std::move(cb);
+  }
+
+  // Startup-only (must be called before audio callback or emulation threads
+  // start): attaches or replaces the MIDI synthesizer backend.
+  void attach_midi_synth(std::shared_ptr<MidiEventSink> synth);
+  void reset_midi();
+  // Resets guest-facing OPL2, Sound Blaster DSP/DMA, PC speaker, and MIDI
+  // hardware state for a clean guest boot while preserving host attachments.
+  void reset_for_boot();
+  bool midi_active() const noexcept { return midi_synth_ != nullptr; }
+  std::string_view midi_backend_name() const noexcept {
+    return midi_synth_ != nullptr ? midi_synth_->backend_name()
+                                  : std::string_view{};
+  }
+  std::uint64_t midi_event_count() const noexcept {
+    return mpu401_.event_count();
+  }
+  std::uint64_t midi_note_on_count() const noexcept {
+    return mpu401_.note_on_count();
+  }
+  std::uint64_t midi_pitch_bend_count() const noexcept {
+    return mpu401_.pitch_bend_count();
+  }
+  std::uint64_t midi_sysex_reset_count() const noexcept {
+    return mpu401_.sysex_reset_count();
   }
 
   void set_music_volume(int percent) noexcept;
@@ -49,10 +79,13 @@ class MixedAudio {
   // state. Must only be called when no SDL audio callback thread is running.
   void drain_consumer() noexcept;
 
-  constexpr bool handles_port(std::uint16_t port) const noexcept {
+  bool handles_port(std::uint16_t port) const noexcept {
     return port == 0x0388u || port == 0x0389u ||
            (port >= 0x0220u && port <= 0x022Fu) || port == 0x0042u ||
-           port == 0x0061u || port <= 0x000Fu || port == 0x0083u;
+           port == 0x0061u || port <= 0x000Fu || port == 0x0083u ||
+           (midi_synth_ != nullptr &&
+            (port == Mpu401Device::kDataPort ||
+             port == Mpu401Device::kStatusPort));
   }
   std::uint8_t port_in8(std::uint16_t port);
   void port_out8(std::uint16_t port, std::uint8_t val,
@@ -110,7 +143,6 @@ class MixedAudio {
 
  private:
   void step_adlib_timers(double dt_us);
-  void flush_accumulated_samples();
   void render_frames(std::uint32_t frames);
   void handle_dsp_write(std::uint8_t val);
   void push_dsp_read(std::uint8_t val) noexcept;
@@ -127,6 +159,7 @@ class MixedAudio {
 
   // OPL2 FM synthesizer
   DBOPL::Chip chip_{};
+  bool opl_written_ = false;
   std::uint32_t reg_index_ = 0u;
   std::uint8_t timer1_preset_ = 0u;
   std::uint8_t timer2_preset_ = 0u;
@@ -135,6 +168,10 @@ class MixedAudio {
   double timer2_rem_us_ = 0.0;
   bool timer1_expired_ = false;
   bool timer2_expired_ = false;
+
+  // Optional MPU-401 General MIDI interface & synthesizer backend
+  Mpu401Device mpu401_{};
+  std::shared_ptr<MidiEventSink> midi_synth_;
 
   // Sound Blaster 2.0/Pro DSP state (fixed 64-byte FIFO, zero heap allocs)
   bool dsp_in_reset_ = false;

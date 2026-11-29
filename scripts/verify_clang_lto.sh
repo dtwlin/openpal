@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Verifies Clang LTO build artifacts:
 #   1. Intermediate .o files and project static archives (libpal_opl.a,
-#      libpal_core.a) contain LLVM bitcode (BC\xc0\xde) and carry valid archive
-#      symbol tables produced by llvm-ar.
+#      libpal_tsf.a, libpal_core.a) contain LLVM bitcode (BC\xc0\xde) and carry
+#      valid archive symbol tables produced by llvm-ar.
 #   2. Optional --static-prefix archives carry valid symbol tables (and
 #      libx86emu.a contains LLVM bitcode when --require-bitcode-x86emu is set).
 #   3. Final linked executables are native ELF binaries (not raw bitcode), free
@@ -113,7 +113,7 @@ verify_bolt_log = sys.argv[6]
 elf_paths = sys.argv[7:]
 
 errors = []
-target_dirs = ("pal_opl.dir", "pal_core.dir", "pal-linux.dir", "pal_tests.dir")
+target_dirs = ("pal_opl.dir", "pal_tsf.dir", "pal_core.dir", "pal-linux.dir", "pal_tests.dir")
 
 errors.extend(
     verify_cmake_bitcode_objects(

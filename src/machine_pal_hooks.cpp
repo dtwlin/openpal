@@ -20,8 +20,10 @@ constexpr std::uint8_t kPalTickSig[14] = {
     0x9Bu, 0x15u, 0x40u, 0x2Eu, 0xA3u, 0x9Bu, 0x15u,
 };
 // PAL!.EXE unpacked timer busy-wait loops in the INT 08h segment:
-//   PAL_Delay:     cmp ax, cs:[1599h]; jg -7
-//   PAL_WaitFrame: cmp cx, cs:[1599h]; ja -7
+//   PAL_Delay     (+0x1417): cmp ax, cs:[1599h]; jg -7
+//   PAL_WaitFrame (+0x1438): cmp cx, cs:[1599h]; ja -7
+constexpr std::uint32_t kPalDelaySpinOff = 0x1417u;
+constexpr std::uint32_t kPalWaitFrameSpinOff = 0x1438u;
 constexpr std::uint8_t kPalDelaySpinSig[7] = {
     0x2Eu, 0x3Bu, 0x06u, 0x99u, 0x15u, 0x7Fu, 0xF9u,
 };
@@ -101,6 +103,22 @@ constexpr std::uint16_t kQbDescDim0StrideOff = 0x12u;
 // `--skip-intro` synthetic Space tap countdowns (XT Set 1 scancode 0x39).
 constexpr std::uint8_t kXtScancodeSpace = 0x39u;
 
+// SoftStar `MPU401.DRV` 50-byte file header (`0x0000..0x0031`) and 9-byte
+// pitch-bend handler (`0x0476..0x047E`: `call 0x4fd; lodsb; call 0x4fd; lodsb;
+// ret`, where the final `call 0x4fd` to transmit pitch-bend MSB was omitted).
+constexpr std::uint8_t kMpu401DrvBanner[50] = {
+    'S',  'o', 'f', 't', 'S', 't', 'a', 'r', ' ', 'M', 'M', 'S', '-',
+    'M',  'i', 'd', 'i', ' ', 'D', 'r', 'i', 'v', 'e', 'r', ' ', 'W',
+    'r',  'i', 't', 'e', 'n', ' ', 'B', 'y', ' ', 'P', 'e', 'i', '-',
+    'C',  'h', 'e', 'n', 'g', ' ', 'T', 'o', 'n', 'g', 0x1Au,
+};
+constexpr std::uint32_t kMpu401PitchBendOff = 0x0476u;
+constexpr std::uint32_t kMpu401PitchBendPatchOff = 0x047Du;
+constexpr std::uint16_t kMpu401StatusPortFieldOff = 0x0170u;
+constexpr std::uint8_t kMpu401PitchBendSig[9] = {
+    0xE8u, 0x84u, 0x00u, 0xACu, 0xE8u, 0x80u, 0x00u, 0xACu, 0xC3u,
+};
+
 bool hook_trace_enabled() {
   static const bool enabled = (std::getenv("PAL_TRACE") != nullptr);
   return enabled;
@@ -173,41 +191,91 @@ void X86Machine::scan_and_install_pal_hooks() {
     const std::uint16_t ivt08_seg =
         util::read_le16(guest_ram_.data() + 0x08u * 4u + 2u);
     if (ivt08_seg != kBiosRomSeg && ivt08_seg >= load_seg) {
-      const std::uint32_t cs_lin = static_cast<std::uint32_t>(ivt08_seg) << 4;
-      if (cs_lin + kPalTickEndOff <= kConvMemEndLin) {
+      auto anchor_timer_segment = [&](std::uint16_t seg) {
+        const std::uint32_t seg_lin = static_cast<std::uint32_t>(seg) << 4;
         const std::uint32_t seg_end =
-            std::min<std::uint32_t>(cs_lin + 0x10000u, kConvMemEndLin);
-        const std::uint8_t* begin = guest_ram_.data() + cs_lin;
-        const std::uint8_t* end = guest_ram_.data() + seg_end;
-        const auto* hit = util::find_bytes(begin, end, kPalTickSig);
-        if (hit != end) {
-          pal_tick_seg_ = ivt08_seg;
-          pal_tick_a_lin_ = cs_lin + kPalTickAOff;
-          pal_tick_b_lin_ = cs_lin + kPalTickBOff;
-          pal_ticks_found_ = true;
-          if (const auto* d_hit = util::find_bytes(begin, end, kPalDelaySpinSig);
-              d_hit != end) {
-            const auto lin =
-                static_cast<std::uint32_t>(d_hit - guest_ram_.data());
-            pal_delay_loop_ = {lin, lin + static_cast<std::uint32_t>(
-                                              sizeof(kPalDelaySpinSig))};
+            std::min<std::uint32_t>(seg_lin + kPalTickEndOff, kConvMemEndLin);
+        const std::uint8_t* const begin = guest_ram_.data() + seg_lin;
+        const std::uint8_t* const end = guest_ram_.data() + seg_end;
+        pal_tick_seg_ = seg;
+        pal_tick_a_lin_ = seg_lin + kPalTickAOff;
+        pal_tick_b_lin_ = seg_lin + kPalTickBOff;
+        pal_ticks_found_ = true;
+        if (const auto* d_hit = util::find_bytes(begin, end, kPalDelaySpinSig);
+            d_hit != end) {
+          const auto lin =
+              static_cast<std::uint32_t>(d_hit - guest_ram_.data());
+          pal_delay_loop_ = {
+              lin, lin + static_cast<std::uint32_t>(sizeof(kPalDelaySpinSig))};
+        }
+        if (const auto* w_hit =
+                util::find_bytes(begin, end, kPalWaitFrameSpinSig);
+            w_hit != end) {
+          const auto lin =
+              static_cast<std::uint32_t>(w_hit - guest_ram_.data());
+          pal_wait_frame_loop_ = {
+              lin,
+              lin + static_cast<std::uint32_t>(sizeof(kPalWaitFrameSpinSig))};
+        }
+        if (hook_trace_enabled()) {
+          std::cerr << "[pal-hook] anchored INT 08h tick counters at 0x"
+                    << std::hex << pal_tick_a_lin_ << " / 0x" << pal_tick_b_lin_
+                    << " (seg=0x" << pal_tick_seg_ << ") delay=0x"
+                    << pal_delay_loop_.begin << " wait=0x"
+                    << pal_wait_frame_loop_.begin << std::dec << "\n";
+        }
+      };
+
+      // Fast path: IVT[0x08] points directly to the timer segment (OPL2 mode,
+      // PALS!.EXE, and synthetic tests). Require `kPalTickSig` to lie before
+      // `cs:[0x1599]` inside `ivt08_seg` itself so a lower chained MIDI ISR
+      // segment (`0x27cc` / `0x27f6`) never claims a later segment's match.
+      const std::uint32_t ivt_lin = static_cast<std::uint32_t>(ivt08_seg) << 4;
+      if (ivt_lin + kPalTickEndOff <= kConvMemEndLin) {
+        const std::uint8_t* const isr_begin = guest_ram_.data() + ivt_lin;
+        const std::uint8_t* const isr_end =
+            guest_ram_.data() + ivt_lin + kPalTickAOff;
+        if (util::find_bytes(isr_begin, isr_end, kPalTickSig) != isr_end) {
+          anchor_timer_segment(ivt08_seg);
+        }
+      }
+
+      // Chained-ISR fallback: in `--music midi`, PAL!.EXE / PALS.EXE chains a
+      // MIDI wrapper onto IVT[0x08] (`0x27cc` / `0x27f6`) after installing its
+      // core timer segment (`0x315b` / `0x313c`). Locate the paragraph-aligned
+      // timer segment via its verified `PAL_Delay` (+0x1417), `PAL_WaitFrame`
+      // (+0x1438), and `kPalTickSig` (+0x1400..0x1599) layout.
+      if (!pal_ticks_found_) {
+        const std::uint8_t* scan = guest_ram_.data() + start_lin;
+        const std::uint8_t* const img_end = guest_ram_.data() + kConvMemEndLin;
+        while (scan < img_end) {
+          const auto* d_hit =
+              util::find_bytes(scan, img_end, kPalDelaySpinSig);
+          if (d_hit == img_end) {
+            break;
           }
-          if (const auto* w_hit =
-                  util::find_bytes(begin, end, kPalWaitFrameSpinSig);
-              w_hit != end) {
-            const auto lin =
-                static_cast<std::uint32_t>(w_hit - guest_ram_.data());
-            pal_wait_frame_loop_ = {
-                lin,
-                lin + static_cast<std::uint32_t>(sizeof(kPalWaitFrameSpinSig))};
+          const auto d_lin =
+              static_cast<std::uint32_t>(d_hit - guest_ram_.data());
+          if (d_lin >= start_lin + kPalDelaySpinOff &&
+              ((d_lin - kPalDelaySpinOff) & 0x0Fu) == 0u) {
+            const std::uint32_t seg_lin = d_lin - kPalDelaySpinOff;
+            const std::uint32_t w_lin = seg_lin + kPalWaitFrameSpinOff;
+            if (seg_lin + kPalTickEndOff <= kConvMemEndLin &&
+                std::equal(std::begin(kPalWaitFrameSpinSig),
+                           std::end(kPalWaitFrameSpinSig),
+                           guest_ram_.data() + w_lin)) {
+              const std::uint8_t* const tick_begin =
+                  guest_ram_.data() + seg_lin + 0x1400u;
+              const std::uint8_t* const tick_end =
+                  guest_ram_.data() + seg_lin + kPalTickAOff;
+              if (util::find_bytes(tick_begin, tick_end, kPalTickSig) !=
+                  tick_end) {
+                anchor_timer_segment(static_cast<std::uint16_t>(seg_lin >> 4));
+                break;
+              }
+            }
           }
-          if (hook_trace_enabled()) {
-            std::cerr << "[pal-hook] anchored INT 08h tick counters at 0x"
-                      << std::hex << pal_tick_a_lin_ << " / 0x"
-                      << pal_tick_b_lin_ << " delay=0x" << pal_delay_loop_.begin
-                      << " wait=0x" << pal_wait_frame_loop_.begin << std::dec
-                      << "\n";
-          }
+          scan = d_hit + 1;
         }
       }
     }
@@ -808,6 +876,89 @@ void X86Machine::advance_pal_speed_counters() {
   };
   add_u16(pal_tick_a_lin_);
   add_u16(pal_tick_b_lin_);
+}
+
+void X86Machine::try_install_mpu401_pitch_bend_hook() {
+  if (emu_ == nullptr) {
+    return;
+  }
+  const std::uint16_t cs = emu_->x86.R_CS;
+  const std::uint32_t drv_lin = static_cast<std::uint32_t>(cs) << 4;
+  if (drv_lin + kMpu401PitchBendOff + sizeof(kMpu401PitchBendSig) >
+      kConvMemEndLin) {
+    return;
+  }
+  if (!std::equal(std::begin(kMpu401DrvBanner), std::end(kMpu401DrvBanner),
+                  guest_ram_.data() + drv_lin)) {
+    return;
+  }
+  const std::uint8_t* pb_ptr = guest_ram_.data() + drv_lin + kMpu401PitchBendOff;
+  const bool unpatched_match = std::equal(
+      std::begin(kMpu401PitchBendSig), std::end(kMpu401PitchBendSig), pb_ptr);
+  const bool already_patched =
+      std::equal(std::begin(kMpu401PitchBendSig),
+                 std::begin(kMpu401PitchBendSig) + 7, pb_ptr) &&
+      pb_ptr[7] == 0xCDu && pb_ptr[8] == kTrapPalMidiPitchBendMsb;
+  if (!unpatched_match && !already_patched) {
+    return;
+  }
+  if (unpatched_match) {
+    // Replace `lodsb; ret` (`AC C3`, 2 bytes) at `CS:0x047D` with `int 0xFA`
+    // (`CD FA`) so the omitted pitch-bend MSB byte is transmitted to `0x0330`.
+    guest_ram_[drv_lin + kMpu401PitchBendPatchOff + 0u] = 0xCDu;
+    guest_ram_[drv_lin + kMpu401PitchBendPatchOff + 1u] =
+        kTrapPalMidiPitchBendMsb;
+    if (hook_trace_enabled()) {
+      std::cerr << "[pal-hook] hooked MPU401.DRV pitch-bend MSB at 0x"
+                << std::hex << (drv_lin + kMpu401PitchBendPatchOff) << std::dec
+                << "\n";
+    }
+  }
+  pal_mpu401_pb_hooked_ = true;
+  pal_mpu401_drv_seg_ = cs;
+}
+
+void X86Machine::handle_pal_midi_pitch_bend_trap() {
+  if (!pal_mpu401_pb_hooked_ || emu_ == nullptr ||
+      emu_->x86.R_CS != pal_mpu401_drv_seg_) {
+    return;
+  }
+  // 1. Emulate `lodsb` (`AC`): AL = DS:[SI], SI += (DF ? -1 : +1).
+  const std::uint16_t si = emu_->x86.R_SI;
+  const std::uint32_t src_lin = util::real_mode_linear(emu_->x86.R_DS, si);
+  const auto msb =
+      static_cast<std::uint8_t>(x86emu_read_byte_noperm(emu_, src_lin));
+  emu_->x86.R_AL = msb;
+  emu_->x86.R_SI = static_cast<std::uint16_t>(
+      ((emu_->x86.R_EFLG & FB_DF) != 0u) ? (si - 1u) : (si + 1u));
+
+  // 2. Transmit the pitch-bend MSB byte to the configured MPU-401 data port
+  //    (`CS:[0x0170] - 1` == `0x0330`).
+  const std::uint32_t status_port_lin =
+      util::real_mode_linear(emu_->x86.R_CS, kMpu401StatusPortFieldOff);
+  const auto status_port =
+      static_cast<std::uint16_t>(x86emu_read_word(emu_, status_port_lin));
+  if (status_port == Mpu401Device::kStatusPort) {
+    audio_.port_out8(Mpu401Device::kDataPort, msb,
+                     /*count_activity=*/pic_isr_ == 0u);
+  }
+
+  // 3. Emulate near `ret` (`C3`) with real-mode 16-bit `SP == 0xFFFF` wrap.
+  const std::uint16_t sp = emu_->x86.R_SP;
+  const std::uint32_t ss_base =
+      static_cast<std::uint32_t>(emu_->x86.R_SS) << 4;
+  std::uint16_t ret_ip = 0u;
+  if (sp == 0xFFFFu) {
+    const auto lo = static_cast<std::uint16_t>(
+        x86emu_read_byte_noperm(emu_, ss_base + 0xFFFFu));
+    const auto hi = static_cast<std::uint16_t>(
+        x86emu_read_byte_noperm(emu_, ss_base + 0x0000u));
+    ret_ip = static_cast<std::uint16_t>(lo | (hi << 8));
+  } else {
+    ret_ip = static_cast<std::uint16_t>(x86emu_read_word(emu_, ss_base + sp));
+  }
+  emu_->x86.R_SP = static_cast<std::uint16_t>(sp + 2u);
+  emu_->x86.R_EIP = ret_ip;
 }
 
 }  // namespace pal

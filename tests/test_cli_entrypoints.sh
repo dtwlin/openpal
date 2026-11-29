@@ -26,7 +26,9 @@ export XDG_DATA_HOME="${WORK_DIR}/xdg"
 export SDL_VIDEODRIVER=dummy
 export SDL_AUDIODRIVER=dummy
 export PAL_NO_ERROR_DIALOG=1
+export PAL_NO_SYSTEM_SOUNDFONTS=1
 unset PAL_GAME_DIR || true
+unset PAL_SOUNDFONT || true
 
 fail() {
   echo "[cli-test FAIL] $*" >&2
@@ -64,6 +66,9 @@ fi
 # 1. pal-linux CLI flags, cheat options & BYOG verification gate
 expect_exit 0 "--no-scale-font" "pal-linux --help" "${RUNTIME_BIN}" --help
 expect_exit 0 "--no-smooth-fade" "pal-linux --help smooth-fade" "${RUNTIME_BIN}" --help
+expect_exit 0 "--soundfont" "pal-linux --help soundfont" "${RUNTIME_BIN}" --help
+expect_exit 0 "PAL_SOUNDFONT" "pal-linux --help PAL_SOUNDFONT" "${RUNTIME_BIN}" --help
+expect_exit 0 "PAL_GAME_DIR" "pal-linux --help PAL_GAME_DIR" "${RUNTIME_BIN}" --help
 expect_exit 0 "--cheat-preset" "pal-linux -h" "${RUNTIME_BIN}" -h
 expect_exit 2 "Unknown option" "pal-linux unknown flag" "${RUNTIME_BIN}" --not-a-real-flag
 expect_exit 2 "Missing argument for --scale" "pal-linux missing value" "${RUNTIME_BIN}" --scale
@@ -78,6 +83,17 @@ expect_exit 2 "Invalid --speed" "pal-linux invalid speed" "${RUNTIME_BIN}" --spe
 expect_exit 2 "Unknown --renderer" "pal-linux invalid renderer" "${RUNTIME_BIN}" --renderer=vulkan
 expect_exit 2 "Invalid --threads" "pal-linux invalid threads" "${RUNTIME_BIN}" --threads=999
 expect_exit 2 "Unknown --cheat-preset" "pal-linux invalid cheat preset" "${RUNTIME_BIN}" --cheat-preset=bogus
+expect_exit 2 "Unknown --music mode" "pal-linux invalid music mode" "${RUNTIME_BIN}" --music=bogus
+expect_exit 2 "Missing argument for --music" "pal-linux missing music value" "${RUNTIME_BIN}" --music
+expect_exit 2 "Missing argument for --music" "pal-linux empty =music value" "${RUNTIME_BIN}" --music=
+expect_exit 2 "Missing argument for --soundfont" "pal-linux missing soundfont" "${RUNTIME_BIN}" --soundfont
+expect_exit 2 "Missing argument for --soundfont" "pal-linux empty =soundfont" "${RUNTIME_BIN}" --soundfont=
+expect_exit 2 "Missing argument for --soundfont" "pal-linux empty soundfont arg" "${RUNTIME_BIN}" --soundfont ""
+printf 'NOT_AN_SF2' > "${WORK_DIR}/corrupt.sf2"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux BYOG checked before --soundfont load" \
+  "${RUNTIME_BIN}" --soundfont "${WORK_DIR}/missing.sf2" --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --soundfont=path accepted" \
+  "${RUNTIME_BIN}" --soundfont="${WORK_DIR}/corrupt.sf2" --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 2 "Invalid --music-vol" "pal-linux invalid music vol" "${RUNTIME_BIN}" --music-vol=150
 expect_exit 2 "Invalid --sfx-vol" "pal-linux invalid sfx vol" "${RUNTIME_BIN}" --sfx-vol=-1
 expect_exit 2 "Invalid --cheat-cash" "pal-linux invalid cheat cash" "${RUNTIME_BIN}" --cheat-cash=-1
@@ -87,6 +103,10 @@ expect_exit 2 "--deterministic requires --headless-script" "pal-linux determinis
   "${RUNTIME_BIN}" --deterministic
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux BYOG empty dir rejection" \
   "${RUNTIME_BIN}" --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --music=midi CLI accepted" \
+  "${RUNTIME_BIN}" --music=midi --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --music=opl CLI accepted" \
+  "${RUNTIME_BIN}" --music=opl --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --no-smooth-fade CLI accepted" \
   "${RUNTIME_BIN}" --no-smooth-fade --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --smooth-fade CLI accepted" \

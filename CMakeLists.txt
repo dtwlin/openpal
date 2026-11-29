@@ -269,6 +269,25 @@ target_link_options(pal_opl PUBLIC
   ${PAL_COVERAGE_LINK_FLAGS}
 )
 
+# Standalone MIT TinySoundFont (.sf2) synthesizer target
+add_library(pal_tsf STATIC
+  src/midi/tsf_impl.cpp
+)
+target_include_directories(pal_tsf SYSTEM PUBLIC src/midi)
+target_compile_options(pal_tsf PRIVATE
+  -w
+  ${PAL_PREFIX_MAP_FLAGS}
+  ${PAL_LTO_COMPILE_FLAGS}
+  ${PAL_PGO_COMPILE_FLAGS}
+  ${PAL_SANITIZER_COMPILE_FLAGS}
+  ${PAL_COVERAGE_COMPILE_FLAGS}
+)
+target_link_options(pal_tsf PUBLIC
+  ${PAL_PGO_LINK_FLAGS}
+  ${PAL_SANITIZER_LINK_FLAGS}
+  ${PAL_COVERAGE_LINK_FLAGS}
+)
+
 # Clean-room C++20 runtime library
 set(PAL_CORE_SOURCES
   src/game_manifest.cpp
@@ -277,6 +296,8 @@ set(PAL_CORE_SOURCES
   src/palette_smoother.cpp
   src/glyph_layer.cpp
   src/upscaler.cpp
+  src/mpu401.cpp
+  src/midi_synth.cpp
   src/audio.cpp
   src/cheats.cpp
   src/dos/embedded_vfs.cpp
@@ -331,10 +352,12 @@ target_link_options(pal_core PUBLIC
 )
 target_link_libraries(pal_core PUBLIC
   pal_opl
+  pal_tsf
   ${PAL_SDL2_LIBRARIES}
   ${PAL_X86EMU_LIBRARIES}
   ${PAL_PNG_LIBRARIES}
   ${PAL_ZLIB_LIBRARIES}
+  $<$<BOOL:${WIN32}>:winmm>
   Threads::Threads
 )
 pal_apply_first_party_compile_flags(pal_core)

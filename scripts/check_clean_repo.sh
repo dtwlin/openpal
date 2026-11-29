@@ -17,6 +17,7 @@ skip_dirs = {".git", "build", "third_party", "game", "pal", "saves"}
 forbidden_exts = {
     ".exe", ".com", ".mkf", ".rpg", ".fon", ".asc", ".drv", ".msg", ".dat",
     ".sav", ".bak", ".deb", ".png", ".zip", ".dll", ".so", ".a", ".o", ".obj",
+    ".sf2", ".sf3", ".dls",
 }
 forbidden_basenames = {"embedded_game_data.cpp", "pal_game_dir.txt"}
 so_versioned_re = re.compile(r"\.so\.\d+", re.IGNORECASE)
@@ -46,6 +47,9 @@ def check_text_file(full_path: str, label: str, check_elf: bool = True) -> None:
         (data[0] == 127 and data[1:4] == b"ELF") or data[:2] == b"MZ"
     ):
         errors.append(f"Compiled binary in repo tree: {label}")
+        return
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] in (b"sfbk", b"DLS "):
+        errors.append(f"SoundFont/DLS binary in repo tree: {label}")
         return
     text = data.decode("utf-8", errors="ignore")
     reason = scan_text_leak_reason(text)

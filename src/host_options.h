@@ -5,6 +5,7 @@
 #include <string>
 
 #include "cheats.h"
+#include "midi_synth.h"
 #include "render_policy.h"
 #include "upscale_types.h"
 
@@ -29,6 +30,9 @@ struct HostOptions {
   bool smooth_fade = true;     // 60-144 Hz 24-bit VGA palette crossfades
   bool wasd_movement = false;  // Opt-in; default preserves PAL's native A/W/S/E/R/F/Q
   int speed_multiplier = 1;
+  MusicMode music_mode = MusicMode::Opl;
+  std::filesystem::path soundfont_path;
+  std::shared_ptr<MidiEventSink> midi_synth;
   int music_vol = 100;
   int sfx_vol = 100;
   CheatConfig cheats{};

@@ -386,7 +386,7 @@ if verify_lto:
     if not build_dir:
         errors.append("--verify-lto requires --build-dir")
     else:
-        target_dirs = ("pal_opl.dir", "pal_core.dir", "pal-linux.dir", "pal_tests.dir")
+        target_dirs = ("pal_opl.dir", "pal_tsf.dir", "pal_core.dir", "pal-linux.dir", "pal_tests.dir")
         errors.extend(
             verify_cmake_bitcode_objects(
                 build_dir,

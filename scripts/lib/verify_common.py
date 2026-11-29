@@ -173,7 +173,7 @@ def verify_cmake_bitcode_objects(
 
 def verify_internal_bitcode_archives(
     build_dir: str,
-    lib_names=("libpal_opl.a", "libpal_core.a"),
+    lib_names=("libpal_opl.a", "libpal_tsf.a", "libpal_core.a"),
     log_prefix: str = "[lto-verify]",
 ) -> list[str]:
     errors = []

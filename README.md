@@ -2,7 +2,7 @@
 
 **Language / 語言:** English | [繁體中文（臺灣）](README.zh-TW.md)
 
-**OpenPal** (`openpal` — `pal-linux` on Linux and `pal.exe` on Windows 11) is a clean-room, open-source (`GPL-2.0-or-later`) native `x86_64` Linux and Windows 11 runtime for the 1995 Traditional Chinese MS-DOS release of *The Legend of Sword and Fairy / Chinese Paladin* (`仙劍奇俠傳`, `PAL!.EXE`). It runs the original 16-bit DOS executable directly in a lightweight multithreaded C++20 process—without DOSBox—combining real-time OpenGL 3.3 Core GPU shaders (with automatic multi-threaded CPU/AVX2 fallback), crisp unscaled pixel-exact Big5 Traditional Chinese fonts and UI numbers (with optional `--hd-font` / `--scale-font` modes), native OPL2 FM + Sound Blaster DMA PCM stereo audio, isolated saves, and launch-time CLI cheats and hacks.
+**OpenPal** (`openpal` — `pal-linux` on Linux and `pal.exe` on Windows 11) is a clean-room, open-source (`GPL-2.0-or-later`) native `x86_64` Linux and Windows 11 runtime for the 1995 Traditional Chinese MS-DOS release of *The Legend of Sword and Fairy / Chinese Paladin* (`仙劍奇俠傳`, `PAL!.EXE`). It runs the original 16-bit DOS executable directly in a lightweight multithreaded C++20 process—without DOSBox—combining real-time OpenGL 3.3 Core GPU shaders (with automatic multi-threaded CPU/AVX2 fallback), crisp unscaled pixel-exact Big5 Traditional Chinese fonts and UI numbers (with optional `--hd-font` / `--scale-font` modes), native OPL2 FM + optional General MIDI (`MIDI.MKF` + SoundFont `.sf2`) + Sound Blaster DMA PCM stereo audio, isolated saves, and launch-time CLI cheats and hacks.
 
 ## Legal & Bring-Your-Own-Game (BYOG) Notice
 
@@ -20,10 +20,10 @@
   - Hardware OpenGL 3.3 Core GLSL `#version 330 core` fragment shaders (`256x1` `GL_RGBA8UI` palette texture + `320x200` indexed framebuffer) offload all 6 pixel upscalers (`nearest`, `sharp2x`, `sharp4x` default `1280x800`, `scale2x`, `xbr2x`, and `xbr4x`) directly to the GPU—with zero static OpenGL library dependencies (`SDL_GL_GetProcAddress` runtime loading) and automatic fallback to the multi-threaded CPU + AVX2 runtime-dispatched upscaler (`SDL_Renderer`) when no hardware GPU is available or under software rasterizers (`llvmpipe`, `softpipe`, `swrast`, `lavapipe`, `SVGA3D`, `GDI Generic`, `Microsoft Basic Render Driver`, `WARP`).
   - Assembly-verified `WOR16.FON` / `WOR16.ASC` Big5 glyph, offscreen screen-copy, and RLE UI-number hooks track exact `1x` font and number pixels in a per-pixel mask so `--no-scale-font` (default) keeps all Traditional Chinese dialogue, menus, dimmed disabled spells, and HP/MP/gold digits razor-sharp and unscaled while surrounding artwork scales smoothly without seams. Pass `--scale-font` to let the active `--scale` upscaler filter font pixels too, or `--hd-font` to enable the `4x` EPX/anti-aliased high-DPI Big5 overlay.
   - Default `4:3` CRT aspect correction (`1280x960` at default `--window-scale 4`) with instant `F7` toggle between `4:3` CRT and `16:10` square pixels.
-- **Native OPL2 FM + Sound Blaster 2.0/Pro Stereo Audio**:
-  - Sample-accurate `44.1 kHz` stereo mixer combining `DBOPL` YM3812 OPL2 FM synthesis (`MUS.MKF` 86 RIX tracks, zero SoundFonts required), Sound Blaster 2.0/Pro 8-bit DMA PCM (`VOC.MKF` 211 sound effects with IRQ 7 signaling), and PC Speaker, with independent `--music-vol` and `--sfx-vol` controls.
+- **Native OPL2 FM, Optional General MIDI (`MIDI.MKF`) & Sound Blaster 2.0/Pro Stereo Audio**:
+  - Sample-accurate `44.1 kHz` stereo mixer combining `DBOPL` YM3812 OPL2 FM synthesis (`MUS.MKF` 86 RIX tracks, default `--music opl`, zero SoundFonts required), optional Roland MPU-401 General MIDI playback (`MIDI.MKF` 86 arranged multi-instrument tracks via `--music midi` or `--soundfont <PATH>`, powered by embedded `TinySoundFont` `.sf2` synthesis + `CC 91` stereo room reverb, Windows 11 `winmm.dll` fallback when no `.sf2` is present, and in-RAM restoration of `MPU401.DRV`'s omitted pitch-bend MSB byte), Sound Blaster 2.0/Pro 8-bit DMA PCM (`VOC.MKF` 211 sound effects with IRQ 7 signaling), and PC Speaker, with independent `--music-vol` and `--sfx-vol` controls.
 - **Fluidity, Modern Input & Bookmark Saves**:
-  - Unthrottled CPU burst scheduling with PAL-aware quiescent idle-loop yielding (detecting `PAL_Delay`, `PAL_WaitFrame`, and `PAL_UpdateKeyState` busy-waits to cut idle CPU usage dramatically), independent fast-forward (`F4` `1x / 2x / 4x` with OPL2 music staying `1.0x`; hold `Tab` for `16x` Turbo), SDL2 Gamepad support, `INT 33h` mouse support, preserved native PAL keys (`A/W/S/E/R/F/Q`, opt-in `--wasd`), `--skip-intro`, and `--load-save <PATH|0..48>` to stage any bookmark `.rpg` file as virtual `1.RPG`.
+  - Unthrottled CPU burst scheduling with PAL-aware quiescent idle-loop yielding (detecting `PAL_Delay`, `PAL_WaitFrame`, and `PAL_UpdateKeyState` busy-waits to cut idle CPU usage dramatically), independent fast-forward (`F4` `1x / 2x / 4x` with OPL2/MIDI music staying `1.0x`; hold `Tab` for `16x` Turbo), SDL2 Gamepad support, `INT 33h` mouse support, preserved native PAL keys (`A/W/S/E/R/F/Q`, opt-in `--wasd`), `--skip-intro`, and `--load-save <PATH|0..48>` to stage any bookmark `.rpg` file as virtual `1.RPG`.
 - **Launch-Time CLI Cheats & Hacks (No In-Game Cheat UI)**:
   - Full trainer suite configured strictly via CLI flags and presets (`--cheat-preset story|god|rich|all`, God Mode, Infinite HP/MP, One-Hit Kill, Starting/Infinite Cash, Max Stats + Lv99, All/Infinite Items, All Spells, No Encounters, Shift-gated Noclip, and EXP/Gold multipliers) with zero in-game cheat overlays or hotkeys cluttering the experience.
 
@@ -86,7 +86,7 @@ ctest --test-dir build --output-on-failure
 
 ```bash
 # One-command Clang Full-LTO + IR PGO + llvm-bolt build (trains on real PAL!.EXE
-# xBR4x + 4x Big5 font workloads using a temporary isolated --save-dir):
+# xBR4x, crisp 1x Big5 font, OPL2 + General MIDI, and synthetic suites using an isolated --save-dir):
 ./scripts/build_clang_lto.sh --pgo-bolt --clean --test \
   --game-dir /path/to/pal -DPAL_WARNINGS_AS_ERRORS=ON
 
@@ -101,7 +101,7 @@ ctest --test-dir build --output-on-failure
 
 ### Public CI / Engine-Only Build (No Game Files Needed)
 
-Contributors and CI runners can compile `pal-linux` and `pal_tests` (`-Wall -Wextra -Wpedantic -Werror`) and run the synthetic unit, DOS/XMS/EMS, VGA/glyph, OPL2/SB audio, upscaler, OpenGL parity, cheat engine, CLI/host, LTO/SIMD, and clean-repo hygiene suites under AddressSanitizer + UndefinedBehaviorSanitizer, ThreadSanitizer (TSan), and Clang `llvm-cov` source-based code coverage (`>= 90%` first-party line coverage) without owning the game files:
+Contributors and CI runners can compile `pal-linux` and `pal_tests` (`-Wall -Wextra -Wpedantic -Werror`) and run the synthetic unit, DOS/XMS/EMS, VGA/glyph, OPL2/MIDI/SB audio, upscaler, OpenGL parity, cheat engine, CLI/host, LTO/SIMD, and clean-repo hygiene suites under AddressSanitizer + UndefinedBehaviorSanitizer, ThreadSanitizer (TSan), and Clang `llvm-cov` source-based code coverage (`>= 90%` first-party line coverage) without owning the game files:
 
 ```bash
 # AddressSanitizer + UndefinedBehaviorSanitizer
@@ -224,7 +224,7 @@ Native *Chinese Paladin* keyboard bindings are preserved by default so battle sh
 | **Native Battle Keys (`A`/`W`/`S`/`E`/`R`/`F`/`Q`)** | Original DOS PAL battle & menu shortcuts |
 | **Mouse (`INT 33h`)** | Click-to-move / menu interaction in supported contexts |
 | **SDL2 Gamepad** | D-Pad / Left Stick movement, `A` / `Start` Confirm (`Space`/`Enter`), `B` Menu/Cancel (`Esc`), `X`/`Y`/`LB`/`RB` Battle shortcuts (`R`/`E`/`A`/`F`), `Back` Cycle speed |
-| **`F4`** | Cycle gameplay speed (`1x` / `2x` / `4x`; OPL2 FM music stays `1.0x`) |
+| **`F4`** | Cycle gameplay speed (`1x` / `2x` / `4x`; OPL2 FM / General MIDI music stays `1.0x`) |
 | **Hold `Tab`** | `16x` Turbo fast-forward while held |
 | **`F5`** | Cycle upscaler (`nearest` -> `sharp2x` -> `sharp4x` -> `scale2x` -> `xbr2x` -> `xbr4x`) |
 | **`F7`** | Toggle display aspect ratio (`4:3` CRT <-> `16:10` square pixels) |
@@ -248,7 +248,9 @@ All value-taking flags accept both `--flag <VALUE>` and `--flag=<VALUE>`:
 - `--smooth-fade` / `--no-smooth-fade`: Enable (**default**) or disable 60–144 Hz 24-bit temporal VGA palette crossfades (automatically bypassed under `--deterministic`).
 - `--window-scale <1..8>`: Choose initial window multiplier (`4` -> `1280x960` `4:3` default).
 - `--speed <1|2|4>`: Choose initial gameplay speed multiplier (`1` default).
-- `--music-vol <0..100>`: OPL2 RIX background music volume percent (`100` default).
+- `--music <opl|midi>`: Select background music engine (`opl` default plays `MUS.MKF` via YM3812 OPL2 FM; `midi` plays `MIDI.MKF` via Roland MPU-401 General MIDI, automatically warning and falling back to OPL2 FM if no valid `.sf2` SoundFont—and on Windows 11 no interactive `winmm.dll` MIDI device—is available).
+- `--soundfont <PATH>`: Path to a SoundFont 2 (`.sf2`) bank for General MIDI synthesis (automatically implies `--music midi` unless `--music` was explicitly specified; fails fast with an error if the specified file is missing or invalid). When `--music midi` is used without `--soundfont`, OpenPal searches `PAL_SOUNDFONT`, `<exe_dir>` and `--game-dir` (`soundfont.sf2`, `default.sf2`, `gm.sf2`, `soundfonts/*.sf2`), user data directories (`$XDG_DATA_HOME/pal/soundfonts` or `~/.local/share/pal/soundfonts` on Linux; `%LOCALAPPDATA%\PAL\soundfonts` or `%APPDATA%\PAL\soundfonts` on Windows 11), standard Linux system SoundFonts (`/usr/share/sounds/sf2/...`, `/usr/share/soundfonts/...`), and Windows 11's interactive inbox `winmm.dll` (`MIDI_MAPPER`) fallback.
+- `--music-vol <0..100>`: Background music volume percent for both OPL2 RIX and General MIDI (`100` default).
 - `--sfx-vol <0..100>`: Sound Blaster VOC sound effects volume percent (`100` default).
 - `--wasd`: Map `W/A/S/D` to directional arrows (off by default to preserve native PAL battle keys).
 - `--fullscreen` / `--windowed`: Start in borderless desktop fullscreen or windowed mode (`--windowed` default).
@@ -302,4 +304,4 @@ Examples:
 
 ## License
 
-OpenPal (`pal-linux` / `pal.exe`) is licensed under the **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)**; see [LICENSE](LICENSE) for full terms and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components (`DBOPL` from DOSBox `GPL-2.0-or-later`, `libx86emu` `HPND-sell-variant`, `SDL2` `Zlib`, `libpng` `libpng-2.0`, `zlib` `Zlib`).
+OpenPal (`pal-linux` / `pal.exe`) is licensed under the **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)**; see [LICENSE](LICENSE) for full terms and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components (`DBOPL` from DOSBox `GPL-2.0-or-later`, `TinySoundFont` `MIT`, `libx86emu` `HPND-sell-variant`, `SDL2` `Zlib`, `libpng` `libpng-2.0`, `zlib` `Zlib`).

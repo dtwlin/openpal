@@ -238,7 +238,14 @@ bool SdlHost::execute_headless_command(std::span<const std::string_view> parts,
               << " cheats_anchored=" << (machine_.cheats().anchored() ? 1 : 0)
               << " xms_free_kb=" << machine_.xms().free_kb()
               << " cs:ip=0x" << std::hex << machine_.emu()->x86.R_CS << ":0x"
-              << machine_.emu()->x86.R_IP << std::dec << "\n";
+              << machine_.emu()->x86.R_IP << std::dec;
+    if (machine_.audio().midi_active()) {
+      std::cout << " midi_backend=" << machine_.audio().midi_backend_name()
+                << " midi_events=" << machine_.audio().midi_event_count()
+                << " midi_notes=" << machine_.audio().midi_note_on_count()
+                << " midi_pb=" << machine_.audio().midi_pitch_bend_count();
+    }
+    std::cout << "\n";
     return true;
   }
   if (op == "quit") {

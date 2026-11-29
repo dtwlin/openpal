@@ -15,6 +15,7 @@ struct ParsedRuntimeCli {
   HostOptions opts;
   std::string cli_game_dir;
   bool explicit_scale = false;
+  bool explicit_music = false;
   bool show_help = false;
 };
 

@@ -48,6 +48,8 @@
 #include "gpu/gpu_frame_mailbox.h"
 #include "host_channel.h"
 #include "machine.h"
+#include "midi_synth.h"
+#include "mpu401.h"
 #include "palette_smoother.h"
 #include "present_tracker.h"
 #include "render_policy.h"
@@ -3880,6 +3882,1855 @@ void test_idle_yielding_and_smooth_fade() {
   }
 }
 
+namespace {
+
+struct Sf2PresetDef {
+  std::string_view name;
+  std::uint16_t preset = 0u;
+  std::uint16_t bank = 0u;
+  std::uint16_t inst_idx = 0u;
+};
+
+struct Sf2GenDef {
+  std::uint16_t oper = 0u;
+  std::uint16_t amount = 0u;
+};
+
+struct Sf2BuildOpts {
+  std::vector<Sf2PresetDef> presets = {
+      {"Sine", 0u, 0u, 0u},
+      {"Drums", 0u, 128u, 0u},
+  };
+  std::vector<Sf2GenDef> inst_gens = {
+      {38u, static_cast<std::uint16_t>(static_cast<std::int16_t>(-1200))},
+      {54u, 1u},
+      {53u, 0u},
+  };
+  bool odd_inam_pad = false;
+  bool oggs_magic_in_smpl = false;
+  bool omit_eop = false;
+  bool omit_eoi = false;
+  bool omit_eos = false;
+  bool non_monotonic_pbag = false;
+  bool oob_pbag_gen = false;
+  std::uint32_t shdr_start = 0u;
+  std::uint32_t shdr_end = 100u;
+  std::uint32_t shdr_loop_s = 0u;
+  std::uint32_t shdr_loop_e = 100u;
+  std::uint8_t shdr_orig_pitch = 60u;
+  std::uint16_t shdr_sample_type = 1u;
+};
+
+std::vector<std::uint8_t> build_custom_test_sf2(const Sf2BuildOpts& opts) {
+  auto append_bytes = [](std::vector<std::uint8_t>& dst,
+                         const std::vector<std::uint8_t>& src) {
+    dst.insert(dst.end(), src.begin(), src.end());
+  };
+  auto append_fourcc = [](std::vector<std::uint8_t>& dst, const char id[5]) {
+    dst.insert(dst.end(), reinterpret_cast<const std::uint8_t*>(id),
+               reinterpret_cast<const std::uint8_t*>(id) + 4);
+  };
+  auto append_u16 = [](std::vector<std::uint8_t>& dst, std::uint16_t v) {
+    dst.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    dst.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+  };
+  auto append_u32 = [&](std::vector<std::uint8_t>& dst, std::uint32_t v) {
+    append_u16(dst, static_cast<std::uint16_t>(v & 0xFFFFu));
+    append_u16(dst, static_cast<std::uint16_t>((v >> 16) & 0xFFFFu));
+  };
+  auto append_str20 = [](std::vector<std::uint8_t>& dst, std::string_view s) {
+    std::array<std::uint8_t, 20> buf{};
+    const std::size_t n = std::min<std::size_t>(s.size(), 19u);
+    std::memcpy(buf.data(), s.data(), n);
+    dst.insert(dst.end(), buf.begin(), buf.end());
+  };
+  auto append_chunk = [&](std::vector<std::uint8_t>& dst, const char id[5],
+                          const std::vector<std::uint8_t>& body) {
+    append_fourcc(dst, id);
+    append_u32(dst, static_cast<std::uint32_t>(body.size()));
+    append_bytes(dst, body);
+    if ((body.size() & 1u) != 0u) {
+      dst.push_back(0u);
+    }
+  };
+  auto append_list = [&](std::vector<std::uint8_t>& dst, const char list_id[5],
+                         const std::vector<std::uint8_t>& body) {
+    append_fourcc(dst, "LIST");
+    append_u32(dst, static_cast<std::uint32_t>(4u + body.size()));
+    append_fourcc(dst, list_id);
+    append_bytes(dst, body);
+    if ((body.size() & 1u) != 0u) {
+      dst.push_back(0u);
+    }
+  };
+
+  std::vector<std::uint8_t> info_body;
+  {
+    std::vector<std::uint8_t> ifil;
+    append_u16(ifil, 2u);
+    append_u16(ifil, 1u);
+    append_chunk(info_body, "ifil", ifil);
+    const std::string inam_s =
+        opts.odd_inam_pad ? std::string("Odd\0\0", 5)
+                          : std::string("OpenPalTest\0", 12);
+    append_chunk(info_body, "INAM",
+                 std::vector<std::uint8_t>(inam_s.begin(), inam_s.end()));
+  }
+
+  std::vector<std::uint8_t> sdta_body;
+  {
+    std::vector<std::uint8_t> smpl;
+    for (int i = 0; i < 100; ++i) {
+      const double rad = 2.0 * 3.14159265358979323846 *
+                         static_cast<double>(i) / 100.0;
+      const auto s =
+          static_cast<std::int16_t>(std::lrint(24000.0 * std::sin(rad)));
+      append_u16(smpl, static_cast<std::uint16_t>(s));
+    }
+    for (int i = 0; i < 46; ++i) {
+      append_u16(smpl, 0u);
+    }
+    if (opts.oggs_magic_in_smpl && smpl.size() >= 4u) {
+      smpl[0] = 'O';
+      smpl[1] = 'g';
+      smpl[2] = 'g';
+      smpl[3] = 'S';
+    }
+    append_chunk(sdta_body, "smpl", smpl);
+  }
+
+  std::vector<std::uint8_t> pdta_body;
+  {
+    std::vector<std::uint8_t> phdr;
+    auto add_phdr = [&](std::string_view name, std::uint16_t preset,
+                        std::uint16_t bank, std::uint16_t bag_idx) {
+      append_str20(phdr, name);
+      append_u16(phdr, preset);
+      append_u16(phdr, bank);
+      append_u16(phdr, bag_idx);
+      append_u32(phdr, 0u);
+      append_u32(phdr, 0u);
+      append_u32(phdr, 0u);
+    };
+    for (std::size_t i = 0; i < opts.presets.size(); ++i) {
+      const auto bag_i = opts.non_monotonic_pbag
+                             ? static_cast<std::uint16_t>(opts.presets.size() - i)
+                             : static_cast<std::uint16_t>(i);
+      add_phdr(opts.presets[i].name, opts.presets[i].preset,
+               opts.presets[i].bank, bag_i);
+    }
+    if (!opts.omit_eop) {
+      add_phdr("EOP", 0u, 0u, static_cast<std::uint16_t>(opts.presets.size()));
+    }
+    append_chunk(pdta_body, "phdr", phdr);
+
+    std::vector<std::uint8_t> pbag;
+    for (std::size_t i = 0; i <= opts.presets.size(); ++i) {
+      const std::uint16_t gen_idx =
+          (opts.oob_pbag_gen && i == opts.presets.size())
+              ? 999u
+              : static_cast<std::uint16_t>(i);
+      append_u16(pbag, gen_idx);
+      append_u16(pbag, 0u);
+    }
+    append_chunk(pdta_body, "pbag", pbag);
+
+    append_chunk(pdta_body, "pmod", std::vector<std::uint8_t>(10u, 0u));
+
+    std::vector<std::uint8_t> pgen;
+    for (const auto& pr : opts.presets) {
+      append_u16(pgen, 41u);
+      append_u16(pgen, pr.inst_idx);
+    }
+    append_u16(pgen, 0u);
+    append_u16(pgen, 0u);
+    append_chunk(pdta_body, "pgen", pgen);
+
+    std::vector<std::uint8_t> inst;
+    append_str20(inst, "SineInst");
+    append_u16(inst, 0u);
+    if (!opts.omit_eoi) {
+      append_str20(inst, "EOI");
+      append_u16(inst, 1u);
+    }
+    append_chunk(pdta_body, "inst", inst);
+
+    std::vector<std::uint8_t> ibag;
+    append_u16(ibag, 0u);
+    append_u16(ibag, 0u);
+    append_u16(ibag, static_cast<std::uint16_t>(opts.inst_gens.size()));
+    append_u16(ibag, 0u);
+    append_chunk(pdta_body, "ibag", ibag);
+
+    append_chunk(pdta_body, "imod", std::vector<std::uint8_t>(10u, 0u));
+
+    std::vector<std::uint8_t> igen;
+    for (const auto& g : opts.inst_gens) {
+      append_u16(igen, g.oper);
+      append_u16(igen, g.amount);
+    }
+    append_u16(igen, 0u);
+    append_u16(igen, 0u);
+    append_chunk(pdta_body, "igen", igen);
+
+    std::vector<std::uint8_t> shdr;
+    auto add_shdr = [&](std::string_view name, std::uint32_t start,
+                        std::uint32_t end, std::uint32_t loop_s,
+                        std::uint32_t loop_e, std::uint32_t rate,
+                        std::uint8_t orig_pitch, std::uint16_t stype) {
+      append_str20(shdr, name);
+      append_u32(shdr, start);
+      append_u32(shdr, end);
+      append_u32(shdr, loop_s);
+      append_u32(shdr, loop_e);
+      append_u32(shdr, rate);
+      shdr.push_back(orig_pitch);
+      shdr.push_back(0u);
+      append_u16(shdr, 0u);
+      append_u16(shdr, stype);
+    };
+    add_shdr("SineWave", opts.shdr_start, opts.shdr_end, opts.shdr_loop_s,
+             opts.shdr_loop_e, 44100u, opts.shdr_orig_pitch,
+             opts.shdr_sample_type);
+    if (!opts.omit_eos) {
+      add_shdr("EOS", 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    }
+    append_chunk(pdta_body, "shdr", shdr);
+  }
+
+  std::vector<std::uint8_t> sfbk_lists;
+  append_list(sfbk_lists, "INFO", info_body);
+  append_list(sfbk_lists, "sdta", sdta_body);
+  append_list(sfbk_lists, "pdta", pdta_body);
+
+  std::vector<std::uint8_t> riff;
+  append_fourcc(riff, "RIFF");
+  append_u32(riff, static_cast<std::uint32_t>(4u + sfbk_lists.size()));
+  append_fourcc(riff, "sfbk");
+  append_bytes(riff, sfbk_lists);
+  return riff;
+}
+
+std::vector<std::uint8_t> build_minimal_test_sf2(bool include_presets = true) {
+  Sf2BuildOpts opts;
+  if (!include_presets) {
+    opts.presets.clear();
+  }
+  return build_custom_test_sf2(opts);
+}
+
+struct RecordingMidiSink final : public pal::MidiEventSink {
+  struct Ev {
+    char kind = 0;
+    std::uint8_t ch = 0;
+    std::uint8_t a = 0;
+    std::uint8_t b = 0;
+    std::uint16_t u14 = 0;
+  };
+  std::vector<Ev> events;
+  int gm_resets = 0;
+  int all_offs = 0;
+  int last_vol = 100;
+  bool last_realtime = true;
+
+  void note_on(std::uint8_t ch, std::uint8_t k, std::uint8_t v) override {
+    events.push_back({'N', ch, k, v, 0});
+  }
+  void note_off(std::uint8_t ch, std::uint8_t k, std::uint8_t v) override {
+    events.push_back({'n', ch, k, v, 0});
+  }
+  void poly_pressure(std::uint8_t ch, std::uint8_t k, std::uint8_t v) override {
+    events.push_back({'A', ch, k, v, 0});
+  }
+  void control_change(std::uint8_t ch, std::uint8_t cc,
+                      std::uint8_t v) override {
+    events.push_back({'B', ch, cc, v, 0});
+  }
+  void program_change(std::uint8_t ch, std::uint8_t p) override {
+    events.push_back({'C', ch, p, 0, 0});
+  }
+  void channel_pressure(std::uint8_t ch, std::uint8_t v) override {
+    events.push_back({'D', ch, v, 0, 0});
+  }
+  void pitch_bend(std::uint8_t ch, std::uint16_t v14) override {
+    events.push_back({'E', ch, 0, 0, v14});
+  }
+  void gm_reset() override { ++gm_resets; }
+  void all_sound_off() override { ++all_offs; }
+  void set_volume_percent(int pct) noexcept override { last_vol = pct; }
+  void set_realtime_output_enabled(bool en) noexcept override {
+    last_realtime = en;
+  }
+  bool renders_to_mixer() const noexcept override { return false; }
+  void render_stereo_f32(float*, std::uint32_t) override {}
+  std::string_view backend_name() const noexcept override { return "Rec"; }
+};
+
+struct NanInfMidiSink final : public pal::MidiEventSink {
+  void note_on(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+  void note_off(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+  void poly_pressure(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+  void control_change(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+  void program_change(std::uint8_t, std::uint8_t) override {}
+  void channel_pressure(std::uint8_t, std::uint8_t) override {}
+  void pitch_bend(std::uint8_t, std::uint16_t) override {}
+  void gm_reset() override {}
+  void all_sound_off() override {}
+  void set_volume_percent(int) noexcept override {}
+  void set_realtime_output_enabled(bool) noexcept override {}
+  bool renders_to_mixer() const noexcept override { return true; }
+  void render_stereo_f32(float* dst, std::uint32_t frames) override {
+    for (std::uint32_t i = 0; i < frames; ++i) {
+      if (i % 3u == 0u) {
+        dst[i * 2u + 0u] = std::numeric_limits<float>::quiet_NaN();
+        dst[i * 2u + 1u] = std::numeric_limits<float>::infinity();
+      } else if (i % 3u == 1u) {
+        dst[i * 2u + 0u] = -std::numeric_limits<float>::infinity();
+        dst[i * 2u + 1u] = 10.0f;
+      } else {
+        dst[i * 2u + 0u] = -10.0f;
+        dst[i * 2u + 1u] = 0.25f;
+      }
+    }
+  }
+  std::string_view backend_name() const noexcept override { return "NanInf"; }
+};
+
+void test_general_midi_and_mpu401() {
+  using namespace pal;
+
+  // 1. Mpu401Device UART handshake, MIDI 1.0 running status, SysEx & 0x05 quirk
+  {
+    Mpu401Device mpu;
+    RecordingMidiSink sink;
+    EXT_TRUE(mpu.sink() == nullptr);
+    mpu.reset(true);  // safe with null sink
+
+    // Null-sink safety across non-UART 0x05, 0xFF, 0x3F, and all MIDI events
+    mpu.port_out8(Mpu401Device::kStatusPort, 0x05u);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kDataPort), Mpu401Device::kAckByte);
+    mpu.port_out8(Mpu401Device::kStatusPort, 0xFFu);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kDataPort), Mpu401Device::kAckByte);
+    mpu.port_out8(Mpu401Device::kStatusPort, 0x3Fu);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kDataPort), Mpu401Device::kAckByte);
+    for (std::uint8_t b : std::initializer_list<std::uint8_t>{
+             0x90u, 60u, 100u, 0x90u, 60u, 0u, 0x80u, 60u, 0u, 0xA0u, 60u, 10u,
+             0xB0u, 123u, 0u, 0xC0u, 1u, 0xD0u, 2u, 0xE0u, 0u, 64u,
+             0xF0u, 0x7Eu, 0x7Fu, 0x09u, 0x01u, 0xF7u, 0xFFu}) {
+      mpu.port_out8(Mpu401Device::kDataPort, b);
+    }
+    mpu.port_out8(Mpu401Device::kStatusPort, 0x05u);
+    for (std::uint8_t b : std::initializer_list<std::uint8_t>{0xB0u, 123u, 0u}) {
+      mpu.port_out8(Mpu401Device::kDataPort, b);
+    }
+    EXT_EQ(mpu.note_on_count(), 1u);
+    EXT_EQ(mpu.pitch_bend_count(), 1u);
+    EXT_EQ(mpu.sysex_reset_count(), 1u);
+
+    mpu.set_sink(&sink);
+    EXT_TRUE(mpu.sink() == &sink);
+    mpu.reset(false);  // reset state/counters without emitting gm_reset to sink
+    EXT_EQ(sink.gm_resets, 0);
+    EXT_EQ(mpu.event_count(), 0u);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kStatusPort), Mpu401Device::kStatusEmpty);
+    EXT_EQ(mpu.port_in8(0x0332u), 0xFFu);
+
+    // Non-UART commands push 0xFE ACK up to FIFO capacity (16 bytes)
+    for (int i = 0; i < 20; ++i) {
+      mpu.port_out8(Mpu401Device::kStatusPort, 0xD0u);
+    }
+    EXT_EQ(mpu.port_in8(Mpu401Device::kStatusPort),
+           Mpu401Device::kStatusDataReady);
+    for (int i = 0; i < 16; ++i) {
+      EXT_EQ(mpu.port_in8(Mpu401Device::kDataPort), Mpu401Device::kAckByte);
+    }
+    EXT_EQ(mpu.port_in8(Mpu401Device::kStatusPort), Mpu401Device::kStatusEmpty);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kDataPort), Mpu401Device::kAckByte);
+
+    // Hardware reset (0xFF) + Enter UART (0x3F)
+    mpu.port_out8(Mpu401Device::kStatusPort, 0xFFu);
+    EXT_TRUE(!mpu.uart_mode());
+    EXT_EQ(sink.gm_resets, 1);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kDataPort), Mpu401Device::kAckByte);
+
+    mpu.port_out8(Mpu401Device::kStatusPort, 0x3Fu);
+    EXT_TRUE(mpu.uart_mode());
+    EXT_EQ(mpu.port_in8(Mpu401Device::kDataPort), Mpu401Device::kAckByte);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kStatusPort), Mpu401Device::kStatusEmpty);
+    // Arbitrary status command while in UART mode does not push ACK
+    mpu.port_out8(Mpu401Device::kStatusPort, 0xD0u);
+    EXT_EQ(mpu.port_in8(Mpu401Device::kStatusPort), Mpu401Device::kStatusEmpty);
+
+    auto send_bytes = [&](std::initializer_list<std::uint8_t> bytes) {
+      for (std::uint8_t b : bytes) {
+        mpu.port_out8(Mpu401Device::kDataPort, b);
+      }
+    };
+
+    // Orphan data byte before any status is ignored
+    send_bytes({0x3Cu, 0x64u});
+    EXT_EQ(sink.events.size(), 0u);
+
+    // Running status Note On + real-time 0xF8 interleaved + vel=0 -> Note Off
+    send_bytes({0x92u, 0x3Cu, 0xF8u, 0x64u, 0x3Cu, 0x00u});
+    // Explicit Note Off, Poly Pressure, CC, Program Change (running), Ch Pressure, Pitch Bend
+    send_bytes({0x82u, 0x40u, 0x20u,
+                0xA3u, 0x3Cu, 0x55u,
+                0xB4u, 0x07u, 0x7Fu,
+                0xC5u, 0x18u, 0x19u,
+                0xD6u, 0x42u,
+                0xE1u, 0x12u, 0x55u});
+    EXT_EQ(sink.events.size(), 9u);
+    EXT_EQ(sink.events[0].kind, 'N');
+    EXT_EQ(sink.events[0].ch, 2u);
+    EXT_EQ(sink.events[0].a, 0x3Cu);
+    EXT_EQ(sink.events[0].b, 0x64u);
+    EXT_EQ(sink.events[1].kind, 'n');  // vel=0 Note On -> Note Off
+    EXT_EQ(sink.events[2].kind, 'n');
+    EXT_EQ(sink.events[3].kind, 'A');
+    EXT_EQ(sink.events[4].kind, 'B');
+    EXT_EQ(sink.events[5].kind, 'C');
+    EXT_EQ(sink.events[6].kind, 'C');
+    EXT_EQ(sink.events[6].a, 0x19u);
+    EXT_EQ(sink.events[7].kind, 'D');
+    EXT_EQ(sink.events[8].kind, 'E');
+    EXT_EQ(sink.events[8].u14, static_cast<std::uint16_t>(0x12u | (0x55u << 7)));
+    EXT_EQ(mpu.note_on_count(), 1u);
+    EXT_EQ(mpu.pitch_bend_count(), 1u);
+
+    // Truncated 2-byte Pitch Bend (only 1 data byte) followed by Note On recovers cleanly!
+    sink.events.clear();
+    send_bytes({0xE0u, 0x00u, 0x90u, 0x45u, 0x50u});
+    EXT_EQ(sink.events.size(), 1u);
+    EXT_EQ(sink.events[0].kind, 'N');
+    EXT_EQ(sink.events[0].a, 0x45u);
+
+    // System Common (0xF1 1B, 0xF2 2B, 0xF3 1B, 0xF6 0B, stray 0xF7) clears running status
+    sink.events.clear();
+    send_bytes({0xF1u, 0x01u, 0x3Cu, 0x64u,
+                0xF2u, 0x01u, 0x02u, 0x3Cu,
+                0xF3u, 0x05u,
+                0xF6u, 0x40u,
+                0xF7u, 0x40u});
+    EXT_EQ(sink.events.size(), 0u);
+
+    // SysEx resets: GM1 On, GM Off, GM2 On, Roland GS, SoftStar VLQ GS, Yamaha XG
+    const int base_resets = sink.gm_resets;
+    send_bytes({0xF0u, 0x7Eu, 0x7Fu, 0x09u, 0x01u, 0xF7u});
+    send_bytes({0xF0u, 0x7Eu, 0x7Fu, 0x09u, 0x02u, 0xF7u});
+    send_bytes({0xF0u, 0x7Eu, 0x7Fu, 0x09u, 0x03u, 0xF7u});
+    send_bytes({0xF0u, 0x41u, 0x10u, 0x42u, 0x12u, 0x40u, 0x00u, 0x7Fu, 0x00u, 0x41u, 0xF7u});
+    send_bytes({0xF0u, 0x0Au, 0x41u, 0x10u, 0x42u, 0x12u, 0x40u, 0x00u, 0x7Fu, 0x00u, 0x41u, 0xF7u});
+    send_bytes({0xF0u, 0x43u, 0x10u, 0x4Cu, 0x00u, 0x00u, 0x7Eu, 0x00u, 0xF7u});
+    // Non-reset, empty, and 1-byte SysEx ignored
+    send_bytes({0xF0u, 0x41u, 0x10u, 0x42u, 0x12u, 0x40u, 0x00u, 0x04u, 0x7Fu, 0x3Du, 0xF7u});
+    send_bytes({0xF0u, 0xF7u});
+    send_bytes({0xF0u, 0x01u, 0xF7u});
+    EXT_EQ(sink.gm_resets - base_resets, 6);
+    EXT_EQ(mpu.sysex_reset_count(), 6u);
+
+    // Oversized SysEx (> 64 bytes) drains safely without overflow
+    mpu.port_out8(Mpu401Device::kDataPort, 0xF0u);
+    for (int i = 0; i < 80; ++i) {
+      mpu.port_out8(Mpu401Device::kDataPort, 0x41u);
+    }
+    mpu.port_out8(Mpu401Device::kDataPort, 0xF7u);
+    EXT_EQ(mpu.sysex_reset_count(), 6u);
+
+    // Prematurely terminated SysEx (interrupted by 0x91 without F7) dispatches Note On
+    sink.events.clear();
+    send_bytes({0xF0u, 0x7Eu, 0x7Fu, 0x91u, 0x48u, 0x60u});
+    EXT_EQ(sink.events.size(), 1u);
+    EXT_EQ(sink.events[0].kind, 'N');
+    EXT_EQ(sink.events[0].ch, 1u);
+
+    // Wire-level 0xFF System Reset on data port
+    const int before_wire_ff = sink.gm_resets;
+    mpu.port_out8(Mpu401Device::kDataPort, 0xFFu);
+    EXT_EQ(sink.gm_resets, before_wire_ff + 1);
+
+    // SoftStar MPU401.DRV 0x05 track-stop loop across all 16 channels:
+    // CC 64=0 must precede CC 123=0 on EVERY channel even when 0xB0|ch, 64, 0
+    // is mistakenly written to port 0x0331!
+    sink.events.clear();
+    mpu.port_out8(Mpu401Device::kStatusPort, 0x05u);
+    for (std::uint8_t ch = 0u; ch < 16u; ++ch) {
+      mpu.port_out8(Mpu401Device::kDataPort, static_cast<std::uint8_t>(0xB0u | ch));
+      mpu.port_out8(Mpu401Device::kDataPort, 123u);
+      mpu.port_out8(Mpu401Device::kDataPort, 0u);
+      mpu.port_out8(Mpu401Device::kStatusPort, static_cast<std::uint8_t>(0xB0u | ch));
+      mpu.port_out8(Mpu401Device::kStatusPort, 64u);
+      mpu.port_out8(Mpu401Device::kStatusPort, 0u);
+    }
+    EXT_EQ(sink.events.size(), 32u);
+    for (std::size_t ch = 0u; ch < 16u; ++ch) {
+      EXT_EQ(sink.events[ch * 2u + 0u].ch, ch);
+      EXT_EQ(sink.events[ch * 2u + 0u].a, 64u);
+      EXT_EQ(sink.events[ch * 2u + 1u].ch, ch);
+      EXT_EQ(sink.events[ch * 2u + 1u].a, 123u);
+    }
+
+    // Auto-clear after ch==15: a subsequent CC 64=127 + CC 123=0 before any Note On
+    // must NOT inject a spurious CC 64=0!
+    sink.events.clear();
+    send_bytes({0xB0u, 64u, 127u, 0xB0u, 123u, 0u});
+    EXT_EQ(sink.events.size(), 2u);
+    EXT_EQ(sink.events[0].a, 64u);
+    EXT_EQ(sink.events[0].b, 127u);
+    EXT_EQ(sink.events[1].a, 123u);
+
+    // Explicit CC 64 on data port also clears stop_prelude_active_
+    sink.events.clear();
+    mpu.port_out8(Mpu401Device::kStatusPort, 0x05u);
+    send_bytes({0xB2u, 64u, 127u, 0xB2u, 123u, 0u});
+    EXT_EQ(sink.events.size(), 2u);
+    EXT_EQ(sink.events[0].a, 64u);
+    EXT_EQ(sink.events[1].a, 123u);
+
+    // Note On also clears stop_prelude_active_
+    sink.events.clear();
+    mpu.port_out8(Mpu401Device::kStatusPort, 0x05u);
+    send_bytes({0x90u, 60u, 100u, 0xB0u, 123u, 0u});
+    EXT_EQ(sink.events.size(), 2u);
+    EXT_EQ(sink.events[0].kind, 'N');
+    EXT_EQ(sink.events[1].a, 123u);
+
+    mpu.reset(true);
+    EXT_EQ(mpu.event_count(), 0u);
+  }
+
+  // 2. StereoRoomReverb, TsfMidiSynth, Malformed SF2 / UBSan corpus, & Discovery
+  {
+    MusicMode mm = MusicMode::Opl;
+    EXT_TRUE(parse_music_mode("midi", mm) && mm == MusicMode::Midi);
+    EXT_TRUE(parse_music_mode("GM", mm) && mm == MusicMode::Midi);
+    EXT_TRUE(parse_music_mode("mpu401", mm) && mm == MusicMode::Midi);
+    EXT_TRUE(parse_music_mode("opl", mm) && mm == MusicMode::Opl);
+    EXT_TRUE(parse_music_mode("OPL2", mm) && mm == MusicMode::Opl);
+    EXT_TRUE(parse_music_mode("fm", mm) && mm == MusicMode::Opl);
+    EXT_TRUE(parse_music_mode("rix", mm) && mm == MusicMode::Opl);
+    EXT_TRUE(!parse_music_mode("invalid", mm));
+    EXT_EQ(std::string_view(music_mode_name(MusicMode::Midi)), "midi");
+    EXT_EQ(std::string_view(music_mode_name(MusicMode::Opl)), "opl");
+#ifndef _WIN32
+    EXT_TRUE(try_create_winmm_midi_synth() == nullptr);
+#endif
+
+    // StereoRoomReverb multi-rate scaling, NaN/Inf immunity, & dry slew auto-reset
+    StereoRoomReverb rev48(48000);
+    EXT_EQ(rev48.sample_rate(), 48000);
+    rev48.set_sample_rate(96000);
+    EXT_EQ(rev48.sample_rate(), 96000);
+    rev48.set_sample_rate(192000);  // clamps safely to 96000
+    EXT_EQ(rev48.sample_rate(), 96000);
+    rev48.set_sample_rate(1000);    // clamps safely to 8000
+    EXT_EQ(rev48.sample_rate(), 8000);
+
+    StereoRoomReverb rev;
+    rev.process_inplace(nullptr, 16u);
+    std::vector<float> stereo(4096u, 0.0f);
+    rev.process_inplace(stereo.data(), 0u);
+    // Dry bypass when send == 0 and tail == 0 (including NaN/Inf sanitization!)
+    rev.set_send_level(0u);
+    rev.reset();
+    EXT_TRUE(rev.target_wet() == 0.0f);
+    stereo[0] = std::numeric_limits<float>::quiet_NaN();
+    stereo[1] = std::numeric_limits<float>::infinity();
+    stereo[2] = -std::numeric_limits<float>::infinity();
+    stereo[3] = 0.5f;
+    rev.process_inplace(stereo.data(), 64u);
+    EXT_TRUE(stereo[0] == 0.0f && stereo[1] == 0.0f && stereo[2] == 0.0f);
+    EXT_TRUE(stereo[3] == 0.5f && rev.tail_energy() == 0.0f);
+
+    // Active wet reverb tail across > 1500 frames + NaN/Inf input immunity
+    rev.set_send_level(127u);
+    std::fill(stereo.begin(), stereo.end(), 0.0f);
+    stereo[0] = std::numeric_limits<float>::quiet_NaN();
+    stereo[1] = -std::numeric_limits<float>::infinity();
+    for (std::size_t i = 1; i < 200; ++i) {
+      stereo[i * 2u] = 0.75f;
+      stereo[i * 2u + 1u] = 0.75f;
+    }
+    rev.process_inplace(stereo.data(), 2048u);
+    EXT_TRUE(std::isfinite(rev.tail_energy()) && rev.tail_energy() > 0.0f);
+    bool wet_tail_nonzero = false;
+    for (std::size_t i = 0u; i < 2048u; ++i) {
+      EXT_TRUE(std::isfinite(stereo[i * 2u]) &&
+               std::isfinite(stereo[i * 2u + 1u]));
+      if (i >= 1400u && (std::fabs(stereo[i * 2u]) > 1e-5f ||
+                         std::fabs(stereo[i * 2u + 1u]) > 1e-5f)) {
+        wet_tail_nonzero = true;
+      }
+    }
+    EXT_TRUE(wet_tail_nonzero);
+
+    // Slewing send_level to 0 automatically resets comb/allpass state once cur_wet_ <= 1e-6f
+    rev.set_send_level(0u);
+    std::fill(stereo.begin(), stereo.end(), 0.0f);
+    for (int blk = 0; blk < 6; ++blk) {
+      rev.process_inplace(stereo.data(), 2048u);
+    }
+    EXT_TRUE(rev.tail_energy() == 0.0f);
+
+    // Malformed .sf2 & UBSan corpus
+    std::string err;
+    EXT_TRUE(TsfMidiSynth::create_from_memory({}, 44100, &err) == nullptr);
+    EXT_TRUE(!err.empty());
+    const std::vector<std::uint8_t> bad_sf2 = {'N', 'O', 'T', '_', 'S', 'F', '2'};
+    err.clear();
+    EXT_TRUE(TsfMidiSynth::create_from_memory(bad_sf2, 44100, &err) == nullptr);
+    EXT_TRUE(!err.empty());
+
+    // RIFF size < 4, RIFF size > 512 MB, and LIST size < 4
+    const std::array<std::uint8_t, 16> riff_tiny = {
+        'R', 'I', 'F', 'F', 2u, 0u, 0u, 0u, 's', 'f', 'b', 'k'};
+    EXT_TRUE(TsfMidiSynth::create_from_memory(riff_tiny, 44100) == nullptr);
+    const std::array<std::uint8_t, 24> riff_huge = {
+        'R', 'I', 'F', 'F', 0x00u, 0x00u, 0x00u, 0x30u, 's', 'f', 'b', 'k'};
+    EXT_TRUE(TsfMidiSynth::create_from_memory(riff_huge, 44100) == nullptr);
+    const std::array<std::uint8_t, 20> list_tiny = {
+        'R', 'I', 'F', 'F', 12u, 0u, 0u, 0u, 's', 'f',
+        'b', 'k', 'L', 'I', 'S', 'T', 2u, 0u, 0u, 0u};
+    EXT_TRUE(TsfMidiSynth::create_from_memory(list_tiny, 44100) == nullptr);
+
+    const auto empty_presets_sf2 = build_minimal_test_sf2(false);
+    EXT_TRUE(TsfMidiSynth::create_from_memory(empty_presets_sf2, 44100) ==
+             nullptr);
+
+    const auto valid_sf2 = build_minimal_test_sf2(true);
+    for (std::size_t trunc_len : {std::size_t{8}, std::size_t{24},
+                                  std::size_t{64}, valid_sf2.size() / 2u,
+                                  valid_sf2.size() - 5u}) {
+      EXT_TRUE(TsfMidiSynth::create_from_memory(
+                   std::span<const std::uint8_t>(valid_sf2.data(), trunc_len),
+                   44100) == nullptr);
+    }
+
+    // Hydra structural bounds, SF3 (0x10 / OggS), and ROM sample rejection vs safe clamping
+    {
+      auto expect_reject = [](const Sf2BuildOpts& o) {
+        const auto bytes = build_custom_test_sf2(o);
+        EXT_TRUE(TsfMidiSynth::create_from_memory(bytes, 44100) == nullptr);
+      };
+      {
+        Sf2BuildOpts o;
+        o.presets = {{"Sine", 0u, 0u, 0u}};
+        o.omit_eop = true;  // phdrNum == 1 < 2 -> rejected!
+        expect_reject(o);
+      }
+      { Sf2BuildOpts o; o.omit_eoi = true; expect_reject(o); }
+      { Sf2BuildOpts o; o.omit_eos = true; expect_reject(o); }
+      { Sf2BuildOpts o; o.oob_pbag_gen = true; expect_reject(o); }
+      { Sf2BuildOpts o; o.non_monotonic_pbag = true; expect_reject(o); }
+      { Sf2BuildOpts o; o.shdr_sample_type = 0x0011u; expect_reject(o); }
+      { Sf2BuildOpts o; o.oggs_magic_in_smpl = true; expect_reject(o); }
+      { Sf2BuildOpts o; o.shdr_sample_type = 0x8001u; expect_reject(o); }
+
+      // Sentinel GenInstrument/GenSampleID and inverted/past-EOF shdr bounds are
+      // safely skipped/clamped without OOB reads during load or voice synthesis!
+      auto expect_safe_clamp = [](const Sf2BuildOpts& o) {
+        const auto bytes = build_custom_test_sf2(o);
+        auto s = TsfMidiSynth::create_from_memory(bytes, 44100);
+        EXT_TRUE(s != nullptr);
+        s->note_on(0u, 60u, 127u);
+        std::array<float, 128> buf{};
+        s->render_stereo_f32(buf.data(), 64u);
+        for (float v : buf) EXT_TRUE(std::isfinite(v));
+      };
+      { Sf2BuildOpts o; o.presets = {{"BadInst", 0u, 0u, 1u}}; expect_safe_clamp(o); }
+      { Sf2BuildOpts o; o.inst_gens = {{53u, 1u}}; expect_safe_clamp(o); }
+      { Sf2BuildOpts o; o.shdr_start = 50u; o.shdr_end = 40u; expect_safe_clamp(o); }
+      { Sf2BuildOpts o; o.shdr_start = 0u; o.shdr_end = 200u; expect_safe_clamp(o); }
+    }
+
+    ExtTempDir td("pal_midi_cov");
+    err.clear();
+    EXT_TRUE(TsfMidiSynth::create_from_file(td.path / "missing.sf2", 44100,
+                                            &err) == nullptr);
+    EXT_TRUE(!err.empty());
+    ext_write_bytes(td.path / "empty.sf2", {});
+    err.clear();
+    EXT_TRUE(TsfMidiSynth::create_from_file(td.path / "empty.sf2", 44100,
+                                            &err) == nullptr);
+    EXT_TRUE(!err.empty());
+    // Truncated SF2 on disk exercises streaming read/skip bounds checks
+    ext_write_bytes(td.path / "trunc_half.sf2",
+                    std::vector<std::uint8_t>(valid_sf2.begin(),
+                                              valid_sf2.begin() + valid_sf2.size() / 2u));
+    EXT_TRUE(TsfMidiSynth::create_from_file(td.path / "trunc_half.sf2", 44100,
+                                            &err) == nullptr);
+
+    // Odd-sized INFO INAM chunk (RIFF 1-byte pad alignment) loads cleanly via memory & file!
+    {
+      Sf2BuildOpts odd_opts;
+      odd_opts.odd_inam_pad = true;
+      const auto odd_sf2 = build_custom_test_sf2(odd_opts);
+      EXT_TRUE(TsfMidiSynth::create_from_memory(odd_sf2, 44100) != nullptr);
+      const auto odd_file = td.path / "odd_inam.sf2";
+      ext_write_bytes(odd_file, odd_sf2);
+      EXT_TRUE(TsfMidiSynth::create_from_file(odd_file, 44100) != nullptr);
+    }
+
+    // UBSan extreme envelope/pitch/1-sample-loop & unlooped EOF guard stress
+    {
+      Sf2BuildOpts ext_opts;
+      ext_opts.inst_gens = {
+          {8u, 8500u},   // InitialFilterFc
+          {35u, 32767u}, // AttackVolEnv (+32767 timecents)
+          {36u, 32767u}, // HoldVolEnv
+          {39u, 32767u}, // KeynumToVolEnvHold
+          {40u, 32767u}, // KeynumToVolEnvDecay
+          {58u, 255u},   // OverridingRootKey
+          {54u, 1u},     // SampleModes = 1 (loop)
+          {53u, 0u},     // SampleID = 0
+      };
+      ext_opts.shdr_orig_pitch = 255u;
+      ext_opts.shdr_start = 0u;
+      ext_opts.shdr_end = 10u;
+      ext_opts.shdr_loop_s = 1u;
+      ext_opts.shdr_loop_e = 2u;  // loopLen == 1!
+      const auto ext_sf2 = build_custom_test_sf2(ext_opts);
+      auto ext_synth = TsfMidiSynth::create_from_memory(ext_sf2, 44100);
+      EXT_TRUE(ext_synth != nullptr);
+      // Set RPN 0 pitch-bend sensitivity = 96 semitones + max pitch bend
+      ext_synth->control_change(0u, 101u, 0u);
+      ext_synth->control_change(0u, 100u, 0u);
+      ext_synth->control_change(0u, 6u, 96u);
+      ext_synth->control_change(0u, 38u, 0u);
+      ext_synth->pitch_bend(0u, 16383u);
+      ext_synth->note_on(0u, 127u, 127u);
+      std::vector<float> ext_pcm(512u * 2u, 0.0f);
+      ext_synth->render_stereo_f32(ext_pcm.data(), 512u);
+      ext_synth->note_off(0u, 127u, 0u);
+      ext_synth->render_stereo_f32(ext_pcm.data(), 512u);
+      for (float v : ext_pcm) {
+        EXT_TRUE(std::isfinite(v));
+      }
+
+      // Unlooped sample reaching exact fontSampleCount (146) exercises guard sample
+      Sf2BuildOpts eof_opts;
+      eof_opts.inst_gens = {{54u, 0u}, {53u, 0u}};
+      eof_opts.shdr_start = 0u;
+      eof_opts.shdr_end = 146u;
+      eof_opts.shdr_loop_s = 0u;
+      eof_opts.shdr_loop_e = 0u;
+      auto eof_synth = TsfMidiSynth::create_from_memory(
+          build_custom_test_sf2(eof_opts), 44100);
+      EXT_TRUE(eof_synth != nullptr);
+      eof_synth->note_on(0u, 72u, 127u);
+      eof_synth->render_stereo_f32(ext_pcm.data(), 512u);
+      for (float v : ext_pcm) {
+        EXT_TRUE(std::isfinite(v));
+      }
+
+      // 8 kHz high-rate triangle LFO (`freqModLFO=4500` / `freqVibLFO=4500` +
+      // `modLfoToVolume=960`) regression test: `|delta| * 64 == 3.52 > 2.0`
+      // must stay strictly bounded in `[-1, 1]` across 64 blocks without `±Inf`/`NaN`,
+      // plus 192 kHz -> 96 kHz sample-rate clamp + `all_sound_off()` drain!
+      Sf2BuildOpts lfo_opts;
+      lfo_opts.inst_gens = {
+          {5u, 1200u},   // ModLfoToPitch
+          {6u, 1200u},   // VibLfoToPitch
+          {10u, 2400u},  // ModLfoToFilterFc
+          {13u, 960u},   // ModLfoToVolume (+96 dB max swing)
+          {22u, 4500u},  // FreqModLFO (max 4500 cents = 110 Hz)
+          {24u, 4500u},  // FreqVibLFO (max 4500 cents = 110 Hz)
+          {54u, 1u},     // SampleModes = 1 (loop)
+          {53u, 0u},     // SampleID = 0
+      };
+      const auto lfo_sf2 = build_custom_test_sf2(lfo_opts);
+      auto lfo_synth8k = TsfMidiSynth::create_from_memory(lfo_sf2, 8000);
+      EXT_TRUE(lfo_synth8k != nullptr);
+      lfo_synth8k->control_change(0u, 91u, 0u);
+      lfo_synth8k->note_on(0u, 60u, 127u);
+      std::vector<float> lfo_pcm(4096u * 2u, 0.0f);
+      lfo_synth8k->render_stereo_f32(lfo_pcm.data(), 4096u);
+      float lfo_peak = 0.0f;
+      for (float v : lfo_pcm) {
+        EXT_TRUE(std::isfinite(v));
+        EXT_TRUE(std::fabs(v) <= 100000.0f);
+        lfo_peak = std::max(lfo_peak, std::fabs(v));
+      }
+      EXT_TRUE(lfo_peak > 0.01f);
+
+      auto lfo_synth_hi = TsfMidiSynth::create_from_memory(lfo_sf2, 192000);
+      EXT_TRUE(lfo_synth_hi != nullptr);
+      lfo_synth_hi->note_on(0u, 60u, 127u);
+      lfo_synth_hi->render_stereo_f32(lfo_pcm.data(), 256u);
+      lfo_synth_hi->all_sound_off();
+      std::fill(lfo_pcm.begin(), lfo_pcm.begin() + 256u, 0.0f);
+      lfo_synth_hi->render_stereo_f32(lfo_pcm.data(), 128u);
+      for (std::size_t i = 0; i < 256u; ++i) {
+        EXT_EQ(lfo_pcm[i], 0.0f);
+      }
+    }
+
+    // Drum vs Melodic preset isolation & GS Bank Select (`CC 0` + `CC 32=0`)
+    {
+      // Melodic-only SF2: Ch 9 percussion must mute cleanly rather than cross-triggering Bank 0!
+      Sf2BuildOpts mel_only;
+      mel_only.presets = {{"Mel", 0u, 0u, 0u}};
+      auto mel_synth = TsfMidiSynth::create_from_memory(
+          build_custom_test_sf2(mel_only), 44100);
+      EXT_TRUE(mel_synth != nullptr);
+      mel_synth->program_change(9u, 16u);
+      mel_synth->note_on(9u, 36u, 127u);
+      std::vector<float> iso_pcm(256u * 2u, 0.0f);
+      mel_synth->render_stereo_f32(iso_pcm.data(), 256u);
+      float drm_peak = 0.0f;
+      for (float v : iso_pcm) drm_peak = std::max(drm_peak, std::fabs(v));
+      EXT_TRUE(drm_peak == 0.0f);
+      mel_synth->note_on(0u, 60u, 120u);
+      mel_synth->render_stereo_f32(iso_pcm.data(), 256u);
+      float mel_peak = 0.0f;
+      for (float v : iso_pcm) mel_peak = std::max(mel_peak, std::fabs(v));
+      EXT_TRUE(mel_peak > 0.01f);
+
+      // Drum-only SF2: Ch 0 melodic must mute cleanly rather than cross-triggering Bank 128!
+      Sf2BuildOpts drm_only;
+      drm_only.presets = {{"Drm", 0u, 128u, 0u}};
+      auto drm_synth = TsfMidiSynth::create_from_memory(
+          build_custom_test_sf2(drm_only), 44100);
+      EXT_TRUE(drm_synth != nullptr);
+      drm_synth->program_change(0u, 0u);
+      drm_synth->note_on(0u, 60u, 127u);
+      std::fill(iso_pcm.begin(), iso_pcm.end(), 0.0f);
+      drm_synth->render_stereo_f32(iso_pcm.data(), 256u);
+      mel_peak = 0.0f;
+      for (float v : iso_pcm) mel_peak = std::max(mel_peak, std::fabs(v));
+      EXT_TRUE(mel_peak == 0.0f);
+      drm_synth->note_on(9u, 36u, 120u);
+      drm_synth->render_stereo_f32(iso_pcm.data(), 256u);
+      drm_peak = 0.0f;
+      for (float v : iso_pcm) drm_peak = std::max(drm_peak, std::fabs(v));
+      EXT_TRUE(drm_peak > 0.01f);
+
+      // Multi-bank SF2: GS Bank Select (`CC 0` MSB + `CC 32 = 0`) & RP-015 `CC 121`
+      Sf2BuildOpts mb_opts;
+      mb_opts.presets = {
+          {"GM0", 0u, 0u, 0u},
+          {"Var1", 0u, 1u, 0u},
+          {"Var8", 0u, 8u, 0u},
+          {"Drum", 0u, 128u, 0u},
+      };
+      mb_opts.inst_gens = {
+          {38u, static_cast<std::uint16_t>(static_cast<std::int16_t>(-7200))},
+          {54u, 1u},
+          {53u, 0u},
+      };
+      auto mb_synth = TsfMidiSynth::create_from_memory(
+          build_custom_test_sf2(mb_opts), 44100);
+      EXT_TRUE(mb_synth != nullptr);
+      mb_synth->control_change(0u, 0u, 8u);
+      mb_synth->control_change(0u, 32u, 0u);
+      mb_synth->program_change(0u, 0u);
+      EXT_EQ(mb_synth->channel_preset_bank(0u), 8);
+
+      // CC 0 = 1 + CC 32 = 0 selects Bank 1 (never collides with drum Bank 128!)
+      mb_synth->control_change(0u, 0u, 1u);
+      mb_synth->control_change(0u, 32u, 0u);
+      mb_synth->program_change(0u, 0u);
+      EXT_EQ(mb_synth->channel_preset_bank(0u), 1);
+
+      // MMA RP-015 CC 121 (Reset All Controllers):
+      // Preserves Bank (8), Program, CC 7 (Volume=90), CC 10 (hard-left Pan=0),
+      // CC 91 (Reverb=0), and RPN 0 (12 semitones), while resetting CC 11 -> 127,
+      // CC 64 -> 0 (releasing sustained voice), and pitch bend -> 8192!
+      mb_synth->control_change(0u, 0u, 8u);
+      mb_synth->control_change(0u, 32u, 0u);
+      mb_synth->program_change(0u, 0u);
+      mb_synth->control_change(0u, 7u, 90u);
+      mb_synth->control_change(0u, 10u, 0u);   // hard left pan
+      mb_synth->control_change(0u, 91u, 0u);   // dry reverb
+      mb_synth->control_change(0u, 11u, 15u);  // low expression (will reset -> 127)
+      mb_synth->control_change(0u, 64u, 127u); // sustain down (will reset -> 0)
+      mb_synth->control_change(0u, 101u, 0u);
+      mb_synth->control_change(0u, 100u, 0u);
+      mb_synth->control_change(0u, 6u, 12u);   // RPN 0 = 12 semitones
+      mb_synth->control_change(0u, 38u, 0u);
+      mb_synth->pitch_bend(0u, 16383u);
+      mb_synth->note_on(0u, 60u, 100u);
+      mb_synth->note_off(0u, 60u, 0u);         // held by sustain
+
+      mb_synth->control_change(0u, 121u, 0u);
+      EXT_EQ(mb_synth->channel_preset_bank(0u), 8);
+      EXT_EQ(mb_synth->channel_reverb_send(0u), 0u);
+
+      // Because CC 64 was reset to 0, the sustained note releases to silence
+      std::vector<float> rp_pcm(6144u * 2u, 0.0f);
+      mb_synth->render_stereo_f32(rp_pcm.data(), 6144u);
+      std::fill(rp_pcm.begin(), rp_pcm.begin() + 256u * 2u, 0.0f);
+      mb_synth->render_stereo_f32(rp_pcm.data(), 256u);
+      float after_rel_peak = 0.0f;
+      for (std::size_t i = 0; i < 256u * 2u; ++i) {
+        after_rel_peak = std::max(after_rel_peak, std::fabs(rp_pcm[i]));
+      }
+      EXT_EQ(after_rel_peak, 0.0f);
+
+      // Fresh note confirms hard-left pan (CC 10=0) & volume (CC 7=90) preserved,
+      // expression reset to 127, and pitch bend reset to center (8192) while RPN 0=12 kept!
+      mb_synth->note_on(0u, 60u, 100u);
+      std::fill(rp_pcm.begin(), rp_pcm.begin() + 512u * 2u, 0.0f);
+      mb_synth->render_stereo_f32(rp_pcm.data(), 512u);
+      float peak_l = 0.0f;
+      float peak_r = 0.0f;
+      int zc_center = 0;
+      for (std::size_t i = 0; i < 512u; ++i) {
+        peak_l = std::max(peak_l, std::fabs(rp_pcm[i * 2u + 0u]));
+        peak_r = std::max(peak_r, std::fabs(rp_pcm[i * 2u + 1u]));
+        if (i > 0u && ((rp_pcm[(i - 1u) * 2u] <= 0.0f && rp_pcm[i * 2u] > 0.0f) ||
+                       (rp_pcm[(i - 1u) * 2u] >= 0.0f && rp_pcm[i * 2u] < 0.0f))) {
+          ++zc_center;
+        }
+      }
+      EXT_TRUE(peak_l > 0.02f && peak_r < 1e-5f);
+      // Shifting pitch_bend to 16383 now bends +12 semitones (doubles frequency / zero crossings!)
+      mb_synth->pitch_bend(0u, 16383u);
+      std::fill(rp_pcm.begin(), rp_pcm.begin() + 512u * 2u, 0.0f);
+      mb_synth->render_stereo_f32(rp_pcm.data(), 512u);
+      int zc_up12 = 0;
+      for (std::size_t i = 1u; i < 512u; ++i) {
+        if ((rp_pcm[(i - 1u) * 2u] <= 0.0f && rp_pcm[i * 2u] > 0.0f) ||
+            (rp_pcm[(i - 1u) * 2u] >= 0.0f && rp_pcm[i * 2u] < 0.0f)) {
+          ++zc_up12;
+        }
+      }
+      EXT_TRUE(zc_up12 >= zc_center + 6);
+    }
+
+    // Valid SoundFont load & full synthesis exercise
+    const auto sf2_file = td.path / "exe" / "soundfont.sf2";
+    ext_write_bytes(sf2_file, valid_sf2);
+    auto synth = TsfMidiSynth::create_from_file(sf2_file, 44100, &err);
+    EXT_TRUE(synth != nullptr);
+    EXT_EQ(synth->preset_count(), 2);
+    EXT_EQ(synth->backend_name(), "TinySoundFont");
+    EXT_TRUE(synth->renders_to_mixer());
+    EXT_EQ(synth->channel_preset_bank(0u), 0);
+    EXT_EQ(synth->channel_preset_bank(9u), 128);
+    EXT_EQ(synth->channel_preset_bank(99u), 0);
+    EXT_EQ(synth->channel_reverb_send(99u), 0u);
+
+    // Exercise update_reverb_target() count==0 fallback and pre-note reverb_configured_ path
+    synth->note_on(0u, 60u, 100u);
+    synth->control_change(0u, 120u, 0u);  // channel_active_[0]->false, count==0 -> default 40
+    synth->control_change(2u, 91u, 90u);  // reverb_configured_[2]=true while no channel active
+    synth->gm_reset();
+    // Unused silent channels with CC 91=0 must NOT dilute active Ch 0 reverb!
+    for (std::uint8_t ch = 1u; ch < 16u; ++ch) {
+      synth->control_change(ch, 91u, 0u);
+    }
+    synth->control_change(0u, 91u, 127u);
+    synth->note_on(0u, 60u, 120u);
+    std::vector<float> active_rev_pcm(1600u * 2u, 0.0f);
+    synth->render_stereo_f32(active_rev_pcm.data(), 200u);
+    synth->note_off(0u, 60u, 0u);
+    std::fill(active_rev_pcm.begin(), active_rev_pcm.end(), 0.0f);
+    synth->render_stereo_f32(active_rev_pcm.data(), 1600u);
+    float tail_after_off = 0.0f;
+    for (std::size_t i = 1200u * 2u; i < 1600u * 2u; ++i) {
+      tail_after_off = std::max(tail_after_off, std::fabs(active_rev_pcm[i]));
+    }
+    EXT_TRUE(tail_after_off > 1e-4f);
+    synth->control_change(0u, 123u, 0u);  // channel_active_[0]->false via CC 123
+    synth->gm_reset();
+
+    // Channel 9 Bank 128 lock across CC 0, CC 32, Program Change, and CC 121
+    synth->control_change(9u, 0u, 3u);
+    synth->control_change(9u, 32u, 4u);
+    synth->program_change(9u, 0u);
+    EXT_EQ(synth->channel_preset_bank(9u), 128);
+    synth->control_change(9u, 121u, 0u);
+    EXT_EQ(synth->channel_preset_bank(9u), 128);
+
+    // Out-of-bounds channel/key/CC guards + valid synthesis, sustain & reverb send
+    synth->note_on(16u, 60u, 100u);
+    synth->note_on(0u, 128u, 100u);
+    synth->note_on(0u, 60u, 0u);
+    synth->note_off(16u, 60u, 0u);
+    synth->note_off(0u, 128u, 0u);
+    synth->control_change(16u, 7u, 100u);
+    synth->control_change(0u, 128u, 100u);
+    synth->control_change(0u, 7u, 128u);
+    synth->program_change(16u, 0u);
+    synth->program_change(0u, 128u);
+    synth->pitch_bend(16u, 8192u);
+    synth->poly_pressure(0u, 60u, 40u);
+    synth->channel_pressure(0u, 50u);
+    synth->set_volume_percent(80);
+    synth->set_realtime_output_enabled(false);
+    synth->render_stereo_f32(nullptr, 64u);
+    synth->render_stereo_f32(active_rev_pcm.data(), 0u);
+
+    synth->program_change(0u, 0u);
+    synth->control_change(0u, 91u, 100u);
+    EXT_EQ(synth->channel_reverb_send(0u), 100u);
+    synth->control_change(0u, 64u, 127u);  // Sustain pedal down
+    synth->pitch_bend(0u, 12000u);
+    synth->note_on(0u, 60u, 120u);
+    synth->note_on(9u, 38u, 110u);  // Drum channel note simultaneously!
+
+    std::vector<float> pcm(512u * 2u, 0.0f);
+    synth->render_stereo_f32(pcm.data(), 512u);
+    float peak = 0.0f;
+    for (float v : pcm) {
+      peak = std::max(peak, std::fabs(v));
+    }
+    EXT_TRUE(peak > 0.01f);
+
+    // Note off while sustain is held keeps voice ringing until CC 64 = 0
+    synth->note_off(0u, 60u, 0u);
+    synth->note_off(9u, 38u, 0u);
+    std::fill(pcm.begin(), pcm.end(), 0.0f);
+    synth->render_stereo_f32(pcm.data(), 256u);
+    float held_peak = 0.0f;
+    for (float v : pcm) {
+      held_peak = std::max(held_peak, std::fabs(v));
+    }
+    EXT_TRUE(held_peak > 0.01f);
+
+    // Multi-chunk render (> 65536 frames loop)
+    {
+      std::vector<float> multi_chunk_pcm(70000u * 2u, 0.0f);
+      synth->render_stereo_f32(multi_chunk_pcm.data(), 70000u);
+      EXT_TRUE(std::isfinite(multi_chunk_pcm[69999u * 2u]));
+    }
+
+    // All Sound Off kills voices and clears reverb tail immediately
+    synth->all_sound_off();
+    std::fill(pcm.begin(), pcm.end(), 0.0f);
+    synth->render_stereo_f32(pcm.data(), 128u);
+    float silent_peak = 0.0f;
+    for (float v : pcm) {
+      silent_peak = std::max(silent_peak, std::fabs(v));
+    }
+    EXT_TRUE(silent_peak == 0.0f);
+
+    // Deterministic SoundFont path discovery (hermetic env guard)
+    struct ScopedEnv {
+      const char* key;
+      bool had = false;
+      std::string prev;
+      explicit ScopedEnv(const char* k) : key(k) {
+        if (const char* v = std::getenv(k)) {
+          had = true;
+          prev = v;
+        }
+      }
+      void set(const char* v) const {
+#ifdef _WIN32
+        _putenv_s(key, v ? v : "");
+#else
+        if (v != nullptr) setenv(key, v, 1);
+        else unsetenv(key);
+#endif
+      }
+      ~ScopedEnv() { set(had ? prev.c_str() : nullptr); }
+    };
+    ScopedEnv env_sf("PAL_SOUNDFONT");
+    ScopedEnv env_nosys("PAL_NO_SYSTEM_SOUNDFONTS");
+    ScopedEnv env_xdg("XDG_DATA_HOME");
+    ScopedEnv env_home("HOME");
+    env_sf.set(nullptr);
+    env_nosys.set("1");
+
+    // Explicit missing vs valid
+    const auto miss_res = resolve_soundfont_path(td.path / "nope.sf2", {}, {}, false);
+    EXT_TRUE(miss_res.path.empty() && !miss_res.error.empty());
+    const auto exp_res = resolve_soundfont_path(sf2_file, {}, {}, false);
+    EXT_TRUE(exp_res.error.empty() && exp_res.path == sf2_file &&
+             exp_res.candidates.size() == 1u);
+
+    // Bundle priority: soundfont.sf2 beats zzz.sf2; soundfonts/*.sf2 sorted
+    ext_write_bytes(td.path / "exe" / "zzz.sf2", valid_sf2);
+    const auto exe_res = resolve_soundfont_path({}, td.path / "exe", {}, false);
+    EXT_EQ(exe_res.path.filename().string(), "soundfont.sf2");
+
+    // Case-insensitive subdir ranking (soundfonts > SOUNDFONTS > SoundFonts > Soundfonts),
+    // preferred uppercase GM.SF2 ahead of AAA_CORRUPT.sf2, case tie-breaker (DUP.SF2 vs dup.sf2),
+    // non-.sf2 / 0-byte filtering, and exe_dir == game_dir candidate deduplication!
+    const auto case_root = td.path / "case_bundle";
+    ext_write_bytes(case_root / "SOUNDFONTS" / "AAA_CORRUPT.sf2", bad_sf2);
+    ext_write_bytes(case_root / "SOUNDFONTS" / "GM.SF2", valid_sf2);
+    ext_write_bytes(case_root / "soundfonts" / "dup.sf2", valid_sf2);
+    ext_write_bytes(case_root / "soundfonts" / "DUP.SF2", valid_sf2);
+    ext_write_bytes(case_root / "soundfonts" / "readme.txt", valid_sf2);
+    ext_write_bytes(case_root / "soundfonts" / "empty.sf2", {});
+    ext_write_bytes(case_root / "SoundFonts" / "extra1.sf2", valid_sf2);
+    ext_write_bytes(case_root / "Soundfonts" / "extra2.sf2", valid_sf2);
+    const auto case_res = resolve_soundfont_path({}, case_root, case_root, false);
+#ifndef _WIN32
+    // On case-sensitive POSIX: soundfonts/{DUP.SF2, dup.sf2}, SOUNDFONTS/{GM.SF2, AAA_CORRUPT.sf2},
+    // SoundFonts/extra1.sf2, Soundfonts/extra2.sf2 — deduplicated across exe_dir & game_dir!
+    EXT_EQ(case_res.candidates.size(), 6u);
+    EXT_EQ(case_res.candidates[0].filename().string(), "DUP.SF2");
+    EXT_EQ(case_res.candidates[1].filename().string(), "dup.sf2");
+    EXT_EQ(case_res.candidates[2].filename().string(), "GM.SF2");
+    EXT_EQ(case_res.candidates[3].filename().string(), "AAA_CORRUPT.sf2");
+#else
+    EXT_TRUE(!case_res.candidates.empty());
+#endif
+
+    // Uppercase SOUNDFONTS/GM.SF2 ranks ahead of SOUNDFONTS/AAA_CORRUPT.sf2 when alone
+    const auto upper_game = td.path / "upper_game";
+    ext_write_bytes(upper_game / "SOUNDFONTS" / "AAA_CORRUPT.sf2", bad_sf2);
+    ext_write_bytes(upper_game / "SOUNDFONTS" / "GM.SF2", valid_sf2);
+    const auto upper_res =
+        resolve_soundfont_path({}, td.path / "empty_exe", upper_game, false);
+    EXT_EQ(upper_res.path.filename().string(), "GM.SF2");
+    EXT_EQ(upper_res.candidates.size(), 2u);
+
+    // PAL_SOUNDFONT valid override vs invalid PAL_SOUNDFONT warning + fallback
+    const auto env_sf2 = td.path / "env_override.sf2";
+    ext_write_bytes(env_sf2, valid_sf2);
+    const std::string env_sf2_u8 = util::path_to_utf8(env_sf2);
+    env_sf.set(env_sf2_u8.c_str());
+    const auto env_res =
+        resolve_soundfont_path({}, td.path / "exe", upper_game, false);
+    EXT_EQ(env_res.path, env_sf2);
+    EXT_TRUE(env_res.warning.empty());
+
+    const std::string bad_env_u8 = util::path_to_utf8(td.path / "missing_env.sf2");
+    env_sf.set(bad_env_u8.c_str());
+    const auto warn_res =
+        resolve_soundfont_path({}, td.path / "empty_exe", upper_game, false);
+    EXT_TRUE(!warn_res.warning.empty());
+    EXT_EQ(warn_res.path.filename().string(), "GM.SF2");
+    env_sf.set(nullptr);
+
+#ifndef _WIN32
+    // Hermetic XDG_DATA_HOME / HOME user-data discovery (with PAL_NO_SYSTEM_SOUNDFONTS=1)
+    const auto fake_home = td.path / "home_dir";
+    const auto abs_xdg = td.path / "xdg_abs";
+    ext_write_bytes(fake_home / ".local" / "share" / "pal" / "soundfonts" /
+                        "default.sf2",
+                    valid_sf2);
+    ext_write_bytes(abs_xdg / "pal" / "soundfonts" / "gm.sf2", valid_sf2);
+    const std::string fake_home_u8 = util::path_to_utf8(fake_home);
+    const std::string abs_xdg_u8 = util::path_to_utf8(abs_xdg);
+    env_home.set(fake_home_u8.c_str());
+
+    // Relative XDG_DATA_HOME is ignored per XDG Base Dir spec -> falls back to HOME
+    env_xdg.set("relative/xdg_path");
+    const auto home_res = resolve_soundfont_path({}, td.path / "empty_exe",
+                                                 td.path / "empty_game", true);
+    EXT_EQ(home_res.path.filename().string(), "default.sf2");
+
+    // Absolute XDG_DATA_HOME takes precedence over HOME
+    env_xdg.set(abs_xdg_u8.c_str());
+    const auto xdg_res = resolve_soundfont_path({}, td.path / "empty_exe",
+                                                td.path / "empty_game", true);
+    EXT_EQ(xdg_res.path.filename().string(), "gm.sf2");
+
+    // Empty XDG_DATA_HOME + PAL_NO_SYSTEM_SOUNDFONTS=1 yields empty candidates
+    const std::string empty_xdg_u8 = util::path_to_utf8(td.path / "xdg_empty");
+    env_xdg.set(empty_xdg_u8.c_str());
+    const auto sys_none_res = resolve_soundfont_path(
+        {}, td.path / "empty_exe", td.path / "empty_game", true);
+    EXT_TRUE(sys_none_res.path.empty() && sys_none_res.candidates.empty());
+#endif
+
+    // None found when allow_system_paths == false
+    const auto none_res = resolve_soundfont_path({}, td.path / "empty_exe",
+                                                 td.path / "empty_game", false);
+    EXT_TRUE(none_res.path.empty() && none_res.error.empty());
+  }
+
+  // 3. MixedAudio (non-mixer, NaN/Inf, OPL+MIDI), Chained INT 08h, Boot & int 0xFA
+  {
+    const auto valid_sf2 = build_minimal_test_sf2(true);
+    auto shared_synth = std::shared_ptr<MidiEventSink>(
+        TsfMidiSynth::create_from_memory(valid_sf2, MixedAudio::kSampleRate));
+    EXT_TRUE(shared_synth != nullptr);
+
+    // 3.0a Non-mixer MidiEventSink (WinMM-style renders_to_mixer()==false) +
+    // silent fast path (!run_opl && !has_midi && !has_sfx) + sink replacement
+    {
+      MixedAudio nonmix_audio;
+      auto rec_nonmix = std::make_shared<RecordingMidiSink>();
+      nonmix_audio.attach_midi_synth(rec_nonmix);
+      EXT_TRUE(nonmix_audio.midi_active());
+      EXT_EQ(nonmix_audio.midi_backend_name(), "Rec");
+      nonmix_audio.set_music_volume(65);
+      EXT_EQ(rec_nonmix->last_vol, 65);
+      nonmix_audio.set_output_enabled(false);
+      EXT_TRUE(!rec_nonmix->last_realtime);
+      nonmix_audio.set_output_enabled(true);
+      EXT_TRUE(rec_nonmix->last_realtime);
+
+      nonmix_audio.advance_seconds(0.020);
+      EXT_EQ(nonmix_audio.peak_music_sample(), 0);
+      std::vector<std::int16_t> zero_pcm(1024u * 2u, 123);
+      const std::uint32_t pulled = nonmix_audio.pull_stereo_s16(zero_pcm.data(), 256u);
+      EXT_TRUE(pulled > 0u);
+      for (std::uint32_t i = 0; i < pulled * 2u; ++i) {
+        EXT_EQ(zero_pcm[i], 0);
+      }
+
+      // Replacing active sink calls all_sound_off() on the old sink
+      nonmix_audio.attach_midi_synth(shared_synth);
+      EXT_EQ(rec_nonmix->all_offs, 1);
+      nonmix_audio.attach_midi_synth(nullptr);
+      EXT_TRUE(!nonmix_audio.midi_active());
+    }
+
+    // 3.0b NanInfMidiSink clamping (±4.0f pre-mix music peak, ±32767 output S16 clamp)
+    {
+      MixedAudio nan_audio;
+      nan_audio.attach_midi_synth(std::make_shared<NanInfMidiSink>());
+      nan_audio.advance_seconds(0.010);
+      EXT_EQ(nan_audio.peak_music_sample(), 4 * 32767);
+      EXT_EQ(nan_audio.peak_abs_sample(), 32768);
+    }
+
+    MixedAudio audio;
+    EXT_TRUE(!audio.midi_active());
+    EXT_TRUE(!audio.handles_port(0x0330u));
+    EXT_TRUE(!audio.handles_port(0x0331u));
+    EXT_EQ(audio.port_in8(0x0331u), 0xFFu);
+
+    audio.attach_midi_synth(shared_synth);
+    EXT_TRUE(audio.midi_active());
+    EXT_EQ(audio.midi_backend_name(), "TinySoundFont");
+    EXT_TRUE(audio.handles_port(0x0330u));
+    EXT_TRUE(audio.handles_port(0x0331u));
+
+    // Enter UART mode and trigger a MIDI chord + Sound Blaster DMA PCM + OPL2 FM
+    std::vector<std::uint8_t> guest_ram(65536u, 0x80u);
+    for (std::size_t i = 0; i < 256u; ++i) {
+      guest_ram[0x1000u + i] = (i & 1u) ? 0xE0u : 0x20u;
+    }
+    audio.attach_guest_ram(guest_ram.data(), guest_ram.size());
+
+    // Program an OPL2 FM voice so `opl_written_ == true` mixes alongside MIDI!
+    auto opl_reg = [&](std::uint8_t reg, std::uint8_t val) {
+      audio.port_out8(0x0388u, reg);
+      audio.port_out8(0x0389u, val);
+    };
+    opl_reg(0x20u, 0x01u);
+    opl_reg(0x40u, 0x10u);
+    opl_reg(0x60u, 0xF0u);
+    opl_reg(0x80u, 0x77u);
+    opl_reg(0x23u, 0x01u);
+    opl_reg(0x43u, 0x00u);
+    opl_reg(0x63u, 0xF0u);
+    opl_reg(0x83u, 0x77u);
+    opl_reg(0xA0u, 0x98u);
+    opl_reg(0xB0u, 0x31u);
+
+    audio.port_out8(0x0331u, 0x3Fu);
+    EXT_EQ(audio.port_in8(0x0330u), 0xFEu);
+    audio.port_out8(0x0330u, 0x90u);
+    audio.port_out8(0x0330u, 60u);
+    audio.port_out8(0x0330u, 127u);
+
+    // Program SB DSP + 8237 DMA Channel 1 at 0x1000 (128 bytes)
+    audio.port_out8(0x0226u, 1u);
+    audio.port_out8(0x0226u, 0u);
+    EXT_EQ(audio.port_in8(0x022Au), 0xAAu);
+    audio.port_out8(0x022Cu, 0xD1u);  // speaker on
+    audio.port_out8(0x000Cu, 0u);     // clear flip-flop
+    audio.port_out8(0x0083u, 0x00u);  // page 0
+    audio.port_out8(0x0002u, 0x00u);  // addr lo = 0x1000
+    audio.port_out8(0x0002u, 0x10u);  // addr hi
+    audio.port_out8(0x0003u, 0x7Fu);  // count = 127 (128 bytes)
+    audio.port_out8(0x0003u, 0x00u);
+    audio.port_out8(0x000Bu, 0x49u);  // single read ch 1
+    audio.port_out8(0x000Au, 0x01u);  // unmask ch 1
+    audio.port_out8(0x022Cu, 0x14u);  // 8-bit single-cycle DMA
+    audio.port_out8(0x022Cu, 0x7Fu);
+    audio.port_out8(0x022Cu, 0x00u);
+
+    audio.advance_seconds(0.025);
+    EXT_TRUE(audio.peak_music_sample() > 1000);
+    EXT_TRUE(audio.peak_sfx_sample() > 1000);
+    EXT_TRUE(audio.buffered_frames() > 0u);
+    std::vector<std::int16_t> out_pcm(2048u * 2u, 0);
+    EXT_TRUE(audio.pull_stereo_s16(out_pcm.data(), 512u) > 0u);
+
+    // Headless mode (`output_enabled == false`) still computes peak_music_sample()!
+    audio.set_output_enabled(false);
+    audio.reset_peak_samples();
+    audio.advance_seconds(0.020);
+    EXT_TRUE(audio.peak_music_sample() > 1000);
+
+    // `--music-vol 0` silences OPL2 + MIDI completely
+    audio.set_music_volume(0);
+    audio.reset_peak_samples();
+    audio.advance_seconds(0.020);
+    EXT_EQ(audio.peak_music_sample(), 0);
+    audio.set_music_volume(100);
+    audio.reset_midi();
+    EXT_EQ(audio.midi_event_count(), 0u);
+
+    // CaseInsensitiveVfs SETUP.DAT override in Midi mode
+    ExtTempDir vfs_td("pal_vfs_midi");
+    CaseInsensitiveVfs vfs(vfs_td.path, vfs_td.path / "saves");
+    vfs.ensure_audio_setup_override(MusicMode::Midi);
+    std::vector<std::uint8_t> setup_bytes;
+    EXT_TRUE(vfs.read_all_bytes("SETUP.DAT", setup_bytes));
+    EXT_EQ(setup_bytes.size(), 20u);
+    EXT_EQ(ext_read_le16(setup_bytes.data() + 8u), 3u);        // SB + General MIDI
+    EXT_EQ(ext_read_le16(setup_bytes.data() + 10u), 1u);       // SB VOC
+    EXT_EQ(ext_read_le16(setup_bytes.data() + 12u), 7u);       // IRQ 7
+    EXT_EQ(ext_read_le16(setup_bytes.data() + 14u), 0x0220u);  // SB port
+    EXT_EQ(ext_read_le16(setup_bytes.data() + 16u), 0x0330u);  // MPU-401 port
+
+    // Test 3A-0: Chained MIDI INT 08h timer-hook anchoring (`2700:0100` -> `3100:14A3`),
+    // `X86Machine` constructor `soundfont_path`, `INSTALL.EXE` SETUP.DAT preservation,
+    // and `reset_for_boot()` silencing OPL2 + MIDI across reboots!
+    {
+      const auto gdir = vfs_td.path / "game_boot";
+      const auto sdir = vfs_td.path / "saves_boot";
+      std::filesystem::create_directories(gdir);
+      std::filesystem::create_directories(sdir);
+      ext_write_bytes(gdir / "IDLE.COM", std::vector<std::uint8_t>{0xEBu, 0xFEu});
+      const std::vector<std::uint8_t> exit_com = {0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u};
+      ext_write_bytes(gdir / "INSTALL.EXE", exit_com);
+      ext_write_bytes(gdir / "PAL!.EXE", exit_com);
+      const auto disk_sf2 = vfs_td.path / "gm_test.sf2";
+      ext_write_bytes(disk_sf2, valid_sf2);
+
+      // Constructor loads valid `cfg.soundfont_path` -> SETUP.DAT flags=3, mpu=0x0330
+      {
+        MachineConfig sf_cfg;
+        sf_cfg.game_dir = gdir;
+        sf_cfg.save_dir = sdir;
+        sf_cfg.music_mode = MusicMode::Midi;
+        sf_cfg.soundfont_path = disk_sf2;
+        X86Machine m_sf(sf_cfg);
+        EXT_TRUE(m_sf.audio().midi_active());
+        std::vector<std::uint8_t> sb;
+        EXT_TRUE(m_sf.vfs().read_all_bytes("SETUP.DAT", sb));
+        EXT_EQ(ext_read_le16(sb.data() + 8u), 3u);
+        EXT_EQ(ext_read_le16(sb.data() + 16u), 0x0330u);
+      }
+
+      // Missing `cfg.soundfont_path` falls back SETUP.DAT to OPL2 (`flags=1, mpu=0`)
+      {
+        MachineConfig miss_cfg;
+        miss_cfg.game_dir = gdir;
+        miss_cfg.save_dir = sdir;
+        miss_cfg.music_mode = MusicMode::Midi;
+        miss_cfg.soundfont_path = vfs_td.path / "does_not_exist.sf2";
+        X86Machine m_miss(miss_cfg);
+        EXT_TRUE(!m_miss.audio().midi_active());
+        std::vector<std::uint8_t> sb;
+        EXT_TRUE(m_miss.vfs().read_all_bytes("SETUP.DAT", sb));
+        EXT_EQ(ext_read_le16(sb.data() + 8u), 1u);
+        EXT_EQ(ext_read_le16(sb.data() + 16u), 0u);
+      }
+
+      // `INSTALL.EXE` preserves custom SETUP.DAT in constructor & boot(), whereas
+      // subsequent `boot("PAL!.EXE")` re-applies SETUP.DAT and `reset_for_boot()`!
+      {
+        std::vector<std::uint8_t> custom_setup(20u, 0u);
+        ext_write_le16(custom_setup.data() + 8u, 9u);
+        ext_write_bytes(sdir / "SETUP.DAT", custom_setup);
+
+        MachineConfig inst_cfg;
+        inst_cfg.game_dir = gdir;
+        inst_cfg.save_dir = sdir;
+        inst_cfg.exe_name = "INSTALL.EXE";
+        inst_cfg.music_mode = MusicMode::Midi;
+        inst_cfg.midi_synth = shared_synth;
+        X86Machine m_inst(inst_cfg);
+        std::vector<std::uint8_t> sb;
+        EXT_TRUE(m_inst.vfs().read_all_bytes("SETUP.DAT", sb));
+        EXT_EQ(ext_read_le16(sb.data() + 8u), 9u);
+        EXT_TRUE(m_inst.boot("INSTALL.EXE"));
+        EXT_TRUE(m_inst.vfs().read_all_bytes("SETUP.DAT", sb));
+        EXT_EQ(ext_read_le16(sb.data() + 8u), 9u);
+        m_inst.step_instructions(100u);
+        EXT_TRUE(m_inst.exited());
+
+        // Start an OPL2 voice and an MPU-401 MIDI note before rebooting into PAL!.EXE
+        auto& ma = m_inst.audio();
+        ma.port_out8(0x0388u, 0x20u); ma.port_out8(0x0389u, 0x01u);
+        ma.port_out8(0x0388u, 0x43u); ma.port_out8(0x0389u, 0x00u);
+        ma.port_out8(0x0388u, 0x60u); ma.port_out8(0x0389u, 0xF0u);
+        ma.port_out8(0x0388u, 0x63u); ma.port_out8(0x0389u, 0xF0u);
+        ma.port_out8(0x0388u, 0xA0u); ma.port_out8(0x0389u, 0x98u);
+        ma.port_out8(0x0388u, 0xB0u); ma.port_out8(0x0389u, 0x31u);
+        ma.port_out8(0x0331u, 0x3Fu);
+        ma.port_out8(0x0330u, 0x90u);
+        ma.port_out8(0x0330u, 60u);
+        ma.port_out8(0x0330u, 120u);
+        ma.reset_peak_samples();
+        ma.advance_seconds(0.020);
+        EXT_TRUE(ma.peak_music_sample() > 500);
+        EXT_TRUE(ma.midi_event_count() > 0u);
+
+        EXT_TRUE(m_inst.boot("PAL!.EXE"));
+        EXT_TRUE(m_inst.vfs().read_all_bytes("SETUP.DAT", sb));
+        EXT_EQ(ext_read_le16(sb.data() + 8u), 3u);
+        EXT_EQ(ma.midi_event_count(), 0u);
+        ma.reset_peak_samples();
+        ma.advance_seconds(0.020);
+        EXT_EQ(ma.peak_music_sample(), 0);
+      }
+
+      // Chained MIDI INT 08h wrapper (`IVT[0x08] = 2700:0100` chaining to `3100:14A3`):
+      // Must anchor `pal_tick_seg_` to `0x3100`, NEVER corrupt `2700:1599..159C`,
+      // yield `GuestYieldReason::Idle` at `3100:1438`, and advance `3100:1599/159B` at 4x!
+      {
+        MachineConfig chain_cfg;
+        chain_cfg.game_dir = gdir;
+        chain_cfg.save_dir = sdir;
+        chain_cfg.exe_name = "IDLE.COM";
+        X86Machine m_chain(chain_cfg);
+        EXT_TRUE(m_chain.boot("IDLE.COM"));
+        auto* cram = m_chain.guest_ram();
+
+        constexpr std::uint16_t kMidiWrapSeg = 0x2700u;
+        constexpr std::uint16_t kCoreTimerSeg = 0x3100u;
+        const std::uint32_t wrap_base = static_cast<std::uint32_t>(kMidiWrapSeg) << 4;
+        const std::uint32_t core_base = static_cast<std::uint32_t>(kCoreTimerSeg) << 4;
+
+        // Put a false unaligned kPalDelaySpinSig before 0x3100 so the paragraph-alignment
+        // scan loop steps past false hits cleanly!
+        constexpr std::uint8_t kDelaySpin[] = {
+            0x2Eu, 0x3Bu, 0x06u, 0x99u, 0x15u, 0x7Fu, 0xF9u, 0xEBu, 0xFEu,
+        };
+        constexpr std::uint8_t kWaitSpin[] = {
+            0x2Eu, 0x3Bu, 0x0Eu, 0x99u, 0x15u, 0x77u, 0xF9u, 0xEBu, 0xFEu,
+        };
+        constexpr std::uint8_t kCoreIsr08[] = {
+            0x50u,                              // push ax
+            0x2Eu, 0xFFu, 0x06u, 0x99u, 0x15u,  // inc word ptr cs:[1599h]
+            0x2Eu, 0xA1u, 0x9Bu, 0x15u,         // mov ax, cs:[159Bh]
+            0x40u,                              // inc ax
+            0x2Eu, 0xA3u, 0x9Bu, 0x15u,         // mov cs:[159Bh], ax
+            0xB0u, 0x20u, 0xE6u, 0x20u,         // EOI
+            0x58u, 0xCFu,                       // pop ax; iret
+        };
+        std::memcpy(cram + wrap_base + 0x1418u, kDelaySpin, 7u);  // unaligned false hit
+        // Wrapper at 2700:0100: pushf; call far 3100:14A3; iret
+        constexpr std::uint8_t kMidiWrapIsr[] = {
+            0x9Cu, 0x9Au, 0xA3u, 0x14u, 0x00u, 0x31u, 0xCFu,
+        };
+        std::memcpy(cram + wrap_base + 0x0100u, kMidiWrapIsr, sizeof(kMidiWrapIsr));
+        ext_write_le16(cram + wrap_base + 0x1599u, 0xDEADu);
+        ext_write_le16(cram + wrap_base + 0x159Bu, 0xBEEFu);
+
+        std::memcpy(cram + core_base + 0x1417u, kDelaySpin, sizeof(kDelaySpin));
+        std::memcpy(cram + core_base + 0x1438u, kWaitSpin, sizeof(kWaitSpin));
+        std::memcpy(cram + core_base + 0x14A3u, kCoreIsr08, sizeof(kCoreIsr08));
+        ext_write_le16(cram + core_base + 0x1599u, 0u);
+        ext_write_le16(cram + core_base + 0x159Bu, 0u);
+
+        ext_write_le16(cram + 0x08u * 4u + 0u, 0x0100u);
+        ext_write_le16(cram + 0x08u * 4u + 2u, kMidiWrapSeg);
+
+        m_chain.video().reset_mode(0x13u, true);
+        m_chain.run_frame(0.001, 0.001);
+        EXT_TRUE(m_chain.pal_hooks_installed());
+
+        // PAL_WaitFrame spin at 3100:1438 yields Idle immediately in interactive mode
+        const std::uint16_t idle_cs = m_chain.emu()->x86.R_CS;
+        const std::uint16_t idle_ip = m_chain.emu()->x86.R_IP;
+        x86emu_set_seg_register(m_chain.emu(), m_chain.emu()->x86.R_CS_SEL,
+                                kCoreTimerSeg);
+        m_chain.emu()->x86.R_EIP = 0x1438u;
+        m_chain.emu()->x86.R_CX = 5u;
+        m_chain.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+        m_chain.run_frame(0.001, 0.012);
+        EXT_EQ(m_chain.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+
+        // 4x speed multiplier advances 3100:1599/159B by 4 per PIT IRQ while 2700:1599..159C stay intact!
+        m_chain.set_deterministic(true);
+        x86emu_set_seg_register(m_chain.emu(), m_chain.emu()->x86.R_CS_SEL,
+                                idle_cs);
+        m_chain.emu()->x86.R_EIP = idle_ip;
+        m_chain.set_base_speed_multiplier(4);
+        m_chain.run_frame(0.030, 0.005);
+        m_chain.run_frame(0.030, 0.005);
+        EXT_EQ(ext_read_le16(cram + core_base + 0x1599u), 4u);
+        EXT_EQ(ext_read_le16(cram + core_base + 0x159Bu), 4u);
+        EXT_EQ(ext_read_le16(cram + wrap_base + 0x1599u), 0xDEADu);
+        EXT_EQ(ext_read_le16(cram + wrap_base + 0x159Bu), 0xBEEFu);
+      }
+    }
+
+    // X86Machine SoftStar MPU401.DRV pitch-bend MSB restoration hook (`int 0xFA`)
+    static constexpr std::uint8_t kBanner[50] = {
+        'S',  'o', 'f', 't', 'S', 't', 'a', 'r', ' ', 'M', 'M', 'S', '-',
+        'M',  'i', 'd', 'i', ' ', 'D', 'r', 'i', 'v', 'e', 'r', ' ', 'W',
+        'r',  'i', 't', 'e', 'n', ' ', 'B', 'y', ' ', 'P', 'e', 'i', '-',
+        'C',  'h', 'e', 'n', 'g', ' ', 'T', 'o', 'n', 'g', 0x1Au,
+    };
+    const std::uint8_t pb_sig[9] = {0xE8u, 0x84u, 0x00u, 0xACu, 0xE8u,
+                                    0x80u, 0x00u, 0xACu, 0xC3u};
+
+    // Test 3A: Non-matching banner, mismatched 0x0476 bytes, or high-CS bounds guard
+    // are NEVER patched on `OUT 0x0331, 0x3F`.
+    {
+      MachineConfig cfg;
+      cfg.music_mode = MusicMode::Midi;
+      cfg.midi_synth = shared_synth;
+      X86Machine m(cfg);
+      auto* ram = m.guest_ram();
+      const std::uint8_t out_3f_spin[] = {0xBAu, 0x31u, 0x03u, 0xB0u,
+                                          0x3Fu, 0xEEu, 0xEBu, 0xFEu};
+
+      // Wrong banner at 0x2200
+      constexpr std::uint16_t kSeg = 0x2200u;
+      const std::uint32_t base = static_cast<std::uint32_t>(kSeg) << 4;
+      std::memcpy(ram + base + 0x0476u, pb_sig, sizeof(pb_sig));
+      m.load_synthetic_code(kSeg, 0x0100u, out_3f_spin, kSeg, 0xFFFEu);
+      m.step_instructions(50u);
+      EXT_TRUE(!m.pal_mpu401_pb_hooked());
+      EXT_EQ(ram[base + 0x047Du], 0xACu);
+
+      // Valid banner at 0x2200, but mismatched bytes at 0x0476
+      std::memcpy(ram + base, kBanner, sizeof(kBanner));
+      ram[base + 0x0476u] = 0x90u;
+      m.load_synthetic_code(kSeg, 0x0100u, out_3f_spin, kSeg, 0xFFFEu);
+      m.step_instructions(50u);
+      EXT_TRUE(!m.pal_mpu401_pb_hooked());
+
+      // High segment `0x9FC0` (`0x9FC00 + 0x047F > 0xA0000` conventional RAM bound)
+      m.load_synthetic_code(0x9FC0u, 0x0010u, out_3f_spin, kSeg, 0xFFFEu);
+      m.step_instructions(50u);
+      EXT_TRUE(!m.pal_mpu401_pb_hooked());
+    }
+
+    // Test 3B: Authentic SoftStar MPU401.DRV banner + 0x0476 signature patches
+    // `0x047D` (`CD FA`), transmits full 14-bit pitch-bend values across DF=0,
+    // DF=1, and `SP == 0xFFFF`, handles idempotent/reloaded `0x3F`, skips port
+    // write when `CS:[0x0170] != 0x0331`, relocates cleanly to a new segment,
+    // and ignores stray `INT 0xFA` from any non-driver `CS`!
+    {
+      auto rec_sink = std::make_shared<RecordingMidiSink>();
+      MachineConfig cfg;
+      cfg.music_mode = MusicMode::Midi;
+      cfg.midi_synth = rec_sink;
+      X86Machine m(cfg);
+      auto* ram = m.guest_ram();
+      constexpr std::uint16_t kSeg = 0x2400u;
+      constexpr std::uint16_t kStackSeg = 0x3500u;
+      const std::uint32_t base = static_cast<std::uint32_t>(kSeg) << 4;
+      const std::uint32_t ss_base = static_cast<std::uint32_t>(kStackSeg) << 4;
+
+      std::memcpy(ram + base, kBanner, sizeof(kBanner));
+      ext_write_le16(ram + base + 0x0170u, 0x0331u);
+      std::memcpy(ram + base + 0x0476u, pb_sig, sizeof(pb_sig));
+      const std::uint8_t send_fn[] = {0x52u, 0xBAu, 0x30u, 0x03u,
+                                      0xEEu, 0x5Au, 0xC3u};
+      std::memcpy(ram + base + 0x04FDu, send_fn, sizeof(send_fn));
+
+      // MIDI pitch-bend data buffers in segment kSeg:
+      ram[base + 0x0600u] = 0x12u;
+      ram[base + 0x0601u] = 0x55u;
+      ram[base + 0x0611u] = 0x05u;
+      ram[base + 0x0610u] = 0x20u;
+      ram[base + 0x0620u] = 0x7Fu;
+      ram[base + 0x0621u] = 0x7Fu;
+
+      // Pre-stage wrapped return IP `0x0228` across `SS:0xFFFF` (lo) & `SS:0x0000` (hi)
+      ram[ss_base + 0xFFFFu] = 0x28u;
+      ram[ss_base + 0x0000u] = 0x02u;
+
+      const std::uint8_t prog[] = {
+          0x8Cu, 0xC8u, 0x8Eu, 0xD8u,                                      // 0x0200..0x0203: mov ax, cs; mov ds, ax
+          0xBAu, 0x31u, 0x03u, 0xB0u, 0x3Fu, 0xEEu,                        // 0x0204..0x0209: out 0x331, 0x3F (hooks!)
+          0xFCu, 0xBEu, 0x00u, 0x06u, 0xB0u, 0xE0u, 0xE8u, 0x63u, 0x02u,  // 0x020A..0x0212: call 0x0476 (DF=0)
+          0xFDu, 0xBEu, 0x11u, 0x06u, 0xB0u, 0xE2u, 0xE8u, 0x5Au, 0x02u,  // 0x0213..0x021B: call 0x0476 (DF=1)
+          0xFCu,                                                           // 0x021C: cld
+          0xBCu, 0xFFu, 0xFFu, 0xBEu, 0x20u, 0x06u, 0xB0u, 0xE3u,          // 0x021D..0x0224: sp=0xFFFF, si=0x0620, al=0xE3
+          0xE9u, 0x4Eu, 0x02u,                                             // 0x0225..0x0227: jmp 0x0476 -> ret to 0x0228
+          0xBCu, 0x00u, 0x08u, 0xEBu, 0xFEu,                               // 0x0228..0x022C: sp=0x0800; jmp $
+      };
+      m.load_synthetic_code(kSeg, 0x0200u, prog, kStackSeg, 0x0800u);
+      m.step_instructions(500u);
+
+      EXT_TRUE(m.pal_mpu401_pb_hooked());
+      EXT_EQ(m.audio().midi_pitch_bend_count(), 3u);
+      EXT_EQ(rec_sink->events.size(), 3u);
+      EXT_EQ(rec_sink->events[0].ch, 0u);
+      EXT_EQ(rec_sink->events[0].u14,
+             static_cast<std::uint16_t>(0x12u | (0x55u << 7)));
+      EXT_EQ(rec_sink->events[1].ch, 2u);
+      EXT_EQ(rec_sink->events[1].u14,
+             static_cast<std::uint16_t>(0x05u | (0x20u << 7)));
+      EXT_EQ(rec_sink->events[2].ch, 3u);
+      EXT_EQ(rec_sink->events[2].u14, 16383u);
+
+      // Idempotent re-OUT 0x3F while `CD FA` is already patched + `CS:[0x0170] = 0` guard
+      ext_write_le16(ram + base + 0x0170u, 0x0000u);
+      const std::uint8_t reout_and_skip_port[] = {
+          0xBAu, 0x31u, 0x03u, 0xB0u, 0x3Fu, 0xEEu,                        // out 0x331, 0x3F (already_patched)
+          0xFCu, 0xBEu, 0x00u, 0x06u, 0xB0u, 0xE4u, 0xE8u, 0x67u, 0x01u,  // 0x0306..0x030E -> call 0x0476 (0476-030F=0167)
+          0xEBu, 0xFEu,
+      };
+      m.load_synthetic_code(kSeg, 0x0300u, reout_and_skip_port, kStackSeg, 0x0800u);
+      m.step_instructions(200u);
+      // Because CS:[0x0170] != 0x0331, MSB was NOT sent, leaving pitch bend incomplete (count still 3)
+      EXT_EQ(m.audio().midi_pitch_bend_count(), 3u);
+
+      // Overwrite 0x047D back to `AC C3` (simulating driver reload in same seg), restore 0x0170,
+      // and re-send `OUT 0x0331, 0x3F` -> re-patches `CD FA`!
+      ram[base + 0x047Du] = 0xACu;
+      ram[base + 0x047Eu] = 0xC3u;
+      ext_write_le16(ram + base + 0x0170u, 0x0331u);
+      const std::uint8_t reload_same_seg[] = {
+          0xBAu, 0x31u, 0x03u, 0xB0u, 0x3Fu, 0xEEu,
+          0xFCu, 0xBEu, 0x00u, 0x06u, 0xB0u, 0xE5u, 0xE8u, 0x67u, 0x01u,
+          0xEBu, 0xFEu,
+      };
+      m.load_synthetic_code(kSeg, 0x0300u, reload_same_seg, kStackSeg, 0x0800u);
+      m.step_instructions(200u);
+      EXT_EQ(ram[base + 0x047Du], 0xCDu);
+      EXT_EQ(ram[base + 0x047Eu], 0xFAu);
+      EXT_EQ(m.audio().midi_pitch_bend_count(), 4u);
+
+      // Relocate driver to new segment `0x2800` -> `pal_mpu401_drv_seg_` updates to `0x2800`,
+      // and executing `INT 0xFA` from old `0x2400` vectors cleanly through `IVT[0xFA]`!
+      constexpr std::uint16_t kNewSeg = 0x2800u;
+      const std::uint32_t new_base = static_cast<std::uint32_t>(kNewSeg) << 4;
+      std::memcpy(ram + new_base, kBanner, sizeof(kBanner));
+      ext_write_le16(ram + new_base + 0x0170u, 0x0331u);
+      std::memcpy(ram + new_base + 0x0476u, pb_sig, sizeof(pb_sig));
+      std::memcpy(ram + new_base + 0x04FDu, send_fn, sizeof(send_fn));
+      const std::uint8_t hook_new_seg[] = {
+          0xBAu, 0x31u, 0x03u, 0xB0u, 0x3Fu, 0xEEu, 0xEBu, 0xFEu,
+      };
+      m.load_synthetic_code(kNewSeg, 0x0100u, hook_new_seg, kStackSeg, 0x0800u);
+      m.step_instructions(50u);
+      EXT_EQ(ram[new_base + 0x047Du], 0xCDu);
+
+      // Install guest IVT[0xFA] handler at 2400:0550 (`inc byte ptr cs:[0560h]; iret`)
+      const std::uint8_t ivt_fa_isr[] = {0x2Eu, 0xFEu, 0x06u, 0x60u, 0x05u, 0xCFu};
+      std::memcpy(ram + base + 0x0550u, ivt_fa_isr, sizeof(ivt_fa_isr));
+      ram[base + 0x0560u] = 0u;
+      ext_write_le16(ram + 0xFAu * 4u + 0u, 0x0550u);
+      ext_write_le16(ram + 0xFAu * 4u + 2u, kSeg);
+      const std::uint8_t call_stray_fa[] = {0xCDu, 0xFAu, 0xEBu, 0xFEu};
+      m.load_synthetic_code(kSeg, 0x0350u, call_stray_fa, kStackSeg, 0x0800u);
+      m.step_instructions(50u);
+      EXT_EQ(ram[base + 0x0560u], 1u);
+      EXT_EQ(m.audio().midi_pitch_bend_count(), 4u);
+    }
+  }
+
+  // 4. Runtime CLI `--music` / `--soundfont` parsing, fallback & `[pal-stats]`
+  {
+    ParsedRuntimeCli parsed;
+    std::ostringstream out, err;
+    EXT_EQ(parse_runtime_cli({"pal-linux"}, "pal-linux", parsed, out, err), 0);
+    EXT_EQ(parsed.opts.music_mode, MusicMode::Opl);
+
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--music", "midi"}, "pal-linux",
+                             parsed, out, err),
+           0);
+    EXT_EQ(parsed.opts.music_mode, MusicMode::Midi);
+
+    // `--soundfont` implies `--music midi` unless `--music` was explicitly set
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--soundfont", "gm.sf2"},
+                             "pal-linux", parsed, out, err),
+           0);
+    EXT_EQ(parsed.opts.music_mode, MusicMode::Midi);
+
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--music", "opl", "--soundfont",
+                              "gm.sf2"},
+                             "pal-linux", parsed, out, err),
+           0);
+    EXT_EQ(parsed.opts.music_mode, MusicMode::Opl);
+
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--music=bogus"}, "pal-linux",
+                             parsed, out, err),
+           2);
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--music", ""}, "pal-linux",
+                             parsed, out, err),
+           2);
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--soundfont"}, "pal-linux",
+                             parsed, out, err),
+           2);
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--soundfont="}, "pal-linux",
+                             parsed, out, err),
+           2);
+
+    ExtTempDir td("pal_cli_midi");
+    const auto valid_sf2 = build_minimal_test_sf2(true);
+    const std::vector<std::uint8_t> corrupt_sf2 = {'B', 'A', 'D', '_', 'S', 'F', '2'};
+    const auto exe_dir = td.path / "bin";
+    const auto gdir = td.path / "game";
+    const auto explicit_sf2 = td.path / "explicit_gm.sf2";
+    ext_write_bytes(explicit_sf2, valid_sf2);
+    // Tiny DOS .COM that switches MPU-401 into UART mode, plays C4, and spins until `quit`
+    const std::vector<std::uint8_t> midi_com = {
+        0xBAu, 0x31u, 0x03u, 0xB0u, 0x3Fu, 0xEEu,  // out 0x331, 0x3F
+        0xBAu, 0x30u, 0x03u,
+        0xB0u, 0x90u, 0xEEu,                       // Note On ch 0
+        0xB0u, 0x3Cu, 0xEEu,                       // key 60
+        0xB0u, 0x7Fu, 0xEEu,                       // vel 127
+        0xEBu, 0xFEu,                              // jmp $ (stays alive for `stats;quit`)
+    };
+    ext_write_bytes(gdir / "PAL!.EXE", midi_com);
+
+    struct ScopedCliEnv {
+      const char* key;
+      bool had = false;
+      std::string prev;
+      explicit ScopedCliEnv(const char* k, const char* val) : key(k) {
+        if (const char* p = std::getenv(k)) {
+          had = true;
+          prev = p;
+        }
+        set(val);
+      }
+      void set(const char* v) const {
+#ifdef _WIN32
+        _putenv_s(key, v ? v : "");
+#else
+        if (v != nullptr) setenv(key, v, 1);
+        else unsetenv(key);
+#endif
+      }
+      ~ScopedCliEnv() { set(had ? prev.c_str() : nullptr); }
+    };
+    ScopedCliEnv env_vdrv("SDL_VIDEODRIVER", "dummy");
+    ScopedCliEnv env_adrv("SDL_AUDIODRIVER", "dummy");
+    ScopedCliEnv env_sf("PAL_SOUNDFONT", nullptr);
+    ScopedCliEnv env_nosys("PAL_NO_SYSTEM_SOUNDFONTS", "1");
+    const std::string empty_xdg_u8 = util::path_to_utf8(td.path / "empty_xdg");
+    ScopedCliEnv env_xdg("XDG_DATA_HOME", empty_xdg_u8.c_str());
+
+    // 4A. Explicit valid `--soundfont <FILE.sf2>` + headless `stats` telemetry
+    {
+      std::ostringstream stats_cout;
+      struct RedirectCout {
+        std::streambuf* old;
+        explicit RedirectCout(std::streambuf* nb) : old(std::cout.rdbuf(nb)) {}
+        ~RedirectCout() { std::cout.rdbuf(old); }
+      } redir(stats_cout.rdbuf());
+
+      out.str("");
+      err.str("");
+      EXT_EQ(run_runtime_cli(
+                 {"pal-linux", "--soundfont", util::path_to_utf8(explicit_sf2),
+                  "--game-dir", util::path_to_utf8(gdir), "--headless-script",
+                  "frames:2;stats;quit"},
+                 "pal-linux", exe_dir / "pal-linux", out, err, false),
+             0);
+      EXT_TRUE(out.str().find("[pal-midi] backend=TinySoundFont soundfont=explicit_gm.sf2") !=
+               std::string::npos);
+      EXT_TRUE(stats_cout.str().find("midi_backend=TinySoundFont") !=
+               std::string::npos);
+      EXT_TRUE(stats_cout.str().find("midi_notes=1") != std::string::npos);
+      EXT_TRUE(stats_cout.str().find("midi_pb=0") != std::string::npos);
+    }
+
+    // 4B. Explicit missing & explicit corrupt `--soundfont` both fail fast with rc=1
+    out.str("");
+    err.str("");
+    EXT_EQ(run_runtime_cli(
+               {"pal-linux", "--game-dir", util::path_to_utf8(gdir),
+                "--soundfont", util::path_to_utf8(td.path / "nonexistent.sf2"),
+                "--headless-script", "quit"},
+               "pal-linux", exe_dir / "pal-linux", out, err, false),
+           1);
+    EXT_TRUE(err.str().find("SoundFont") != std::string::npos);
+
+    const auto bad_explicit_sf2 = td.path / "corrupt_explicit.sf2";
+    ext_write_bytes(bad_explicit_sf2, corrupt_sf2);
+    out.str("");
+    err.str("");
+    EXT_EQ(run_runtime_cli(
+               {"pal-linux", "--game-dir", util::path_to_utf8(gdir),
+                "--soundfont", util::path_to_utf8(bad_explicit_sf2),
+                "--headless-script", "quit"},
+               "pal-linux", exe_dir / "pal-linux", out, err, false),
+           1);
+    EXT_TRUE(err.str().find("Invalid or unsupported SoundFont") !=
+             std::string::npos);
+
+    // 4C. Auto-discovery warns on invalid PAL_SOUNDFONT AND skips corrupt first
+    // candidate (`bin/soundfont.sf2`) to load valid `game/SOUNDFONTS/GM.SF2`!
+    const std::string bad_env_sf_u8 =
+        util::path_to_utf8(td.path / "missing_pal_soundfont.sf2");
+    env_sf.set(bad_env_sf_u8.c_str());
+    ext_write_bytes(exe_dir / "soundfont.sf2", corrupt_sf2);
+    ext_write_bytes(gdir / "SOUNDFONTS" / "GM.SF2", valid_sf2);
+    out.str("");
+    err.str("");
+    EXT_EQ(run_runtime_cli(
+               {"pal-linux", "--music", "midi", "--game-dir",
+                util::path_to_utf8(gdir), "--headless-script", "frames:2;quit"},
+               "pal-linux", exe_dir / "pal-linux", out, err, false),
+           0);
+    EXT_TRUE(err.str().find("[pal-midi] warning: PAL_SOUNDFONT") !=
+             std::string::npos);
+    EXT_TRUE(err.str().find("[pal-midi] warning: Invalid or unsupported SoundFont") !=
+             std::string::npos);
+    EXT_TRUE(out.str().find("[pal-midi] backend=TinySoundFont soundfont=GM.SF2") !=
+             std::string::npos);
+    env_sf.set(nullptr);
+
+    // 4D. Zero-SoundFont auto-discovery falls back cleanly to OPL2 FM (`rc == 0`)
+    const auto gdir_opl = td.path / "game_no_sf";
+    ext_write_bytes(gdir_opl / "PAL!.EXE", midi_com);
+    out.str("");
+    err.str("");
+    EXT_EQ(run_runtime_cli(
+               {"pal-linux", "--music", "midi", "--game-dir",
+                util::path_to_utf8(gdir_opl), "--headless-script",
+                "frames:1;quit"},
+               "pal-linux", td.path / "empty_bin" / "pal-linux", out, err,
+               false),
+           0);
+    EXT_TRUE(out.str().find("[pal-midi]") == std::string::npos);
+    EXT_TRUE(err.str().find("No .sf2 SoundFont found; falling back to OPL2 FM music") !=
+             std::string::npos);
+
+    // 4E. Interactive dummy-SDL `--renderer gpu --soundfont` session (no `--headless-script`):
+    // Exercises OpenGL->SDL fallback, `init_sdl()` (`start_paused=true`),
+    // `run_interactive()` unpausing SDL audio after `boot()`, concurrent
+    // `emu_thread_` + `sdl_audio_callback`, and `shutdown_sdl()` (`reset_midi()`).
+    {
+      const auto gdir_inter = td.path / "game_interactive";
+      const auto sdir_inter = td.path / "saves_interactive";
+      const std::vector<std::uint8_t> inter_com = {
+          0xB8u, 0x13u, 0x00u, 0xCDu, 0x10u,         // Mode 13h
+          0xBAu, 0x31u, 0x03u, 0xB0u, 0x3Fu, 0xEEu,  // MPU-401 UART
+          0xBAu, 0x30u, 0x03u,
+          0xB0u, 0x90u, 0xEEu, 0xB0u, 0x3Cu, 0xEEu, 0xB0u, 0x7Fu, 0xEEu,
+          0xB9u, 0xFFu, 0xFFu, 0xE2u, 0xFEu,         // spin ~260k instrs (~2 frames)
+          0xB9u, 0xFFu, 0xFFu, 0xE2u, 0xFEu,
+          0xB9u, 0xFFu, 0xFFu, 0xE2u, 0xFEu,
+          0xB9u, 0xFFu, 0xFFu, 0xE2u, 0xFEu,
+          0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u,         // exit 0
+      };
+      ext_write_bytes(gdir_inter / "PAL!.EXE", inter_com);
+      std::ostringstream inter_cout, inter_cerr;
+      struct RedirectStdStreams {
+        std::streambuf* old_out;
+        std::streambuf* old_err;
+        RedirectStdStreams(std::streambuf* no, std::streambuf* ne)
+            : old_out(std::cout.rdbuf(no)), old_err(std::cerr.rdbuf(ne)) {}
+        ~RedirectStdStreams() {
+          std::cout.rdbuf(old_out);
+          std::cerr.rdbuf(old_err);
+        }
+      } redir(inter_cout.rdbuf(), inter_cerr.rdbuf());
+
+      out.str("");
+      err.str("");
+      EXT_EQ(run_runtime_cli(
+                 {"pal-linux", "--renderer", "gpu", "--soundfont",
+                  util::path_to_utf8(explicit_sf2), "--game-dir",
+                  util::path_to_utf8(gdir_inter), "--save-dir",
+                  util::path_to_utf8(sdir_inter)},
+                 "pal-linux", exe_dir / "pal-linux", out, err, false),
+             0);
+      EXT_TRUE(out.str().find("[pal-midi] backend=TinySoundFont") !=
+               std::string::npos);
+    }
+  }
+}
+
+}  // namespace
+
 void run_extended_coverage_tests(int& passed, int& failures) {
   g_ext_passed = &passed;
   g_ext_failures = &failures;
@@ -3888,5 +5739,6 @@ void run_extended_coverage_tests(int& passed, int& failures) {
   test_machine_audio_video_xms_comprehensive();
   test_vfs_manifest_cheats_gpu_upscaler_cli();
   test_idle_yielding_and_smooth_fade();
+  test_general_midi_and_mpu401();
   pal::SdlHostTestPeer::run_all();
 }

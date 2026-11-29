@@ -173,7 +173,11 @@ def render_table(title: str, exclude_vendor: bool):
     print("-" * len(hdr))
     tot = {k: [0, 0] for k in ("regions", "functions", "lines", "branches")}
     for rel in sorted(files):
-        if exclude_vendor and "src/opl/dbopl." in rel:
+        if exclude_vendor and (
+            "src/opl/dbopl." in rel
+            or "src/midi/tsf." in rel
+            or "src/midi/tsf_impl." in rel
+        ):
             continue
         s = files[rel]
         for k in tot:
@@ -203,10 +207,10 @@ def render_table(title: str, exclude_vendor: bool):
 
 
 first_party_pct = render_table(
-    "FIRST-PARTY src/ COVERAGE (EXCLUDING VENDOR src/opl/dbopl.*)", True
+    "FIRST-PARTY src/ COVERAGE (EXCLUDING VENDOR src/opl/dbopl.* & src/midi/tsf*)", True
 )
 print()
-render_table("ALL src/ COVERAGE (INCLUDING VENDOR src/opl/dbopl.*)", False)
+render_table("ALL src/ COVERAGE (INCLUDING VENDOR src/opl/dbopl.* & src/midi/tsf*)", False)
 
 if first_party_pct < min_pct:
     print(

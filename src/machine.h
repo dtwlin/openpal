@@ -18,6 +18,7 @@
 #include "dos/vfs.h"
 #include "dos/xms.h"
 #include "glyph_layer.h"
+#include "midi_synth.h"
 #include "video.h"
 #include "x86emu_clean.h"
 
@@ -32,6 +33,9 @@ struct MachineConfig {
   bool skip_intro = false;
   bool mouse_warp = true;
   FontScaleMode font_scale_mode = FontScaleMode::Unscaled;
+  MusicMode music_mode = MusicMode::Opl;
+  std::filesystem::path soundfont_path;
+  std::shared_ptr<MidiEventSink> midi_synth;
   int speed_multiplier = 1;  // 1, 2, or 4 (Tab overrides to 16 while held)
   int music_vol = 100;       // 0..100
   int sfx_vol = 100;         // 0..100
@@ -149,6 +153,7 @@ class X86Machine {
            pal_key_poll_hooked_;
   }
   bool pal_battle_exp_hooked() const noexcept { return pal_battle_exp_hooked_; }
+  bool pal_mpu401_pb_hooked() const noexcept { return pal_mpu401_pb_hooked_; }
   std::uint64_t irq0_count() const noexcept { return irq0_count_; }
   std::uint64_t irq1_count() const noexcept { return irq1_count_; }
   std::uint64_t irq7_count() const noexcept { return irq7_count_; }
@@ -162,6 +167,7 @@ class X86Machine {
   static constexpr std::uint8_t kTrapPalRleNum = 0xF7u;
   static constexpr std::uint8_t kTrapPalBattleExp = 0xF8u;
   static constexpr std::uint8_t kTrapPalKeyPoll = 0xF9u;
+  static constexpr std::uint8_t kTrapPalMidiPitchBendMsb = 0xFAu;
 
   struct LinearRange {
     std::uint32_t begin = 0u;
@@ -184,6 +190,8 @@ class X86Machine {
   void handle_pal_rle_num_trap();
   void handle_pal_battle_exp_trap();
   void handle_pal_key_poll_trap();
+  void try_install_mpu401_pitch_bend_hook();
+  void handle_pal_midi_pitch_bend_trap();
   void update_pit_period() noexcept;
   double current_pit_period_sec() const noexcept { return pit_period_sec_; }
   std::uint16_t current_pit_ch0_count() const;
@@ -221,6 +229,7 @@ class X86Machine {
   CheatEngine cheats_;
 
   std::string default_exe_;
+  MusicMode configured_music_mode_ = MusicMode::Opl;
   bool skip_intro_ = false;
   bool intro_skip_sent_ = false;
   bool intro_skip_boosting_ = false;
@@ -266,6 +275,8 @@ class X86Machine {
   std::uint16_t pal_rle_num_target_seg_ = 0u;
   std::uint16_t pal_rle_num_target_off_ = 0u;
   bool pal_battle_exp_hooked_ = false;
+  bool pal_mpu401_pb_hooked_ = false;
+  std::uint16_t pal_mpu401_drv_seg_ = 0u;
 
   int base_speed_mult_ = 1;
   bool turbo_held_ = false;

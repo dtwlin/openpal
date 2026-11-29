@@ -286,6 +286,8 @@ Quick Start (Windows Explorer Double-Click):
 
 Command-Line Options (PowerShell / cmd.exe):
 --------------------------------------------
+  .\pal.exe --music midi --soundfont C:\path\to\gm.sf2
+  .\pal.exe --music midi                  # uses soundfont.sf2 beside pal.exe or WinMM fallback
   .\pal.exe --cheat-preset story
   .\pal.exe --load-save C:\path\to\15.rpg
   .\pal.exe --save-dir C:\path\to\saves
@@ -308,11 +310,14 @@ Quick Start (Windows Explorer Double-Click):
        pal\               <-- original DOS PAL game files (read-only)
 
    Saves (1.RPG..5.RPG) are isolated automatically in %LOCALAPPDATA%\PAL\saves.
+   Optional: place a SoundFont 2 bank as "soundfont.sf2" beside pal.exe and run
+   with --music midi (or rely on Windows 11's inbox winmm.dll MIDI fallback).
 3. Double-click pal.exe to play!
 
 Command-Line Options (PowerShell / cmd.exe):
 --------------------------------------------
   .\pal.exe --game-dir C:\path\to\pal
+  .\pal.exe --game-dir C:\path\to\pal --music midi --soundfont C:\path\to\gm.sf2
   .\pal.exe --game-dir C:\path\to\pal --cheat-preset story
   .\pal.exe --game-dir C:\path\to\pal --load-save 15 --cheat-god --cheat-noclip
   .\pal.exe --help

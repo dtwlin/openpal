@@ -47,3 +47,16 @@ jobs:
         env:
           TSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build-tsan --output-on-failure
+      - name: Configure, build, and verify Clang Full-LTO (CI synthetic mode)
+        run: |
+          cmake -S . -B build-clang-lto \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPAL_CI_NO_GAME=ON \
+            -DPAL_USE_CLANG=ON \
+            -DPAL_ENABLE_LTO=ON \
+            -DPAL_LTO_MODE=FULL \
+            -DPAL_WARNINGS_AS_ERRORS=ON
+          cmake --build build-clang-lto -j
+          ctest --test-dir build-clang-lto --output-on-failure
+      - name: Run Clang source-based code coverage gate (>= 90% first-party lines)
+        run: ./scripts/run_coverage.sh --build-dir build-cov --min-line-pct 90

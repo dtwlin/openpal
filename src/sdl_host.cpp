@@ -27,6 +27,9 @@ MachineConfig make_machine_config(const HostOptions& opts) {
   cfg.skip_intro = opts.skip_intro;
   cfg.mouse_warp = opts.mouse_warp;
   cfg.font_scale_mode = opts.font_scale_mode;
+  cfg.music_mode = opts.music_mode;
+  cfg.soundfont_path = opts.soundfont_path;
+  cfg.midi_synth = opts.midi_synth;
   cfg.speed_multiplier = opts.speed_multiplier;
   cfg.music_vol = opts.music_vol;
   cfg.sfx_vol = opts.sfx_vol;
@@ -188,7 +191,7 @@ bool SdlHost::init_sdl() {
   }
 
   if (!headless) {
-    open_audio_device(true, false);
+    open_audio_device(true, /*start_paused=*/true);
     open_first_gamepad();
     rebuild_hardware_cursor();
   }
@@ -223,6 +226,8 @@ void SdlHost::shutdown_sdl() {
     SDL_CloseAudioDevice(audio_dev_);
     audio_dev_ = 0;
   }
+  machine_.audio().set_output_enabled(false);
+  machine_.audio().reset_midi();
   if (color_cursor_) {
     SDL_Cursor* def_cur = SDL_GetDefaultCursor();
     if (def_cur) {
@@ -356,6 +361,9 @@ int SdlHost::run_interactive() {
       .drain_audio = false,
       .profiling = profiler_.enabled(),
   };
+  if (audio_dev_ != 0) {
+    SDL_PauseAudioDevice(audio_dev_, 0);
+  }
   const bool use_gpu = (render_backend_ == RenderBackendKind::OpenGL33);
   if (use_gpu) {
     emu_thread_.start(session_, gpu_mailbox_, cmd_queue_, loop_opts);
