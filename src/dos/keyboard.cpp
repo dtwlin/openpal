@@ -5,6 +5,7 @@ namespace pal {
 void Keyboard8042::reset() {
   queue_.clear();
   key_down_.fill(false);
+  keys_down_count_ = 0;
   data_latch_ = 0x00u;
   output_full_ = false;
 }
@@ -14,7 +15,10 @@ void Keyboard8042::push_scancode(std::uint8_t scancode_7bit, bool pressed) {
   if (sc == 0u) {
     return;
   }
-  key_down_[sc] = pressed;
+  if (key_down_[sc] != pressed) {
+    key_down_[sc] = pressed;
+    keys_down_count_ += pressed ? 1 : -1;
+  }
   const std::uint8_t byte = pressed ? sc : static_cast<std::uint8_t>(sc | 0x80u);
   if (queue_.size() >= kMaxQueue) {
     queue_.pop_front();

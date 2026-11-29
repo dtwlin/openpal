@@ -33,6 +33,9 @@ class MouseHle {
 
   int x() const { return x_; }
   int y() const { return y_; }
+  // Live physical button state only (`latched_buttons_` is drained solely by
+  // INT 33h AX=0003h, which keyboard-only games like PAL!.EXE never call).
+  bool any_button_down() const noexcept { return live_buttons_ != 0u; }
   bool cursor_visible() const { return hide_depth_ <= 0; }
   const DosCursorShape& cursor_shape() const { return cursor_shape_; }
 

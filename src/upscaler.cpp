@@ -705,7 +705,7 @@ UpscaleDirtyRect PixelUpscaler::upscale_from_video(
     canvas_.assign(needed_px, 0xFF000000u);
   }
 
-  const auto& pal = video.latched_palette_argb();
+  const auto& pal = video.display_palette_argb();
   ensure_dist_lut(pal);
   rect.resized = mode_dirty_;
   mode_dirty_ = false;

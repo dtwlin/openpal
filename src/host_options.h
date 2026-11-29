@@ -26,6 +26,7 @@ struct HostOptions {
   bool skip_intro = false;
   bool mouse_warp = true;
   FontScaleMode font_scale_mode = FontScaleMode::Unscaled;
+  bool smooth_fade = true;     // 60-144 Hz 24-bit VGA palette crossfades
   bool wasd_movement = false;  // Opt-in; default preserves PAL's native A/W/S/E/R/F/Q
   int speed_multiplier = 1;
   int music_vol = 100;

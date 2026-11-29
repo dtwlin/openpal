@@ -201,7 +201,8 @@ void GlRenderer::reset_tracking() noexcept {
   uploaded_src_w_ = 0;
   uploaded_src_h_ = 0;
   uploaded_vram_gen_ = 0;
-  uploaded_palette_gen_ = 0;
+  uploaded_palette_valid_ = false;
+  last_use_text_ = false;
   uploaded_glyph_gen_ = 0;
   uploaded_text_epoch_ = 0;
   uploaded_text_gen_ = 0;
@@ -394,7 +395,8 @@ std::uint64_t GlRenderer::upload_subrects_or_full(
 }
 
 GlRenderer::UploadResult GlRenderer::upload_and_compose(
-    const GpuFrameMailbox::Slot& slot) {
+    const GpuFrameMailbox::Slot& slot,
+    const std::array<std::uint32_t, 256>* palette_override) {
   UploadResult res{};
   if (!initialized_) {
     return res;
@@ -426,13 +428,22 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
   }
 
   // 2) 256x1 Palette texture upload (GL_RGBA8UI, 1024 bytes when changed).
-  if (slot.palette_gen > uploaded_palette_gen_ || composed_gen_ == 0u) {
+  const auto& eff_palette =
+      (palette_override != nullptr) ? *palette_override : slot.palette_argb;
+  const bool pal_dirty = !uploaded_palette_valid_ || composed_gen_ == 0u ||
+                         eff_palette != uploaded_palette_argb_;
+  if (pal_dirty) {
+    gl_.ActiveTexture(kGlTexture0);
     gl_.BindTexture(kGlTexture2D, tex_palette_);
     gl_.PixelStorei(kGlUnpackAlignment, 4);
+    gl_.PixelStorei(kGlUnpackRowLength, 0);
+    gl_.PixelStorei(kGlUnpackSkipPixels, 0);
+    gl_.PixelStorei(kGlUnpackSkipRows, 0);
     gl_.TexSubImage2D(kGlTexture2D, 0, 0, 0, 256, 1, kGlRgbaInteger,
-                      kGlUnsignedByte, slot.palette_argb.data());
+                      kGlUnsignedByte, eff_palette.data());
     res.uploaded_texels += 256u;
-    uploaded_palette_gen_ = slot.gen;
+    uploaded_palette_argb_ = eff_palette;
+    uploaded_palette_valid_ = true;
   }
 
   // 3) Incremental 320x200 per-pixel glyph mask upload (GL_R8UI).
@@ -475,8 +486,9 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
   }
 
   // 5) Decide Pass 1 recompose region (full vs scissored dirty rects + 2px halo).
-  bool need_full_compose =
-      (composed_gen_ == 0u || slot.full_recompose_gen > composed_gen_);
+  bool need_full_compose = pal_dirty || composed_gen_ == 0u ||
+                           slot.full_recompose_gen > composed_gen_ ||
+                           use_text != last_use_text_;
   if (!need_full_compose) {
     const int out_tile_px = VgaMode13Video::kTileSize * slot.scale;
     const int halo_px = (slot.mode == UpscaleMode::Nearest ||
@@ -557,10 +569,56 @@ GlRenderer::UploadResult GlRenderer::upload_and_compose(
   gl_.UseProgram(0u);
   gl_.BindFramebuffer(kGlFramebuffer, 0u);
 
+  last_use_text_ = use_text;
   composed_gen_ = slot.gen;
   res.ok = true;
   res.recomposed = true;
   return res;
+}
+
+bool GlRenderer::recompose_with_palette(
+    const std::array<std::uint32_t, 256>& palette_argb) {
+  if (!initialized_ || composed_gen_ == 0u || composed_w_ <= 0 ||
+      composed_h_ <= 0 || tex_composed_ == 0u || fbo_composed_ == 0u ||
+      cached_u_src_w_ <= 0 || cached_u_src_h_ <= 0 || cached_u_scale_ <= 0 ||
+      cached_u_mode_ < 0 || cached_u_glyph_active_ < 0 ||
+      cached_u_text_active_ < 0) {
+    return false;
+  }
+  if (uploaded_palette_valid_ && palette_argb == uploaded_palette_argb_) {
+    return false;
+  }
+  gl_.ActiveTexture(kGlTexture0);
+  gl_.BindTexture(kGlTexture2D, tex_palette_);
+  gl_.PixelStorei(kGlUnpackAlignment, 4);
+  gl_.PixelStorei(kGlUnpackRowLength, 0);
+  gl_.PixelStorei(kGlUnpackSkipPixels, 0);
+  gl_.PixelStorei(kGlUnpackSkipRows, 0);
+  gl_.TexSubImage2D(kGlTexture2D, 0, 0, 0, 256, 1, kGlRgbaInteger,
+                    kGlUnsignedByte, palette_argb.data());
+  uploaded_palette_argb_ = palette_argb;
+  uploaded_palette_valid_ = true;
+
+  gl_.BindFramebuffer(kGlFramebuffer, fbo_composed_);
+  gl_.Viewport(0, 0, composed_w_, composed_h_);
+  gl_.UseProgram(prog_compose_);
+  gl_.ActiveTexture(kGlTexture0 + 0u);
+  gl_.BindTexture(kGlTexture2D, tex_vram_);
+  gl_.ActiveTexture(kGlTexture0 + 1u);
+  gl_.BindTexture(kGlTexture2D, tex_palette_);
+  gl_.ActiveTexture(kGlTexture0 + 2u);
+  gl_.BindTexture(kGlTexture2D, tex_glyph_);
+  gl_.ActiveTexture(kGlTexture0 + 3u);
+  gl_.BindTexture(kGlTexture2D,
+                  last_use_text_ ? tex_text_4x_ : tex_dummy_rgba8ui_);
+  gl_.ActiveTexture(kGlTexture0);
+  gl_.BindVertexArray(vao_);
+  gl_.Disable(kGlScissorTest);
+  gl_.DrawArrays(kGlTriangles, 0, 3);
+  gl_.BindVertexArray(0u);
+  gl_.UseProgram(0u);
+  gl_.BindFramebuffer(kGlFramebuffer, 0u);
+  return true;
 }
 
 void GlRenderer::present(int drawable_w, int drawable_h, int vp_x, int vp_y,

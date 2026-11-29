@@ -48,6 +48,7 @@
 #include "gpu/gpu_frame_mailbox.h"
 #include "host_channel.h"
 #include "machine.h"
+#include "palette_smoother.h"
 #include "present_tracker.h"
 #include "render_policy.h"
 #include "runtime_cli.h"
@@ -2807,8 +2808,15 @@ struct SdlHostTestPeer {
         ev.window.event = SDL_WINDOWEVENT_RESIZED;
         host.cached_cursor_scale_ = 0;
         push_ev(ev);
+        ev.window.event = SDL_WINDOWEVENT_DISPLAY_CHANGED;
+        push_ev(ev);
         ev.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
         push_ev(ev);
+#if SDL_VERSION_ATLEAST(2, 0, 9)
+        ev = SDL_Event{};
+        ev.type = SDL_DISPLAYEVENT;
+        push_ev(ev);
+#endif
 
         ev = SDL_Event{};
         ev.type = SDL_MOUSEMOTION;
@@ -2918,18 +2926,95 @@ struct SdlHostTestPeer {
       gslot.full_recompose_gen = 1u;
       gslot.status.mode = UpscaleMode::Xbr4x;
       if (safe_dummy_swap) {
+        host.gpu_palette_smoother_.set_enabled(true);
+        host.gpu_palette_smoother_.reset();
+        host.gpu_last_slot_gen_ = 0u;
+        gslot.palette_argb.fill(0xFF000000u);
         EXT_TRUE(host.present_gpu_slot(gslot));
+        // Step 1 of fade-in triggers GPU palette smoother and step_gpu_palette_fade()
+        gslot.gen = 2u;
+        gslot.palette_gen = 2u;
+        gslot.full_recompose_gen = 2u;
+        gslot.palette_argb.fill(0xFF101010u);
+        EXT_TRUE(host.present_gpu_slot(gslot));
+        EXT_TRUE(host.gpu_palette_smoother_.is_animating());
+        host.host_clock_epoch_ -= std::chrono::milliseconds(30);
+        EXT_TRUE(host.step_gpu_palette_fade());
+        // Advancing past fade duration finishes cleanly and uploads final palette
+        host.host_clock_epoch_ -= std::chrono::milliseconds(100);
+        EXT_TRUE(host.step_gpu_palette_fade());
+        EXT_TRUE(!host.gpu_palette_smoother_.is_animating());
+        // Deterministic post-completion call is always a no-op
+        EXT_TRUE(!host.step_gpu_palette_fade());
+        // Same-palette recompose_with_palette is idempotent no-op
+        EXT_TRUE(!host.gl_renderer_->recompose_with_palette(gslot.palette_argb));
+        // reset_tracking() invalidates Pass 1 state -> recompose_with_palette must refuse
+        host.gl_renderer_->reset_tracking();
+        std::array<std::uint32_t, 256> post_reset_pal{};
+        post_reset_pal.fill(0xFF334455u);
+        EXT_TRUE(!host.gl_renderer_->recompose_with_palette(post_reset_pal));
+        host.gpu_palette_smoother_.set_enabled(false);
       } else {
         EXT_TRUE(host.gl_renderer_->upload_and_compose(gslot).ok);
+        std::array<std::uint32_t, 256> pal_ov{};
+        pal_ov.fill(0xFF223344u);
+        EXT_TRUE(host.gl_renderer_->recompose_with_palette(pal_ov));
+        EXT_TRUE(!host.gl_renderer_->recompose_with_palette(pal_ov));
+        host.gl_renderer_->reset_tracking();
+        pal_ov.fill(0xFF334455u);
+        EXT_TRUE(!host.gl_renderer_->recompose_with_palette(pal_ov));
       }
       // Failure fallback in present_gpu_slot (returns before SDL_GL_SwapWindow)
       gst.fbo_status = 0x8CD6u;
-      gslot.gen = 2u;
+      gslot.gen = 3u;
       gslot.out_w = 640;
       gslot.out_h = 400;
       gslot.mode = UpscaleMode::Xbr2x;
       EXT_TRUE(!host.present_gpu_slot(gslot));
       gst.fbo_status = gpu::kGlFramebufferComplete;
+
+      // Verify configure_palette_smoothing routing matrix
+      host.opts_.smooth_fade = true;
+      host.opts_.deterministic = false;
+      host.opts_.font_scale_mode = FontScaleMode::Unscaled;
+      host.render_backend_ = RenderBackendKind::OpenGL33;
+      host.configure_palette_smoothing();
+      EXT_TRUE(host.gpu_palette_smoother_.enabled());
+      EXT_TRUE(!host.session_.smooth_fade_enabled());
+
+      host.opts_.font_scale_mode = FontScaleMode::Scaled;
+      host.configure_palette_smoothing();
+      EXT_TRUE(host.gpu_palette_smoother_.enabled());
+      EXT_TRUE(!host.session_.smooth_fade_enabled());
+
+      host.opts_.font_scale_mode = FontScaleMode::Hd4x;
+      host.configure_palette_smoothing();
+      EXT_TRUE(!host.gpu_palette_smoother_.enabled());
+      EXT_TRUE(host.session_.smooth_fade_enabled());
+
+      host.opts_.font_scale_mode = FontScaleMode::Unscaled;
+      host.render_backend_ = RenderBackendKind::SdlRenderer;
+      host.configure_palette_smoothing();
+      EXT_TRUE(!host.gpu_palette_smoother_.enabled());
+      EXT_TRUE(host.session_.smooth_fade_enabled());
+
+      host.opts_.smooth_fade = false;
+      host.render_backend_ = RenderBackendKind::OpenGL33;
+      host.configure_palette_smoothing();
+      EXT_TRUE(!host.gpu_palette_smoother_.enabled());
+      EXT_TRUE(!host.session_.smooth_fade_enabled());
+
+      host.render_backend_ = RenderBackendKind::SdlRenderer;
+      host.configure_palette_smoothing();
+      EXT_TRUE(!host.gpu_palette_smoother_.enabled());
+      EXT_TRUE(!host.session_.smooth_fade_enabled());
+
+      host.opts_.smooth_fade = true;
+      host.opts_.deterministic = true;
+      host.configure_palette_smoothing();
+      EXT_TRUE(!host.gpu_palette_smoother_.enabled());
+      EXT_TRUE(!host.session_.smooth_fade_enabled());
+      host.opts_.deterministic = false;
 
       host.gl_renderer_->shutdown();
       EXT_EQ(gst.live_objects.size(), 0u);
@@ -3015,6 +3100,786 @@ struct SdlHostTestPeer {
 
 }  // namespace pal
 
+void test_idle_yielding_and_smooth_fade() {
+  using namespace pal;
+  // 1. Audio I/O activity, Keyboard8042 any_key_down, MouseHle any_button_down
+  {
+    MixedAudio audio;
+    EXT_EQ(audio.consume_io_activity(), 0u);
+    audio.port_out8(0x0388u, 0x01u);
+    audio.port_out8(0x0389u, 0x20u);
+    audio.port_out8(0x0388u, 0x02u, /*count_activity=*/false);
+    EXT_EQ(audio.consume_io_activity(), 2u);
+    EXT_EQ(audio.consume_io_activity(), 0u);
+
+    Keyboard8042 kbd;
+    EXT_TRUE(!kbd.any_key_down());
+    kbd.push_scancode(0x39u, true);
+    EXT_TRUE(kbd.any_key_down());
+    kbd.push_scancode(0x39u, true);  // duplicate press keeps count accurate
+    EXT_TRUE(kbd.any_key_down());
+    kbd.push_scancode(0x39u, false);
+    EXT_TRUE(!kbd.any_key_down());
+    kbd.push_scancode(0x48u, true);
+    kbd.push_scancode(0x50u, true);
+    kbd.release_all_keys();
+    EXT_TRUE(!kbd.any_key_down());
+    kbd.push_scancode(0x1Cu, true);
+    kbd.reset();
+    EXT_TRUE(!kbd.any_key_down());
+
+    MouseHle mouse;
+    EXT_TRUE(!mouse.any_button_down());
+    mouse.set_button(0, true);
+    EXT_TRUE(mouse.any_button_down());
+    mouse.set_button(0, false);
+    // Physical button release clears any_button_down() immediately even before
+    // INT 33h AX=0003h drains latched_buttons_ (PAL!.EXE never calls INT 33h).
+    EXT_TRUE(!mouse.any_button_down());
+    mouse.reset();
+    EXT_TRUE(!mouse.any_button_down());
+  }
+
+  // 2. PAL-aware timer spin-loop yielding (`PAL_Delay` & `PAL_WaitFrame`),
+  //    direct keyboard-poll yielding (`PAL_UpdateKeyState` INT 0xF9),
+  //    IRQ stale-yield clearing, audio EOI isolation, and 60 Hz intro-skip pacing.
+  {
+    ExtTempDir td("pal_cov_idle_");
+    const auto gdir = td.path / "game";
+    const auto sdir = td.path / "saves";
+    std::filesystem::create_directories(gdir);
+    std::filesystem::create_directories(sdir);
+
+    // Tiny .COM that simply spins forever after we relocate PC to our test stubs.
+    const std::vector<std::uint8_t> com = {0xEB, 0xFE};
+    ext_write_bytes(gdir / "IDLE.COM", com);
+
+    MachineConfig cfg;
+    cfg.game_dir = gdir;
+    cfg.save_dir = sdir;
+    cfg.exe_name = "IDLE.COM";
+    X86Machine m(cfg);
+    EXT_TRUE(m.boot("IDLE.COM"));
+
+    // Place synthetic INT 08h tick handler + PAL_Delay + PAL_WaitFrame in seg 0x3000.
+    constexpr std::uint16_t kTimerSeg = 0x3000u;
+    const std::uint32_t tbase = static_cast<std::uint32_t>(kTimerSeg) << 4;
+    // INT 08h ISR at 3000:14A3 containing verified 14-byte kPalTickSig + EOI + IRET.
+    constexpr std::uint8_t kIsr08[] = {
+        0x50u,  // push ax
+        0x2Eu, 0xFFu, 0x06u, 0x99u, 0x15u,  // inc word ptr cs:[1599h]
+        0x2Eu, 0xA1u, 0x9Bu, 0x15u,         // mov ax, cs:[159Bh]
+        0x40u,                              // inc ax
+        0x2Eu, 0xA3u, 0x9Bu, 0x15u,         // mov cs:[159Bh], ax
+        0xB0u, 0x20u, 0xE6u, 0x20u,         // mov al, 0x20; out 0x20, al
+        0x58u, 0xCFu,                       // pop ax; iret
+    };
+    std::memcpy(m.guest_ram() + tbase + 0x14A3u, kIsr08, sizeof(kIsr08));
+    // Secondary INT 08h ISR at 3000:14D0 that writes OPL2 port 0x0388 while pic_isr_ != 0
+    constexpr std::uint8_t kIsr08Audio[] = {
+        0x50u, 0x52u,                       // push ax; push dx
+        0x2Eu, 0xFFu, 0x06u, 0x99u, 0x15u,  // inc word ptr cs:[1599h]
+        0xBAu, 0x88u, 0x03u, 0xB0u, 0x01u, 0xEEu,  // mov dx, 0x388; mov al, 1; out dx, al
+        0xB0u, 0x20u, 0xE6u, 0x20u,         // mov al, 0x20; out 0x20, al
+        0x5Au, 0x58u, 0xCFu,                // pop dx; pop ax; iret
+    };
+    std::memcpy(m.guest_ram() + tbase + 0x14D0u, kIsr08Audio, sizeof(kIsr08Audio));
+    // Tertiary INT 08h ISR at 3000:1500 calling PAL_UpdateKeyState (3100:01A4) 3x
+    // with IF=1 while pic_isr_==0x01 (must NOT yield!), writing sentinel 0x42 to 3200:0010.
+    constexpr std::uint8_t kIsr08KeyPoll[] = {
+        0xFBu, 0x50u, 0x51u, 0x06u,         // sti; push ax; push cx; push es
+        0xB9u, 0x03u, 0x00u,                // mov cx, 3
+        0x51u,                              // push cx
+        0xB8u, 0x00u, 0x32u, 0x50u,         // mov ax, 0x3200; push ax
+        0x33u, 0xC0u, 0x50u,                // xor ax, ax; push ax
+        0x9Au, 0xA4u, 0x01u, 0x00u, 0x31u,  // call far 3100:01A4
+        0x59u,                              // pop cx
+        0xE2u, 0xF0u,                       // loop 0x1507
+        0xB8u, 0x00u, 0x32u, 0x8Eu, 0xC0u,  // mov ax, 0x3200; mov es, ax
+        0x26u, 0xC6u, 0x06u, 0x10u, 0x00u, 0x42u,  // mov byte ptr es:[0010h], 0x42
+        0xB0u, 0x20u, 0xE6u, 0x20u,         // EOI
+        0x07u, 0x59u, 0x58u, 0xCFu,         // pop es; pop cx; pop ax; iret
+    };
+    std::memcpy(m.guest_ram() + tbase + 0x1500u, kIsr08KeyPoll, sizeof(kIsr08KeyPoll));
+    // PAL_Delay spin at 3000:1417: cmp ax, cs:[1599h]; jg -7; jmp $
+    constexpr std::uint8_t kDelaySpin[] = {
+        0x2Eu, 0x3Bu, 0x06u, 0x99u, 0x15u, 0x7Fu, 0xF9u, 0xEBu, 0xFEu,
+    };
+    std::memcpy(m.guest_ram() + tbase + 0x1417u, kDelaySpin, sizeof(kDelaySpin));
+    // PAL_WaitFrame spin at 3000:1438: cmp cx, cs:[1599h]; ja -7; jmp $
+    constexpr std::uint8_t kWaitSpin[] = {
+        0x2Eu, 0x3Bu, 0x0Eu, 0x99u, 0x15u, 0x77u, 0xF9u, 0xEBu, 0xFEu,
+    };
+    std::memcpy(m.guest_ram() + tbase + 0x1438u, kWaitSpin, sizeof(kWaitSpin));
+    auto set_ivt08 = [&](std::uint16_t seg, std::uint16_t off) {
+      m.guest_ram()[0x08u * 4u + 0u] = static_cast<std::uint8_t>(off & 0xFFu);
+      m.guest_ram()[0x08u * 4u + 1u] = static_cast<std::uint8_t>(off >> 8);
+      m.guest_ram()[0x08u * 4u + 2u] = static_cast<std::uint8_t>(seg & 0xFFu);
+      m.guest_ram()[0x08u * 4u + 3u] = static_cast<std::uint8_t>(seg >> 8);
+    };
+    set_ivt08(kTimerSeg, 0x14A3u);
+
+    // Place synthetic INT 09h + PAL_UpdateKeyState (with non-0xA4 offset to
+    // verify wildcarded signature matching!) in seg 0x3100.
+    constexpr std::uint16_t kKeySeg = 0x3100u;
+    const std::uint32_t kbase = static_cast<std::uint32_t>(kKeySeg) << 4;
+    // Minimal INT 09h ISR at 3100:006E: push ax; in al, 0x60; mov al, 0x20; out 0x20, al; pop ax; iret
+    constexpr std::uint8_t kIsr09[] = {
+        0x50u, 0xE4u, 0x60u, 0xB0u, 0x20u, 0xE6u, 0x20u, 0x58u, 0xCFu,
+    };
+    std::memcpy(m.guest_ram() + kbase + 0x006Eu, kIsr09, sizeof(kIsr09));
+    // PAL_UpdateKeyState at 3100:01A4 (uses 0x00B8 wildcard offset) -> clean retf 4
+    constexpr std::uint8_t kKeyPollFn[] = {
+        0x55u, 0x8Bu, 0xECu, 0x1Eu, 0x06u, 0x56u, 0x57u, 0xFCu,
+        0xC4u, 0x7Eu, 0x06u, 0x0Eu, 0x1Fu, 0xBEu, 0xB8u, 0x00u,
+        0xA5u, 0xB9u, 0x6Cu, 0x00u, 0xFAu, 0xADu, 0x26u, 0x8Bu,
+        0x15u, 0x0Au, 0xC0u, 0xFBu, 0x5Fu, 0x5Eu, 0x07u, 0x1Fu,
+        0x5Du, 0xCAu, 0x04u, 0x00u,
+    };
+    std::memcpy(m.guest_ram() + kbase + 0x01A4u, kKeyPollFn, sizeof(kKeyPollFn));
+    // Caller loop at 3100:0300: push 0x3200; push 0x0000; push cs; call 0x01A4; jmp 0x0300
+    constexpr std::uint8_t kKeyLoop[] = {
+        0xB8u, 0x00u, 0x32u, 0x50u,  // mov ax, 0x3200; push ax
+        0x33u, 0xC0u, 0x50u,         // xor ax, ax; push ax
+        0x0Eu,                       // push cs
+        0xE8u, 0x99u, 0xFEu,         // call 0x01A4
+        0xEBu, 0xF3u,                // jmp 0x0300
+    };
+    std::memcpy(m.guest_ram() + kbase + 0x0300u, kKeyLoop, sizeof(kKeyLoop));
+    // CLI-guarded caller loop at 3100:0320 (IF == 0 on INT 0xF9 -> must NOT yield)
+    constexpr std::uint8_t kKeyLoopCli[] = {
+        0xFAu,                       // cli
+        0xB8u, 0x00u, 0x32u, 0x50u,  // mov ax, 0x3200; push ax
+        0x33u, 0xC0u, 0x50u,         // xor ax, ax; push ax
+        0x0Eu,                       // push cs
+        0xE8u, 0x78u, 0xFEu,         // call 0x01A4
+        0xEBu, 0xF2u,                // jmp 0x0320
+    };
+    std::memcpy(m.guest_ram() + kbase + 0x0320u, kKeyLoopCli, sizeof(kKeyLoopCli));
+    // Mainline OPL2 audio-active caller loop at 3100:0340 (must survive INT 08h EOI)
+    constexpr std::uint8_t kKeyLoopAudio[] = {
+        0xBAu, 0x88u, 0x03u, 0xB0u, 0x01u, 0xEEu,  // mov dx, 0x388; mov al, 1; out dx, al
+        0xB8u, 0x00u, 0x32u, 0x50u,                // mov ax, 0x3200; push ax
+        0x33u, 0xC0u, 0x50u,                       // xor ax, ax; push ax
+        0x0Eu,                                     // push cs
+        0xE8u, 0x53u, 0xFEu,                       // call 0x01A4
+        0xEBu, 0xEDu,                              // jmp 0x0340
+    };
+    std::memcpy(m.guest_ram() + kbase + 0x0340u, kKeyLoopAudio, sizeof(kKeyLoopAudio));
+    // 2-IRQ wake-to-VRAM-work loop at 3100:0700 (disjoint from 3000:1400..159C):
+    // polls INT 0xF9 until [3000:1599] >= 2, then fills 10000 bytes (40k instrs
+    // > 6 slices) at 0xA000:0000 with 0x5A, then jmp $.
+    constexpr std::uint8_t kWakeWorkLoop[] = {
+        0xB8u, 0x00u, 0x32u, 0x50u,                 // mov ax, 0x3200; push ax
+        0x33u, 0xC0u, 0x50u,                        // xor ax, ax; push ax
+        0x0Eu,                                      // push cs
+        0xE8u, 0x99u, 0xFAu,                        // call 0x01A4 (01A4 - 070B = FA99)
+        0xB8u, 0x00u, 0x30u, 0x8Eu, 0xC0u,          // mov ax, 0x3000; mov es, ax
+        0x26u, 0x83u, 0x3Eu, 0x99u, 0x15u, 0x02u,   // cmp word ptr es:[1599h], 2
+        0x72u, 0xE8u,                               // jb 0x0700
+        0xB8u, 0x00u, 0xA0u, 0x8Eu, 0xC0u,          // mov ax, 0xA000; mov es, ax
+        0x33u, 0xFFu,                               // xor di, di
+        0xB9u, 0x10u, 0x27u,                        // mov cx, 10000
+        0xB0u, 0x5Au,                               // mov al, 0x5A
+        0x26u, 0x88u, 0x05u,                        // mov es:[di], al
+        0x47u, 0x49u, 0x75u, 0xF9u,                 // inc di; dec cx; jnz 0x0724
+        0xEBu, 0xFEu,                               // jmp $
+    };
+    std::memcpy(m.guest_ram() + kbase + 0x0700u, kWakeWorkLoop, sizeof(kWakeWorkLoop));
+    // Point IVT[09h] to 3100:006E.
+    m.guest_ram()[0x09u * 4u + 0u] = 0x6Eu;
+    m.guest_ram()[0x09u * 4u + 1u] = 0x00u;
+    m.guest_ram()[0x09u * 4u + 2u] = 0x00u;
+    m.guest_ram()[0x09u * 4u + 3u] = 0x31u;
+
+    // Trigger Mode 13h hook discovery via 1 short frame.
+    m.video().reset_mode(0x13u, true);
+    m.run_frame(0.001, 0.001);
+    EXT_TRUE(m.pal_hooks_installed());
+    EXT_TRUE(m.pal_idle_hooks_installed());
+    EXT_EQ(m.guest_ram()[kbase + 0x01A4u], 0xCDu);
+    EXT_EQ(m.guest_ram()[kbase + 0x01A5u], 0xF9u);
+
+    auto write_tick_a = [&](std::uint16_t v) {
+      m.guest_ram()[tbase + 0x1599u] = static_cast<std::uint8_t>(v & 0xFFu);
+      m.guest_ram()[tbase + 0x159Au] = static_cast<std::uint8_t>(v >> 8);
+    };
+
+    // 2a. PAL_Delay spin (`AX > tick_a`): yields `Idle` with `!is_waiting_for_input()`
+    write_tick_a(0u);
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kTimerSeg);
+    m.emu()->x86.R_EIP = 0x1417u;
+    m.emu()->x86.R_AX = 10u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.001, 0.012);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+    EXT_TRUE(!m.is_waiting_for_input());
+    EXT_TRUE(m.last_frame_stats().guest_instrs <= 12000u);
+
+    // PAL_Delay signed wraparound: tick_a = -1 (0xFFFF), AX = +1 -> still waiting (Idle)
+    write_tick_a(0xFFFFu);
+    m.emu()->x86.R_EIP = 0x1417u;
+    m.emu()->x86.R_AX = 0x0001u;
+    m.run_frame(0.001, 0.012);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+    EXT_TRUE(!m.is_waiting_for_input());
+
+    // PAL_Delay signed boundary: tick_a = +32767 (0x7FFF), AX = -32768 (0x8000) -> exits!
+    write_tick_a(0x7FFFu);
+    m.emu()->x86.R_EIP = 0x1417u;
+    m.emu()->x86.R_AX = 0x8000u;
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_EQ(m.emu()->x86.R_IP, 0x141Eu);
+
+    // Segment-aliasing guard (`R_CS != pal_tick_seg_`): same linear PC 0x31417 via 3100:0417
+    m.guest_ram()[kbase + 0x1599u] = 0u;
+    m.guest_ram()[kbase + 0x159Au] = 0u;
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kKeySeg);
+    m.emu()->x86.R_EIP = 0x0417u;
+    m.emu()->x86.R_AX = 10u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+
+    // 2b. PAL_Delay exiting (`AX <= tick_a`): does NOT falsely yield!
+    write_tick_a(0u);
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kTimerSeg);
+    m.emu()->x86.R_AX = 0u;
+    m.emu()->x86.R_EIP = 0x1417u;
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_EQ(m.emu()->x86.R_IP, 0x141Eu);  // exited cmp/jg onto `jmp $`
+
+    // 2c. PAL_WaitFrame spin (`CX > tick_a` unsigned): yields `Idle` with `!is_waiting_for_input()`,
+    //     handles 16-bit unsigned wraparound & exit, and runs full budget under `--deterministic`.
+    write_tick_a(0u);
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kTimerSeg);
+    m.emu()->x86.R_EIP = 0x1438u;
+    m.emu()->x86.R_CX = 5u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.001, 0.012);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+    EXT_TRUE(!m.is_waiting_for_input());
+    EXT_TRUE(m.last_frame_stats().guest_instrs <= 12000u);
+
+    // Unsigned boundary: tick_a = 0x7FFF, CX = 0x8000 -> `ja` loops -> Idle
+    write_tick_a(0x7FFFu);
+    m.emu()->x86.R_EIP = 0x1438u;
+    m.emu()->x86.R_CX = 0x8000u;
+    m.run_frame(0.001, 0.012);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+    EXT_TRUE(!m.is_waiting_for_input());
+
+    // Unsigned wraparound: tick_a = 0xFFFF, CX = 0x0001 -> `ja` exits -> Budget
+    write_tick_a(0xFFFFu);
+    m.emu()->x86.R_EIP = 0x1438u;
+    m.emu()->x86.R_CX = 0x0001u;
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_EQ(m.emu()->x86.R_IP, 0x143Fu);
+
+    // Equal exit: tick_a = 5, CX = 5 -> `ja` exits -> Budget
+    write_tick_a(5u);
+    m.emu()->x86.R_EIP = 0x1438u;
+    m.emu()->x86.R_CX = 5u;
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_EQ(m.emu()->x86.R_IP, 0x143Fu);
+
+    // Deterministic bypass on PAL_WaitFrame
+    write_tick_a(0u);
+    m.emu()->x86.R_EIP = 0x1438u;
+    m.emu()->x86.R_CX = 5u;
+    m.set_deterministic(true);
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    m.set_deterministic(false);
+
+    // 2d. PAL_UpdateKeyState (`INT 0xF9`) quiescent loop yields cleanly with
+    //     `is_waiting_for_input()`, respects key/mouse/IF/pic_isr/activity/deterministic guards.
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kKeySeg);
+    m.emu()->x86.R_EIP = 0x0300u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.001, 0.012);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+    EXT_TRUE(m.is_waiting_for_input());
+    EXT_TRUE(m.last_frame_stats().guest_instrs <= 18000u);
+
+    // Deterministic bypass on INT 0xF9
+    m.set_deterministic(true);
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_TRUE(!m.is_waiting_for_input());
+    m.set_deterministic(false);
+
+    // Held key suppresses yield
+    m.inject_key_scancode(0x48u, true);
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    m.release_all_keys();
+    // Drain the key-up scancode via 1 short frame before testing mouse
+    m.run_frame(0.001, 0.002);
+
+    // Held mouse button suppresses yield; click+release resumes idle yielding
+    // immediately while INT 33h AX=0003h still observes the latched click!
+    m.mouse().set_button(0, true);
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    m.mouse().set_button(0, false);
+    EXT_TRUE(!m.mouse().any_button_down());
+    m.run_frame(0.001, 0.012);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+    EXT_TRUE(m.is_waiting_for_input());
+    {
+      bool was_poll = false;
+      m.emu()->x86.R_AX = 0x0003u;
+      m.mouse().handle_int33(m.emu(), was_poll);
+      EXT_TRUE((m.emu()->x86.R_BX & 1u) != 0u);  // latched click preserved for INT 33h
+      m.emu()->x86.R_AX = 0x0003u;
+      m.mouse().handle_int33(m.emu(), was_poll);
+      EXT_TRUE((m.emu()->x86.R_BX & 1u) != 0u);  // 2-poll latch still visible on poll #2
+      m.emu()->x86.R_AX = 0x0003u;
+      m.mouse().handle_int33(m.emu(), was_poll);
+      EXT_EQ(m.emu()->x86.R_BX, 0u);  // drained after 2 polls
+    }
+    m.mouse().reset();
+
+    // IF == 0 (CLI) suppresses INT 0xF9 yield
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kKeySeg);
+    m.emu()->x86.R_EIP = 0x0320u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.001, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_TRUE(!m.is_waiting_for_input());
+
+    // Program PIT ch0 to ~100 Hz (divisor 11932 -> 10 ms period) via guest port I/O
+    {
+      constexpr std::uint8_t kSetPit100Hz[] = {
+          0xB0u, 0x36u, 0xE6u, 0x43u,  // mov al, 0x36; out 0x43, al
+          0xB0u, 0x9Cu, 0xE6u, 0x40u,  // mov al, 0x9C; out 0x40, al
+          0xB0u, 0x2Eu, 0xE6u, 0x40u,  // mov al, 0x2E; out 0x40, al
+      };
+      std::memcpy(m.guest_ram() + kbase + 0x0380u, kSetPit100Hz,
+                  sizeof(kSetPit100Hz));
+      x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kKeySeg);
+      m.emu()->x86.R_EIP = 0x0380u;
+      m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+      m.step_instructions(6u);
+    }
+
+    // pic_isr_ != 0 suppresses INT 0xF9 yield even when ISR re-enables IF
+    m.guest_ram()[(0x3200u << 4) + 0x0010u] = 0u;
+    set_ivt08(kTimerSeg, 0x1500u);
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kTimerSeg);
+    m.emu()->x86.R_EIP = 0x141Eu;  // `jmp $`
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.015, 0.005);
+    EXT_EQ(m.guest_ram()[(0x3200u << 4) + 0x0010u], 0x42u);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_TRUE(!m.is_waiting_for_input());
+
+    // Audio I/O inside INT 08h ISR (`pic_isr_ != 0`) is ignored -> quiescent loop yields!
+    set_ivt08(kTimerSeg, 0x14D0u);
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kKeySeg);
+    m.emu()->x86.R_EIP = 0x0300u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.015, 0.012);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Idle);
+    EXT_TRUE(m.is_waiting_for_input());
+
+    // Mainline audio I/O survives INT 08h EOI and resets consecutive_idle_polls_!
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kKeySeg);
+    m.emu()->x86.R_EIP = 0x0340u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.015, 0.002);
+    EXT_EQ(m.last_frame_stats().yield_reason, GuestYieldReason::Budget);
+    EXT_TRUE(!m.is_waiting_for_input());
+
+    // 2e. 2-IRQ-in-one-frame wake-to-VRAM-work: stale yield_burst_now_ cleared on IRQ #2!
+    set_ivt08(kTimerSeg, 0x14A3u);
+    write_tick_a(0u);
+    m.video().reset_mode(0x13u, true);
+    x86emu_set_seg_register(m.emu(), m.emu()->x86.R_CS_SEL, kKeySeg);
+    m.emu()->x86.R_EIP = 0x0700u;
+    m.emu()->x86.R_EFLG = F_ALWAYS_ON | FB_IF;
+    m.run_frame(0.025, 0.050);
+    EXT_EQ(m.video().latched_vram()[0], 0x5Au);
+    EXT_EQ(m.video().latched_vram()[9999], 0x5Au);
+    EXT_EQ(m.emu()->x86.R_IP, 0x072Bu);
+
+    // 2f. Interactive 500 Hz `--skip-intro` (`dt_sec = 0.002`): 60 Hz time-pacing
+    //     keeps boost active past 460 frames (0.92s) and completes after ~7.5s.
+    {
+      MachineConfig scfg;
+      scfg.game_dir = gdir;
+      scfg.save_dir = sdir;
+      scfg.exe_name = "IDLE.COM";
+      scfg.skip_intro = true;
+      X86Machine sm(scfg);
+      EXT_TRUE(sm.boot("IDLE.COM"));
+      std::memcpy(sm.guest_ram() + tbase + 0x14A3u, kIsr08, sizeof(kIsr08));
+      sm.guest_ram()[0x08u * 4u + 0u] = 0xA3u;
+      sm.guest_ram()[0x08u * 4u + 1u] = 0x14u;
+      sm.guest_ram()[0x08u * 4u + 2u] = 0x00u;
+      sm.guest_ram()[0x08u * 4u + 3u] = 0x30u;
+      sm.video().reset_mode(0x13u, true);
+      sm.run_frame(0.001, 0.0005);
+      EXT_TRUE(sm.pal_hooks_installed());
+
+      for (int i = 0; i < 460; ++i) {
+        sm.run_frame(0.002, 0.0002);
+      }
+      EXT_EQ(sm.effective_speed_multiplier(), 16);
+      EXT_TRUE(sm.keyboard().has_pending_scancode() || sm.irq1_count() > 0u);
+
+      for (int i = 0; i < 420; ++i) {
+        sm.run_frame(1.0 / 60.0, 0.0002);
+      }
+      EXT_EQ(sm.effective_speed_multiplier(), 1);
+    }
+  }
+
+  // 3. PaletteSmoother unit tests (24-bit fade, C0 handoff, adaptive EMA,
+  //    2x/4x speed cadence normalization, idle & mid-fade water cycling,
+  //    snap/water/flash isolation, NaN/Inf/backward guards, disable/reset)
+  {
+    auto make_solid_pal = [](std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+      PaletteSmoother::Palette p{};
+      const std::uint32_t c =
+          0xFF000000u | (static_cast<std::uint32_t>(r) << 16) |
+          (static_cast<std::uint32_t>(g) << 8) | b;
+      p.fill(c);
+      return p;
+    };
+
+    PaletteSmoother sm;
+    PaletteSmoother::Palette out{};
+    EXT_TRUE(!sm.initialized());
+    EXT_TRUE(!sm.sample(0.0, out));
+
+    // First frame always snaps immediately.
+    const auto black = make_solid_pal(0, 0, 0);
+    sm.on_guest_frame(black, 1u, 260, 0.0, 1);
+    EXT_TRUE(sm.initialized());
+    EXT_TRUE(!sm.is_animating());
+    EXT_TRUE(sm.sample(0.0, out));
+    EXT_EQ(out[0], 0xFF000000u);
+
+    // Step 1 of fade-in from black (0 -> 16): smooth 24-bit interpolation!
+    const auto step1 = make_solid_pal(16, 8, 24);
+    sm.on_guest_frame(step1, 2u, 0, 0.050, 1);
+    EXT_TRUE(sm.is_animating());
+    // Halfway through 55 ms step -> intermediate 24-bit RGB (~8, 4, 12)
+    EXT_TRUE(sm.sample(0.050 + 0.0275, out));
+    const std::uint8_t mid_r = static_cast<std::uint8_t>((out[0] >> 16) & 0xFFu);
+    EXT_TRUE(mid_r >= 7u && mid_r <= 9u);
+
+    // Step 2 arrives at dt=0.040s: C0 handoff from current mid-point & EMA update!
+    const auto step2 = make_solid_pal(32, 16, 48);
+    sm.on_guest_frame(step2, 3u, 0, 0.090, 1);
+    EXT_TRUE(sm.is_animating());
+    EXT_TRUE(sm.step_cadence_sec() < PaletteSmoother::kDefaultStepSec);
+    // Sampling immediately at start time keeps continuous value (no backward pop)
+    PaletteSmoother::Palette cont{};
+    sm.sample(0.090, cont);
+    EXT_TRUE(((cont[0] >> 16) & 0xFFu) >= mid_r);
+
+    // Finish step 2 cleanly
+    EXT_TRUE(sm.sample(0.250, out));
+    EXT_TRUE(!sm.is_animating());
+    EXT_EQ(out[0], step2[0]);
+
+    // Idle gap > 0.25s resets cadence EMA back to default on next fade
+    const auto step3 = make_solid_pal(48, 24, 72);
+    sm.on_guest_frame(step3, 4u, 0, 1.000, 1);
+    EXT_TRUE(sm.is_animating());
+    EXT_TRUE(std::abs(sm.step_cadence_sec() - PaletteSmoother::kDefaultStepSec) <
+             1e-6);
+
+    // Mid-fade water/sparkle cycling (indices >= 0xF0 only): snaps [0xF0..0xFF]
+    // immediately while preserving the in-flight [0x00..0xEF] fade!
+    auto water_mid = step3;
+    for (int i = 0xF0; i <= 0xFE; ++i) {
+      water_mid[static_cast<std::size_t>(i)] = 0xFF204080u;
+    }
+    sm.on_guest_frame(water_mid, 5u, 0, 1.025, 1);
+    EXT_TRUE(sm.is_animating());
+    sm.sample(1.025, out);
+    EXT_EQ(out[0xF0], 0xFF204080u);
+    const std::uint8_t mid_step3_r =
+        static_cast<std::uint8_t>((out[0] >> 16) & 0xFFu);
+    EXT_TRUE(mid_step3_r > 32u && mid_step3_r < 48u);
+
+    // Finish step 3, then idle water cycling snaps cleanly without animating
+    sm.sample(1.100, out);
+    EXT_TRUE(!sm.is_animating());
+    EXT_EQ(out[0], step3[0]);
+    auto water_idle = water_mid;
+    for (int i = 0xF0; i <= 0xFE; ++i) {
+      water_idle[static_cast<std::size_t>(i)] = 0xFF284890u;
+    }
+    sm.on_guest_frame(water_idle, 6u, 0, 1.120, 1);
+    EXT_TRUE(!sm.is_animating());
+    sm.sample(1.120, out);
+    EXT_EQ(out[0xF0], 0xFF284890u);
+
+    // Instant white flash (max_channel_delta > 64): snaps immediately!
+    const auto white = make_solid_pal(255, 255, 255);
+    sm.on_guest_frame(white, 7u, 0, 1.160, 1);
+    EXT_TRUE(!sm.is_animating());
+    sm.sample(1.160, out);
+    EXT_EQ(out[0], 0xFFFFFFFFu);
+
+    // Fade-out toward black followed by full-screen VRAM scene cut while black:
+    // snaps immediately to black so the new scene never flashes!
+    const auto dim = make_solid_pal(20, 20, 20);
+    sm.on_guest_frame(dim, 8u, 0, 2.000, 1);  // big jump -> snap to dim
+    sm.on_guest_frame(black, 9u, 0, 2.050, 1);  // small step -> animates to black
+    EXT_TRUE(sm.is_animating());
+    sm.on_guest_frame(black, 9u, 200, 2.060, 1);  // full-screen VRAM blit while black!
+    EXT_TRUE(!sm.is_animating());
+    sm.sample(2.060, out);
+    EXT_EQ(out[0], 0xFF000000u);
+
+    // 16x Turbo snaps immediately!
+    sm.on_guest_frame(step1, 10u, 0, 2.100, 16);
+    EXT_TRUE(!sm.is_animating());
+
+    // Hard VRAM cut after idle with moderate delta (> 24) snaps immediately!
+    const auto cut_pal = make_solid_pal(48, 48, 48);
+    sm.on_guest_frame(cut_pal, 11u, 220, 3.000, 1);
+    EXT_TRUE(!sm.is_animating());
+
+    // Snap/water isolation: 10 Hz water cycling on overworld must NOT keep
+    // `recently_fading` true and must NOT prevent a subsequent hard VRAM cut!
+    auto ow_water = cut_pal;
+    for (int step = 0; step < 3; ++step) {
+      ow_water[0xF0] = 0xFF102030u + static_cast<std::uint32_t>(step * 0x040404u);
+      sm.on_guest_frame(ow_water, static_cast<std::uint64_t>(12 + step), 0,
+                        4.000 + step * 0.100, 1);
+      EXT_TRUE(!sm.is_animating());
+    }
+    const auto next_scene = make_solid_pal(88, 88, 88);  // delta 40 in (24, 64]
+    sm.on_guest_frame(next_scene, 15u, 200, 4.250, 1);
+    EXT_TRUE(!sm.is_animating());  // hard cut snaps!
+
+    // 2x / 4x speed cadence normalization (avoids double-division by speed!)
+    {
+      PaletteSmoother spd;
+      const auto p0 = make_solid_pal(0, 0, 0);
+      const auto p1 = make_solid_pal(16, 16, 16);
+      const auto p2 = make_solid_pal(32, 32, 32);
+      const auto p3 = make_solid_pal(48, 48, 48);
+      spd.on_guest_frame(p0, 1u, 260, 0.0, 2);
+      spd.on_guest_frame(p1, 2u, 0, 0.050, 2);
+      // 50 ms real step at 2x == 100 ms 1x cadence -> EMA must rise above 55 ms!
+      spd.on_guest_frame(p2, 3u, 0, 0.100, 2);
+      EXT_TRUE(spd.step_cadence_sec() > PaletteSmoother::kDefaultStepSec);
+      spd.on_guest_frame(p3, 4u, 0, 0.150, 2);
+      PaletteSmoother::Palette sout{};
+      spd.sample(0.150 + 0.025, sout);
+      EXT_TRUE(spd.is_animating());  // not prematurely finished at 25 ms!
+
+      // 4x speed: 13.75 ms real step == 55 ms 1x-normalized (>= kMinMeasuredStepSec)
+      PaletteSmoother spd4;
+      spd4.on_guest_frame(p0, 1u, 260, 0.0, 4);
+      spd4.on_guest_frame(p1, 2u, 0, 0.01375, 4);
+      spd4.on_guest_frame(p2, 3u, 0, 0.02750, 4);
+      EXT_TRUE(std::abs(spd4.step_cadence_sec() -
+                        PaletteSmoother::kDefaultStepSec) < 1e-4);
+      spd4.sample(0.02750 + 0.008, sout);
+      EXT_TRUE(spd4.is_animating());  // duration clamped >= kMinDurationSec (16 ms)
+    }
+
+    // NaN / +/-Inf / backward now_sec guards
+    {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      const double pinf = std::numeric_limits<double>::infinity();
+      const double ninf = -std::numeric_limits<double>::infinity();
+      PaletteSmoother guard;
+      PaletteSmoother::Palette gout{};
+      guard.on_guest_frame(black, 1u, 260, qnan, 1);  // frame 0 NaN snaps safely
+      EXT_TRUE(guard.initialized());
+      EXT_TRUE(!guard.is_animating());
+      guard.on_guest_frame(step1, 2u, 0, 1.000, 1);
+      EXT_TRUE(guard.is_animating());
+      guard.sample(1.030, gout);
+      const std::uint32_t at_30ms = gout[0];
+      // Non-finite and backward timestamps must never regress or corrupt state
+      EXT_TRUE(!guard.sample(qnan, gout));
+      EXT_EQ(gout[0], at_30ms);
+      EXT_TRUE(!guard.sample(pinf, gout));
+      EXT_EQ(gout[0], at_30ms);
+      EXT_TRUE(!guard.sample(ninf, gout));
+      EXT_EQ(gout[0], at_30ms);
+      EXT_TRUE(!guard.sample(1.005, gout));  // backward time clamped monotonically
+      EXT_EQ(gout[0], at_30ms);
+      // Non-finite on_guest_frame snaps cleanly to target
+      guard.on_guest_frame(step2, 3u, 0, qnan, 1);
+      EXT_TRUE(!guard.is_animating());
+      guard.sample(2.000, gout);
+      EXT_EQ(gout[0], step2[0]);
+    }
+
+    // Disabling mid-fade snaps to target cleanly; reset clears initialized.
+    const auto next_pal = make_solid_pal(104, 104, 104);
+    sm.on_guest_frame(next_pal, 16u, 0, 5.050, 1);
+    EXT_TRUE(sm.is_animating());
+    sm.set_enabled(false);
+    EXT_TRUE(!sm.is_animating());
+    sm.sample(5.050, out);
+    EXT_EQ(out[0], next_pal[0]);
+    sm.set_enabled(false);  // idempotent
+    sm.set_enabled(true);
+    sm.reset();
+    EXT_TRUE(!sm.initialized());
+  }
+
+  // 4. VgaMode13Video display-palette override + reset_mode + EmuSession GPU/Hd4x integration
+  {
+    VgaMode13Video vid;
+    vid.reset_mode(0x13u, true);
+    vid.port_out8(0x03C8u, 1u);
+    vid.port_out8(0x03C9u, 20u);
+    vid.port_out8(0x03C9u, 30u);
+    vid.port_out8(0x03C9u, 40u);
+    vid.vram_write8(0u, 1u);
+    vid.latch_frame();
+    EXT_TRUE(vid.last_latched_vram_dirty_tiles() >= 1);
+    const std::uint32_t hw_col = vid.latched_palette_argb()[1];
+    EXT_EQ(vid.display_palette_argb()[1], hw_col);
+
+    auto ov = vid.latched_palette_argb();
+    ov[1] = 0xFF123456u;
+    EXT_TRUE(vid.set_display_palette_override(ov));
+    EXT_TRUE(!vid.set_display_palette_override(ov));  // idempotent
+    EXT_TRUE(vid.has_display_palette_override());
+    EXT_EQ(vid.display_palette_argb()[1], 0xFF123456u);
+    // Hardware 6-bit DAC readback remains completely untouched!
+    vid.port_out8(0x03C7u, 1u);
+    EXT_EQ(vid.port_in8(0x03C9u), 20u);
+    EXT_EQ(vid.port_in8(0x03C9u), 30u);
+    EXT_EQ(vid.port_in8(0x03C9u), 40u);
+
+    // Upscaler reads display_palette_argb()
+    PixelUpscaler up(1);
+    up.set_mode(UpscaleMode::Nearest);
+    up.upscale_from_video(vid, nullptr, true);
+    EXT_EQ(up.output_argb()[0], 0xFF123456u);
+
+    // reset_mode() while override is active clears override and bumps
+    // display_palette_generation() immediately before latch_frame()!
+    const std::uint32_t gen_before_reset = vid.display_palette_generation();
+    vid.reset_mode(0x13u, true);
+    EXT_TRUE(!vid.has_display_palette_override());
+    EXT_EQ(vid.display_palette_argb()[1], hw_col);
+    EXT_TRUE(vid.display_palette_generation() != gen_before_reset);
+
+    // Also test explicit clear_display_palette_override() idempotency
+    vid.latch_frame();
+    ov = vid.latched_palette_argb();
+    ov[1] = 0xFF654321u;
+    EXT_TRUE(vid.set_display_palette_override(ov));
+    EXT_TRUE(vid.clear_display_palette_override());
+    EXT_TRUE(!vid.clear_display_palette_override());
+
+    // EmuSession smooth fade integration (GPU mailbox + Hd4x font path)
+    MachineConfig mcfg;
+    mcfg.font_scale_mode = FontScaleMode::Hd4x;
+    X86Machine m(mcfg);
+    PixelUpscaler up2(1);
+    EmuSession sess(m, up2);
+    GpuFrameMailbox gpu_mb;
+    EXT_TRUE(!sess.smooth_fade_enabled());
+    sess.set_smooth_fade(true);
+    EXT_TRUE(sess.smooth_fade_enabled());
+
+    // Draw a synthetic 15x15 glyph at (0, 0) using color index 1 into VRAM + GlyphLayer4x
+    std::array<std::uint8_t, 30> glyph_bits{};
+    glyph_bits.fill(0xFFu);
+    for (int gy = 0; gy < 15; ++gy) {
+      for (int gx = 0; gx < 15; ++gx) {
+        m.video().vram_write8(
+            static_cast<std::uint32_t>(gy * VgaMode13Video::kWidth + gx), 1u);
+      }
+    }
+    m.glyph_layer().on_big5_glyph_15x15(0, 0, glyph_bits, 1u, false, 0u,
+                                        0xA000u, m.video());
+
+    // Frame 0: black palette
+    m.video().port_out8(0x03C8u, 0u);
+    for (int i = 0; i < 256 * 3; ++i) {
+      m.video().port_out8(0x03C9u, 0u);
+    }
+    sess.run_guest_frame(1.0 / 60.0, 0.001, nullptr);
+    EXT_TRUE(m.glyph_layer().has_hd_overlay());
+
+    // Frame 1: step DAC up to 8 (8-bit ~32) -> EmuSession activates display override
+    m.video().port_out8(0x03C8u, 0u);
+    for (int i = 0; i < 256 * 3; ++i) {
+      m.video().port_out8(0x03C9u, 8u);
+    }
+    sess.run_guest_frame(1.0 / 60.0, 0.001, nullptr);
+    EXT_TRUE(m.video().has_display_palette_override());
+    // Non-finite dt_sec must not poison smooth_clock_sec_
+    sess.run_guest_frame(std::numeric_limits<double>::quiet_NaN(), 0.001, nullptr);
+    EXT_TRUE(m.video().has_display_palette_override());
+    // Step 1/60s mid-fade and publish via produce_gpu_frame()
+    sess.run_guest_frame(1.0 / 60.0, 0.001, nullptr);
+    EXT_TRUE(m.video().has_display_palette_override());
+    const std::uint32_t mid_pal1 = m.video().display_palette_argb()[1];
+    EXT_TRUE(((mid_pal1 >> 16) & 0xFFu) > 0u && ((mid_pal1 >> 16) & 0xFFu) < 32u);
+    bool force_full = true;
+    sess.produce_gpu_frame(force_full, gpu_mb, nullptr);
+    const auto* gslot_mid = gpu_mb.acquire();
+    EXT_TRUE(gslot_mid != nullptr);
+    EXT_EQ(gslot_mid->palette_argb[1], mid_pal1);
+    EXT_TRUE(gslot_mid->text_active);
+
+    // Advance 60 Hz frames until fade completes: override clears immediately on completion!
+    for (int f = 0; f < 4; ++f) {
+      sess.run_guest_frame(1.0 / 60.0, 0.001, nullptr);
+    }
+    EXT_TRUE(!m.video().has_display_palette_override());
+    sess.produce_gpu_frame(force_full, gpu_mb, nullptr);
+    const auto* gslot_end = gpu_mb.acquire();
+    EXT_TRUE(gslot_end != nullptr);
+    EXT_EQ(gslot_end->palette_argb[1], m.video().latched_palette_argb()[1]);
+
+    // Mid-fade set_smooth_fade(false) clears override AND resyncs Hd4x glyphs immediately!
+    m.video().port_out8(0x03C8u, 0u);
+    for (int i = 0; i < 256 * 3; ++i) {
+      m.video().port_out8(0x03C9u, 16u);
+    }
+    sess.run_guest_frame(1.0 / 60.0, 0.001, nullptr);
+    EXT_TRUE(m.video().has_display_palette_override());
+    const std::uint64_t glyph_gen_before = m.glyph_layer().generation();
+    sess.set_smooth_fade(false);
+    EXT_TRUE(!sess.smooth_fade_enabled());
+    EXT_TRUE(!m.video().has_display_palette_override());
+    EXT_TRUE(m.glyph_layer().generation() > glyph_gen_before);
+  }
+
+  // 5. CLI `--smooth-fade` / `--no-smooth-fade` parsing
+  {
+    ParsedRuntimeCli parsed;
+    std::ostringstream out, err;
+    EXT_EQ(parse_runtime_cli({"pal-linux"}, "pal-linux", parsed, out, err), 0);
+    EXT_TRUE(parsed.opts.smooth_fade);
+
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--no-smooth-fade"}, "pal-linux",
+                             parsed, out, err),
+           0);
+    EXT_TRUE(!parsed.opts.smooth_fade);
+
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--no-smooth-fade", "--smooth-fade"},
+                             "pal-linux", parsed, out, err),
+           0);
+    EXT_TRUE(parsed.opts.smooth_fade);
+  }
+}
+
 void run_extended_coverage_tests(int& passed, int& failures) {
   g_ext_passed = &passed;
   g_ext_failures = &failures;
@@ -3022,5 +3887,6 @@ void run_extended_coverage_tests(int& passed, int& failures) {
   test_ems_comprehensive();
   test_machine_audio_video_xms_comprehensive();
   test_vfs_manifest_cheats_gpu_upscaler_cli();
+  test_idle_yielding_and_smooth_fade();
   pal::SdlHostTestPeer::run_all();
 }

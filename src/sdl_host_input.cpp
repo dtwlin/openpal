@@ -377,6 +377,9 @@ void SdlHost::process_sdl_events(bool& running) {
         if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
             ev.window.event == SDL_WINDOWEVENT_RESIZED ||
             ev.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) {
+          if (ev.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) {
+            refresh_display_hz();
+          }
           const ViewportRect vp = compute_window_viewport();
           const int next_scale = std::clamp(
               (vp.h + VgaMode13Video::kHeight / 2) / VgaMode13Video::kHeight, 1,
@@ -398,6 +401,12 @@ void SdlHost::process_sdl_events(bool& running) {
           update_window_title_inline();
         }
         break;
+
+#if SDL_VERSION_ATLEAST(2, 0, 9)
+      case SDL_DISPLAYEVENT:
+        refresh_display_hz();
+        break;
+#endif
 
       case SDL_AUDIODEVICEREMOVED:
         if (ev.adevice.iscapture == 0) {

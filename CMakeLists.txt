@@ -274,6 +274,7 @@ set(PAL_CORE_SOURCES
   src/game_manifest.cpp
   src/runtime_cli.cpp
   src/video.cpp
+  src/palette_smoother.cpp
   src/glyph_layer.cpp
   src/upscaler.cpp
   src/audio.cpp

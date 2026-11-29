@@ -111,6 +111,7 @@ void VgaMode13Video::reset_mode(std::uint16_t mode, bool clear_vram) {
   live_glyph_mask_.fill(0u);
   ++live_glyph_gen_;
   live_glyph_tile_gen_.fill(live_glyph_gen_);
+  clear_display_palette_override();
   rebuild_live_palette();
   ++live_palette_gen_;
   mark_all_dirty();
@@ -634,9 +635,37 @@ void VgaMode13Video::mark_all_dirty() noexcept {
   upscale_palette_changed_ = true;
 }
 
+bool VgaMode13Video::set_display_palette_override(
+    const std::array<std::uint32_t, kPaletteEntries>& pal) noexcept {
+  const auto& prev = display_palette_override_active_ ? display_palette_override_
+                                                      : latched_palette_argb_;
+  const bool changed = (prev != pal);
+  display_palette_override_ = pal;
+  display_palette_override_active_ = true;
+  if (changed) {
+    ++display_palette_gen_;
+    upscale_palette_changed_ = true;
+  }
+  return changed;
+}
+
+bool VgaMode13Video::clear_display_palette_override() noexcept {
+  if (!display_palette_override_active_) {
+    return false;
+  }
+  const bool changed = (display_palette_override_ != latched_palette_argb_);
+  display_palette_override_active_ = false;
+  if (changed) {
+    ++display_palette_gen_;
+    upscale_palette_changed_ = true;
+  }
+  return changed;
+}
+
 void VgaMode13Video::latch_frame() {
   const bool crtc_changed = (crtc_start_addr_ != latched_crtc_start_addr_);
   latched_crtc_start_addr_ = crtc_start_addr_;
+  int latched_dirty_tiles = 0;
 
   if (crtc_changed || live_vram_dirty_) {
     live_vram_dirty_ = false;
@@ -647,6 +676,7 @@ void VgaMode13Video::latch_frame() {
         live_dirty_tiles_.fill(0u);
         upscale_dirty_tiles_.fill(1u);
         latched_vram_tile_gen_.fill(live_vram_gen_);
+        latched_dirty_tiles = kTileCount;
       } else {
         for (int ty = 0; ty < kTilesY; ++ty) {
           std::uint8_t* const drow = live_dirty_tiles_.data() + ty * kTilesX;
@@ -665,6 +695,7 @@ void VgaMode13Video::latch_frame() {
               live_dirty_tiles_[tidx] = 0u;
               upscale_dirty_tiles_[tidx] = 1u;
               latched_vram_tile_gen_[tidx] = live_vram_gen_;
+              ++latched_dirty_tiles;
               ++tx;
             }
             if (tx0 == 0 && tx == kTilesX) {
@@ -698,8 +729,10 @@ void VgaMode13Video::latch_frame() {
       live_dirty_tiles_.fill(0u);
       upscale_dirty_tiles_.fill(1u);
       latched_vram_tile_gen_.fill(live_vram_gen_);
+      latched_dirty_tiles = kTileCount;
     }
   }
+  last_latched_vram_dirty_tiles_ = latched_dirty_tiles;
 
   if (latched_glyph_gen_ != live_glyph_gen_) {
     sync_latched_glyph_tiles();
@@ -708,7 +741,10 @@ void VgaMode13Video::latch_frame() {
   if (latched_palette_gen_ != live_palette_gen_) {
     latched_palette_argb_ = live_palette_argb_;
     latched_palette_gen_ = live_palette_gen_;
-    upscale_palette_changed_ = true;
+    if (!display_palette_override_active_) {
+      ++display_palette_gen_;
+      upscale_palette_changed_ = true;
+    }
   }
 }
 

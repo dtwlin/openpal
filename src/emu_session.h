@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "host_channel.h"
+#include "palette_smoother.h"
 #include "upscale_types.h"
 #include "util/function_ref.h"
 
@@ -43,6 +44,10 @@ class EmuSession {
   void apply(const HostCmd& cmd);
   bool quit_requested() const noexcept { return quit_; }
   bool drain_audio() const noexcept { return drain_audio_; }
+  void set_smooth_fade(bool enabled);
+  bool smooth_fade_enabled() const noexcept {
+    return palette_smoother_.enabled();
+  }
 
   void run_guest_frame(double dt_sec, double budget_sec, FrameProfileRow* row);
   void produce_frame(bool& force_full, FrameProfileRow* row);
@@ -73,6 +78,9 @@ class EmuSession {
   PixelUpscaler& upscaler_;
   bool drain_audio_ = false;
   bool quit_ = false;
+  PaletteSmoother palette_smoother_{};
+  PaletteSmoother::Palette smoothed_pal_{};
+  double smooth_clock_sec_ = 0.0;
   std::vector<UpscaleDirtyRect> frame_rects_;
 };
 

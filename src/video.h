@@ -140,6 +140,20 @@ class VgaMode13Video {
       const noexcept {
     return latched_palette_argb_;
   }
+  const std::array<std::uint32_t, kPaletteEntries>& display_palette_argb()
+      const noexcept {
+    return display_palette_override_active_ ? display_palette_override_
+                                            : latched_palette_argb_;
+  }
+  bool set_display_palette_override(
+      const std::array<std::uint32_t, kPaletteEntries>& pal) noexcept;
+  bool clear_display_palette_override() noexcept;
+  bool has_display_palette_override() const noexcept {
+    return display_palette_override_active_;
+  }
+  int last_latched_vram_dirty_tiles() const noexcept {
+    return last_latched_vram_dirty_tiles_;
+  }
   const std::array<std::uint8_t, kTileCount>& live_glyph_tiles() const noexcept {
     return live_glyph_tiles_;
   }
@@ -171,6 +185,9 @@ class VgaMode13Video {
   }
   std::uint32_t palette_generation() const noexcept {
     return latched_palette_gen_;
+  }
+  std::uint32_t display_palette_generation() const noexcept {
+    return display_palette_gen_;
   }
   std::uint64_t vram_generation() const noexcept { return live_vram_gen_; }
 
@@ -287,8 +304,12 @@ class VgaMode13Video {
 
   std::array<std::uint32_t, kPaletteEntries> live_palette_argb_{};
   std::array<std::uint32_t, kPaletteEntries> latched_palette_argb_{};
+  std::array<std::uint32_t, kPaletteEntries> display_palette_override_{};
+  bool display_palette_override_active_ = false;
   std::uint32_t live_palette_gen_ = 1u;
   std::uint32_t latched_palette_gen_ = 0u;
+  std::uint32_t display_palette_gen_ = 0u;
+  int last_latched_vram_dirty_tiles_ = 0;
   bool upscale_palette_changed_ = true;
 
   std::uint64_t vram_activity_ = 0u;

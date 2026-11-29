@@ -19,6 +19,27 @@ constexpr std::uint8_t kPalTickSig[14] = {
     0x2Eu, 0xFFu, 0x06u, 0x99u, 0x15u, 0x2Eu, 0xA1u,
     0x9Bu, 0x15u, 0x40u, 0x2Eu, 0xA3u, 0x9Bu, 0x15u,
 };
+// PAL!.EXE unpacked timer busy-wait loops in the INT 08h segment:
+//   PAL_Delay:     cmp ax, cs:[1599h]; jg -7
+//   PAL_WaitFrame: cmp cx, cs:[1599h]; ja -7
+constexpr std::uint8_t kPalDelaySpinSig[7] = {
+    0x2Eu, 0x3Bu, 0x06u, 0x99u, 0x15u, 0x7Fu, 0xF9u,
+};
+constexpr std::uint8_t kPalWaitFrameSpinSig[7] = {
+    0x2Eu, 0x3Bu, 0x0Eu, 0x99u, 0x15u, 0x77u, 0xF9u,
+};
+// PAL!.EXE unpacked `PAL_UpdateKeyState` in the INT 09h segment (wildcards the
+// 2-byte `mov si, <key_table_off>` operand so all manifest EXE variants match):
+//   push bp; mov bp, sp; push ds; push es; push si; push di; cld;
+//   les di, [bp+6]; push cs; pop ds; mov si, <imm16>;
+//   movsw; mov cx, 0x6C; cli; lodsw; mov dx, es:[di]; or al, al
+constexpr std::uint8_t kPalKeyPollHead[14] = {
+    0x55u, 0x8Bu, 0xECu, 0x1Eu, 0x06u, 0x56u, 0x57u,
+    0xFCu, 0xC4u, 0x7Eu, 0x06u, 0x0Eu, 0x1Fu, 0xBEu,
+};
+constexpr std::uint8_t kPalKeyPollTail[11] = {
+    0xA5u, 0xB9u, 0x6Cu, 0x00u, 0xFAu, 0xADu, 0x26u, 0x8Bu, 0x15u, 0x0Au, 0xC0u,
+};
 
 // PAL!.EXE unpacked 15x15 Big5 font blitter offset and stack-arg frame layout.
 constexpr std::uint32_t kPalBig5BlitterOff = 0x286D0u;
@@ -87,7 +108,7 @@ bool hook_trace_enabled() {
 
 }  // namespace
 
-void X86Machine::step_intro_skip() {
+void X86Machine::step_intro_skip(double dt_sec) {
   // Optional --skip-intro: fast-forward the Softstar splash & crane intro at
   // 16x and tap Space cleanly until the title menu (`新的故事 / 舊的回憶`)
   // appears, then restore normal speed immediately.
@@ -106,17 +127,28 @@ void X86Machine::step_intro_skip() {
   }
 
   intro_skip_boosting_ = true;
-  --intro_skip_countdown_;
-  // Tap Space once to dismiss the Softstar logo, then periodically once
-  // the cranes finish so the bamboo-scroll title menu appears immediately.
-  if (intro_skip_countdown_ == 430 || intro_skip_countdown_ == 150 ||
-      intro_skip_countdown_ == 100) {
-    inject_key_scancode(kXtScancodeSpace, true);
-    intro_skip_space_held_ = true;
-  } else if (intro_skip_countdown_ == 427 || intro_skip_countdown_ == 147 ||
-             intro_skip_countdown_ == 97) {
-    inject_key_scancode(kXtScancodeSpace, false);
-    intro_skip_space_held_ = false;
+  // Pace countdown at 60 Hz wall-clock cadence (`1/60 s` per step) so
+  // interactive 500 Hz idle-yielding frames cover the full 7.5 s timeline
+  // while headless `--deterministic` (`dt_sec = 1/60`) steps identically once
+  // per frame.
+  constexpr double kIntroSkipTickSec = 1.0 / 60.0;
+  intro_skip_accum_sec_ += dt_sec;
+  while (intro_skip_accum_sec_ + 1e-9 >= kIntroSkipTickSec &&
+         intro_skip_countdown_ > 0) {
+    intro_skip_accum_sec_ =
+        std::max(0.0, intro_skip_accum_sec_ - kIntroSkipTickSec);
+    --intro_skip_countdown_;
+    // Tap Space once to dismiss the Softstar logo, then periodically once
+    // the cranes finish so the bamboo-scroll title menu appears immediately.
+    if (intro_skip_countdown_ == 430 || intro_skip_countdown_ == 150 ||
+        intro_skip_countdown_ == 100) {
+      inject_key_scancode(kXtScancodeSpace, true);
+      intro_skip_space_held_ = true;
+    } else if (intro_skip_countdown_ == 427 || intro_skip_countdown_ == 147 ||
+               intro_skip_countdown_ == 97) {
+      inject_key_scancode(kXtScancodeSpace, false);
+      intro_skip_space_held_ = false;
+    }
   }
 }
 
@@ -149,14 +181,76 @@ void X86Machine::scan_and_install_pal_hooks() {
         const std::uint8_t* end = guest_ram_.data() + seg_end;
         const auto* hit = util::find_bytes(begin, end, kPalTickSig);
         if (hit != end) {
+          pal_tick_seg_ = ivt08_seg;
           pal_tick_a_lin_ = cs_lin + kPalTickAOff;
           pal_tick_b_lin_ = cs_lin + kPalTickBOff;
           pal_ticks_found_ = true;
+          if (const auto* d_hit = util::find_bytes(begin, end, kPalDelaySpinSig);
+              d_hit != end) {
+            const auto lin =
+                static_cast<std::uint32_t>(d_hit - guest_ram_.data());
+            pal_delay_loop_ = {lin, lin + static_cast<std::uint32_t>(
+                                              sizeof(kPalDelaySpinSig))};
+          }
+          if (const auto* w_hit =
+                  util::find_bytes(begin, end, kPalWaitFrameSpinSig);
+              w_hit != end) {
+            const auto lin =
+                static_cast<std::uint32_t>(w_hit - guest_ram_.data());
+            pal_wait_frame_loop_ = {
+                lin,
+                lin + static_cast<std::uint32_t>(sizeof(kPalWaitFrameSpinSig))};
+          }
           if (hook_trace_enabled()) {
             std::cerr << "[pal-hook] anchored INT 08h tick counters at 0x"
                       << std::hex << pal_tick_a_lin_ << " / 0x"
-                      << pal_tick_b_lin_ << std::dec << "\n";
+                      << pal_tick_b_lin_ << " delay=0x" << pal_delay_loop_.begin
+                      << " wait=0x" << pal_wait_frame_loop_.begin << std::dec
+                      << "\n";
           }
+        }
+      }
+    }
+  }
+
+  // 1b. Discover & hook PAL!.EXE's direct keyboard poll (`PAL_UpdateKeyState`)
+  //     inside the guest INT 09h segment for quiescent menu/dialogue yielding.
+  if (!pal_key_poll_hooked_ && guest_hooked_int09()) {
+    const std::uint16_t ivt09_seg =
+        util::read_le16(guest_ram_.data() + 0x09u * 4u + 2u);
+    if (ivt09_seg != kBiosRomSeg && ivt09_seg >= load_seg &&
+        ivt09_seg != pal_key_poll_scanned_seg_) {
+      pal_key_poll_scanned_seg_ = ivt09_seg;
+      const std::uint32_t cs_lin = static_cast<std::uint32_t>(ivt09_seg) << 4;
+      if (cs_lin < kConvMemEndLin) {
+        const std::uint32_t seg_end =
+            std::min<std::uint32_t>(cs_lin + 0x10000u, kConvMemEndLin);
+        constexpr std::size_t kKeySigLen =
+            sizeof(kPalKeyPollHead) + 2u + sizeof(kPalKeyPollTail);
+        const std::uint8_t* scan = guest_ram_.data() + cs_lin;
+        const std::uint8_t* const end = guest_ram_.data() + seg_end;
+        while (scan < end) {
+          const auto* hit = util::find_bytes(scan, end, kPalKeyPollHead);
+          if (hit == end) {
+            break;
+          }
+          const auto fn_lin =
+              static_cast<std::uint32_t>(hit - guest_ram_.data());
+          if (fn_lin + kKeySigLen <= seg_end &&
+              std::equal(std::begin(kPalKeyPollTail), std::end(kPalKeyPollTail),
+                         guest_ram_.data() + fn_lin + sizeof(kPalKeyPollHead) +
+                             2u)) {
+            guest_ram_[fn_lin + 0u] = 0xCDu;
+            guest_ram_[fn_lin + 1u] = kTrapPalKeyPoll;
+            guest_ram_[fn_lin + 2u] = 0x90u;
+            pal_key_poll_hooked_ = true;
+            if (hook_trace_enabled()) {
+              std::cerr << "[pal-hook] hooked PAL_UpdateKeyState at 0x"
+                        << std::hex << fn_lin << std::dec << "\n";
+            }
+            break;
+          }
+          scan = hit + 1;
         }
       }
     }
@@ -641,6 +735,62 @@ void X86Machine::handle_pal_battle_exp_trap() {
     std::cerr << "[pal-hook] PAL_AwardBattleExp raw=" << raw_exp << " x" << mult
               << " -> boosted=" << boosted << " (arg=" << arg_exp << ")\n";
   }
+}
+
+void X86Machine::handle_pal_key_poll_trap() {
+  // Emulate the replaced 3-byte prologue: `push bp; mov bp, sp`.
+  // Route through `x86emu_write_word` so stack writes match libx86emu's
+  // `push_word`/`pop_word` and honor `on_memio` A20/ROM/EMS boundaries.
+  const std::uint16_t new_sp = static_cast<std::uint16_t>(emu_->x86.R_SP - 2u);
+  const std::uint32_t push_lin = util::real_mode_linear(emu_->x86.R_SS, new_sp);
+  x86emu_write_word(emu_, push_lin, emu_->x86.R_BP);
+  emu_->x86.R_SP = new_sp;
+  emu_->x86.R_BP = new_sp;
+
+  if (deterministic_) {
+    return;
+  }
+  if (pic_isr_ != 0u || (emu_->x86.R_EFLG & FB_IF) == 0u ||
+      keyboard_.has_pending_scancode() || keyboard_.any_key_down() ||
+      mouse_.any_button_down() || audio_.sb_dma_short_probe()) {
+    consecutive_idle_polls_ = 0;
+    yield_burst_now_ = false;
+    return;
+  }
+  if (video_.consume_vram_activity() == 0u &&
+      dos_.consume_file_activity() == 0u &&
+      audio_.consume_io_activity() == 0u) {
+    if (++consecutive_idle_polls_ >= 2) {
+      // Stop right here at function entry (`IF == 1`, before `0x1B8`'s `cli`)
+      // so `run_frame()` yields immediately instead of rolling slice boundaries
+      // across `PAL_UpdateKeyState`'s long `cli..sti` copy loop.
+      yield_burst_now_ = true;
+      x86emu_stop(emu_);
+    }
+  } else {
+    consecutive_idle_polls_ = 0;
+    yield_burst_now_ = false;
+  }
+}
+
+bool X86Machine::is_in_pal_timer_wait_loop() const noexcept {
+  if (!pal_ticks_found_ || emu_ == nullptr ||
+      emu_->x86.R_CS != pal_tick_seg_ ||
+      pal_tick_a_lin_ + 2u > guest_ram_.size()) {
+    return false;
+  }
+  const std::uint32_t pc_lin =
+      util::real_mode_linear(emu_->x86.R_CS, emu_->x86.R_IP);
+  const std::uint16_t tick_a =
+      util::read_le16(guest_ram_.data() + pal_tick_a_lin_);
+  if (pal_delay_loop_.contains(pc_lin)) {
+    return static_cast<std::int16_t>(emu_->x86.R_AX) >
+           static_cast<std::int16_t>(tick_a);
+  }
+  if (pal_wait_frame_loop_.contains(pc_lin)) {
+    return emu_->x86.R_CX > tick_a;
+  }
+  return false;
 }
 
 void X86Machine::advance_pal_speed_counters() {

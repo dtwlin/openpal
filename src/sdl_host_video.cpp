@@ -42,14 +42,34 @@ int find_render_driver_index(std::string_view name) {
 }
 
 int query_window_refresh_hz(SDL_Window* window) {
+  if (window == nullptr) {
+    return 0;
+  }
   SDL_DisplayMode display_mode{};
-  return (window != nullptr &&
-          SDL_GetWindowDisplayMode(window, &display_mode) == 0)
-             ? display_mode.refresh_rate
-             : 0;
+  const int display_idx = SDL_GetWindowDisplayIndex(window);
+  if (display_idx >= 0) {
+    if (SDL_GetCurrentDisplayMode(display_idx, &display_mode) == 0 &&
+        display_mode.refresh_rate > 0) {
+      return display_mode.refresh_rate;
+    }
+    if (SDL_GetDesktopDisplayMode(display_idx, &display_mode) == 0 &&
+        display_mode.refresh_rate > 0) {
+      return display_mode.refresh_rate;
+    }
+  }
+  if (SDL_GetWindowDisplayMode(window, &display_mode) == 0 &&
+      display_mode.refresh_rate > 0) {
+    return display_mode.refresh_rate;
+  }
+  return 0;
 }
 
 }  // namespace
+
+void SdlHost::refresh_display_hz() {
+  const int refresh_hz = query_window_refresh_hz(window_);
+  display_refresh_hz_ = (refresh_hz > 0) ? refresh_hz : 60;
+}
 
 void SdlHost::log_render_backend(std::string_view driver,
                                  std::string_view gl_renderer) const {
@@ -64,6 +84,8 @@ void SdlHost::log_render_backend(std::string_view driver,
             << " scale=" << PixelUpscaler::mode_name(active_mode)
             << " font=" << font_scale_mode_name(opts_.font_scale_mode)
             << " aspect=" << aspect_mode_name(aspect_mode_)
+            << " smooth_fade="
+            << ((opts_.smooth_fade && !opts_.deterministic) ? 1 : 0)
             << " simd=" << simd::level_name(simd::active_level()) << "\n";
 }
 
@@ -188,6 +210,7 @@ bool SdlHost::try_init_opengl_backend(const char* title, int win_w, int win_h,
   }
 
   const int refresh_hz = query_window_refresh_hz(window_);
+  display_refresh_hz_ = (refresh_hz > 0) ? refresh_hz : 60;
   has_vsync_ = select_vsync(render_profile_, refresh_hz) &&
                (SDL_GL_SetSwapInterval(1) == 0);
   if (!has_vsync_) {
@@ -251,6 +274,7 @@ bool SdlHost::create_interactive_renderer(bool verbose_log) {
   render_profile_ = select_render_profile(opts_.renderer, driver, gl_renderer);
 
   const int refresh_hz = query_window_refresh_hz(window_);
+  display_refresh_hz_ = (refresh_hz > 0) ? refresh_hz : 60;
 #if SDL_VERSION_ATLEAST(2, 0, 18)
   has_vsync_ = select_vsync(render_profile_, refresh_hz) &&
                SDL_RenderSetVSync(renderer_, 1) == 0;
@@ -449,6 +473,8 @@ void SdlHost::handle_render_reset(bool device_reset) {
     if (gl_renderer_) {
       gl_renderer_->reset_tracking();
     }
+    gpu_palette_smoother_.reset();
+    gpu_last_slot_gen_ = 0u;
     present_.texture_replaced();
     return;
   }
@@ -646,6 +672,26 @@ bool SdlHost::present_slot(const FrameMailbox::Slot& slot) {
   return present;
 }
 
+bool SdlHost::step_gpu_palette_fade() {
+  if (!gpu_palette_smoother_.is_animating() || !gl_renderer_ || !window_) {
+    return false;
+  }
+  const double now_sec =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                    host_clock_epoch_)
+          .count();
+  if (!gpu_palette_smoother_.sample(now_sec, gpu_smoothed_pal_)) {
+    return false;
+  }
+  if (!gl_renderer_->recompose_with_palette(gpu_smoothed_pal_)) {
+    return false;
+  }
+  present_gpu_texture();
+  present_.presented();
+  ++presented_frames_;
+  return true;
+}
+
 bool SdlHost::present_gpu_slot(const GpuFrameMailbox::Slot& slot) {
   if (!gl_renderer_ || !window_) {
     return false;
@@ -657,8 +703,31 @@ bool SdlHost::present_gpu_slot(const GpuFrameMailbox::Slot& slot) {
     t_upload0 = FrameProfiler::Clock::now();
   }
 
+  int vram_changed_tiles = 0;
+  if (gpu_last_slot_gen_ != 0u) {
+    for (std::uint64_t g : slot.vram_tile_gen) {
+      if (g > gpu_last_slot_gen_) {
+        ++vram_changed_tiles;
+      }
+    }
+  }
+  gpu_last_slot_gen_ = slot.gen;
+
+  const std::array<std::uint32_t, 256>* pal_override = nullptr;
+  if (gpu_palette_smoother_.enabled()) {
+    const double now_sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                      host_clock_epoch_)
+            .count();
+    gpu_palette_smoother_.on_guest_frame(slot.palette_argb, slot.palette_gen,
+                                         vram_changed_tiles, now_sec,
+                                         slot.status.speed_multiplier);
+    gpu_palette_smoother_.sample(now_sec, gpu_smoothed_pal_);
+    pal_override = &gpu_smoothed_pal_;
+  }
+
   const gpu::GlRenderer::UploadResult up =
-      gl_renderer_->upload_and_compose(slot);
+      gl_renderer_->upload_and_compose(slot, pal_override);
   if (!up.ok) {
     if (present_.take_scale_fallback(slot.mode)) {
       send(HostCmd::set_scale(UpscaleMode::Nearest));

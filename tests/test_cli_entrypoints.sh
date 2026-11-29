@@ -63,6 +63,7 @@ fi
 
 # 1. pal-linux CLI flags, cheat options & BYOG verification gate
 expect_exit 0 "--no-scale-font" "pal-linux --help" "${RUNTIME_BIN}" --help
+expect_exit 0 "--no-smooth-fade" "pal-linux --help smooth-fade" "${RUNTIME_BIN}" --help
 expect_exit 0 "--cheat-preset" "pal-linux -h" "${RUNTIME_BIN}" -h
 expect_exit 2 "Unknown option" "pal-linux unknown flag" "${RUNTIME_BIN}" --not-a-real-flag
 expect_exit 2 "Missing argument for --scale" "pal-linux missing value" "${RUNTIME_BIN}" --scale
@@ -86,6 +87,10 @@ expect_exit 2 "--deterministic requires --headless-script" "pal-linux determinis
   "${RUNTIME_BIN}" --deterministic
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux BYOG empty dir rejection" \
   "${RUNTIME_BIN}" --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --no-smooth-fade CLI accepted" \
+  "${RUNTIME_BIN}" --no-smooth-fade --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --smooth-fade CLI accepted" \
+  "${RUNTIME_BIN}" --no-smooth-fade --smooth-fade --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux explicit missing --game-dir no fallback" \
   "${RUNTIME_BIN}" --game-dir "${WORK_DIR}/definitely_missing_game_dir" --headless-script "quit"
 

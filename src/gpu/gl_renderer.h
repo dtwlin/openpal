@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -40,7 +41,14 @@ class GlRenderer {
   int composed_height() const noexcept { return composed_h_; }
   UpscaleMode composed_mode() const noexcept { return composed_mode_; }
 
-  UploadResult upload_and_compose(const GpuFrameMailbox::Slot& slot);
+  UploadResult upload_and_compose(
+      const GpuFrameMailbox::Slot& slot,
+      const std::array<std::uint32_t, 256>* palette_override = nullptr);
+
+  // Uploads a new 24-bit smoothed palette (256x1 GL_RGBA8UI, 1 KB) and re-runs
+  // Pass 1 on the existing VRAM/glyph textures for 60-144+ Hz smooth fades.
+  bool recompose_with_palette(
+      const std::array<std::uint32_t, 256>& palette_argb);
 
   void present(int drawable_w, int drawable_h, int vp_x, int vp_y, int vp_w,
                int vp_h);
@@ -95,7 +103,9 @@ class GlRenderer {
   int uploaded_src_w_ = 0;
   int uploaded_src_h_ = 0;
   std::uint64_t uploaded_vram_gen_ = 0;
-  std::uint64_t uploaded_palette_gen_ = 0;
+  std::array<std::uint32_t, 256> uploaded_palette_argb_{};
+  bool uploaded_palette_valid_ = false;
+  bool last_use_text_ = false;
   std::uint64_t uploaded_glyph_gen_ = 0;
   std::uint64_t uploaded_text_epoch_ = 0;
   std::uint64_t uploaded_text_gen_ = 0;

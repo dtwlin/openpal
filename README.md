@@ -14,7 +14,7 @@
 
 - **Zero-DOSBox Native 16-bit Runtime**:
   - `libx86emu` 16-bit x86 execution with real-mode A20 wraparound, XMS 3.0 (`INT 2Fh` / `4300h` & `4310h`), zero-copy `x86emu_set_page()` 4 MB LIM EMS 4.0 (`INT 67h`) page-frame mapping, and a complete DOS `INT 21h` / BIOS / PIT / PIC / 8042 / `INT 33h` virtual environment capable of unpacking PKLITE 1.14 + Microsoft EXEPACK natively.
-  - Native VGA Mode 13h (`320x200` 256-color linear framebuffer at `0xA0000`) with 6-bit DAC palette capture, atomic VSync/frame latching, and 60–144 Hz smooth fade pacing.
+  - Native VGA Mode 13h (`320x200` 256-color linear framebuffer at `0xA0000`) with 6-bit DAC palette capture, atomic VSync/frame latching, and 60–144 Hz true-color 24-bit smooth palette crossfades (`--smooth-fade` default; `--no-smooth-fade` opt-out; bypassed automatically under `--deterministic`).
   - Case-insensitive virtual filesystem (`INT 21h`) with **isolated saves by default** (`$XDG_DATA_HOME/pal/saves` or `~/.local/share/pal/saves` on Linux; `%LOCALAPPDATA%\PAL\saves` on Windows 11) so your original DOS game folder stays 100% untouched.
 - **Real-Time OpenGL 3.3 Core GPU Pipeline, Multi-Threaded CPU/AVX2 Fallback & Crisp Unscaled Big5 Font**:
   - Hardware OpenGL 3.3 Core GLSL `#version 330 core` fragment shaders (`256x1` `GL_RGBA8UI` palette texture + `320x200` indexed framebuffer) offload all 6 pixel upscalers (`nearest`, `sharp2x`, `sharp4x` default `1280x800`, `scale2x`, `xbr2x`, and `xbr4x`) directly to the GPU—with zero static OpenGL library dependencies (`SDL_GL_GetProcAddress` runtime loading) and automatic fallback to the multi-threaded CPU + AVX2 runtime-dispatched upscaler (`SDL_Renderer`) when no hardware GPU is available or under software rasterizers (`llvmpipe`, `softpipe`, `swrast`, `lavapipe`, `SVGA3D`, `GDI Generic`, `Microsoft Basic Render Driver`, `WARP`).
@@ -23,7 +23,7 @@
 - **Native OPL2 FM + Sound Blaster 2.0/Pro Stereo Audio**:
   - Sample-accurate `44.1 kHz` stereo mixer combining `DBOPL` YM3812 OPL2 FM synthesis (`MUS.MKF` 86 RIX tracks, zero SoundFonts required), Sound Blaster 2.0/Pro 8-bit DMA PCM (`VOC.MKF` 211 sound effects with IRQ 7 signaling), and PC Speaker, with independent `--music-vol` and `--sfx-vol` controls.
 - **Fluidity, Modern Input & Bookmark Saves**:
-  - Unthrottled CPU burst scheduling with quiescent poll detection, independent fast-forward (`F4` `1x / 2x / 4x` with OPL2 music staying `1.0x`; hold `Tab` for `16x` Turbo), SDL2 Gamepad support, `INT 33h` mouse support, preserved native PAL keys (`A/W/S/E/R/F/Q`, opt-in `--wasd`), `--skip-intro`, and `--load-save <PATH|0..48>` to stage any bookmark `.rpg` file as virtual `1.RPG`.
+  - Unthrottled CPU burst scheduling with PAL-aware quiescent idle-loop yielding (detecting `PAL_Delay`, `PAL_WaitFrame`, and `PAL_UpdateKeyState` busy-waits to cut idle CPU usage dramatically), independent fast-forward (`F4` `1x / 2x / 4x` with OPL2 music staying `1.0x`; hold `Tab` for `16x` Turbo), SDL2 Gamepad support, `INT 33h` mouse support, preserved native PAL keys (`A/W/S/E/R/F/Q`, opt-in `--wasd`), `--skip-intro`, and `--load-save <PATH|0..48>` to stage any bookmark `.rpg` file as virtual `1.RPG`.
 - **Launch-Time CLI Cheats & Hacks (No In-Game Cheat UI)**:
   - Full trainer suite configured strictly via CLI flags and presets (`--cheat-preset story|god|rich|all`, God Mode, Infinite HP/MP, One-Hit Kill, Starting/Infinite Cash, Max Stats + Lv99, All/Infinite Items, All Spells, No Encounters, Shift-gated Noclip, and EXP/Gold multipliers) with zero in-game cheat overlays or hotkeys cluttering the experience.
 
@@ -245,6 +245,7 @@ All value-taking flags accept both `--flag <VALUE>` and `--flag=<VALUE>`:
 - `--scale-font`: Allow the active `--scale` upscaler to scale font and number pixels along with the rest of the frame.
 - `--hd-font`: Enable the `4x` EPX/anti-aliased `WOR16.FON` / `WOR16.ASC` Big5 high-DPI font overlay.
 - `--no-hd-font`: Backward-compatible alias for `--no-scale-font`.
+- `--smooth-fade` / `--no-smooth-fade`: Enable (**default**) or disable 60–144 Hz 24-bit temporal VGA palette crossfades (automatically bypassed under `--deterministic`).
 - `--window-scale <1..8>`: Choose initial window multiplier (`4` -> `1280x960` `4:3` default).
 - `--speed <1|2|4>`: Choose initial gameplay speed multiplier (`1` default).
 - `--music-vol <0..100>`: OPL2 RIX background music volume percent (`100` default).

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -14,6 +15,7 @@
 #include "host_channel.h"
 #include "host_options.h"
 #include "machine.h"
+#include "palette_smoother.h"
 #include "present_tracker.h"
 #include "render_policy.h"
 #include "upscaler.h"
@@ -54,6 +56,7 @@ class SdlHost {
   void log_render_backend(std::string_view driver,
                           std::string_view gl_renderer) const;
   bool get_drawable_size(int& out_w, int& out_h) const;
+  void refresh_display_hz();
   void open_audio_device(bool verbose_log, bool start_paused = false);
   void handle_audio_device_removed(SDL_AudioDeviceID which);
   void handle_audio_device_added();
@@ -96,6 +99,9 @@ class SdlHost {
   void render_and_present(bool& force_full_upscale);
   bool present_slot(const FrameMailbox::Slot& slot);
   bool present_gpu_slot(const GpuFrameMailbox::Slot& slot);
+  bool step_gpu_palette_fade();
+  bool use_gpu_palette_smoother() const noexcept;
+  void configure_palette_smoothing();
   void step_headless_frames(int count, bool& running, bool& force_full);
   bool execute_headless_command(std::span<const std::string_view> parts,
                                 bool& running, bool& force_full);
@@ -142,8 +148,14 @@ class SdlHost {
   std::vector<UpscaleDirtyRect> upload_rects_;
   bool fullscreen_ = false;
   bool has_vsync_ = false;
+  int display_refresh_hz_ = 60;
   RenderProfile render_profile_ = RenderProfile::Hardware;
   HostStatus view_status_{};
+
+  PaletteSmoother gpu_palette_smoother_{};
+  PaletteSmoother::Palette gpu_smoothed_pal_{};
+  std::uint64_t gpu_last_slot_gen_ = 0u;
+  std::chrono::steady_clock::time_point host_clock_epoch_{};
 
   DosCursorShape cached_cursor_shape_{};
   bool cached_cursor_visible_ = false;

@@ -144,6 +144,10 @@ class X86Machine {
   const CaseInsensitiveVfs& vfs() const { return vfs_; }
 
   bool pal_hooks_installed() const noexcept { return pal_ticks_found_; }
+  bool pal_idle_hooks_installed() const noexcept {
+    return pal_delay_loop_.valid() || pal_wait_frame_loop_.valid() ||
+           pal_key_poll_hooked_;
+  }
   bool pal_battle_exp_hooked() const noexcept { return pal_battle_exp_hooked_; }
   std::uint64_t irq0_count() const noexcept { return irq0_count_; }
   std::uint64_t irq1_count() const noexcept { return irq1_count_; }
@@ -157,17 +161,29 @@ class X86Machine {
   static constexpr std::uint8_t kTrapPalRestoreScreen = 0xF6u;
   static constexpr std::uint8_t kTrapPalRleNum = 0xF7u;
   static constexpr std::uint8_t kTrapPalBattleExp = 0xF8u;
+  static constexpr std::uint8_t kTrapPalKeyPoll = 0xF9u;
+
+  struct LinearRange {
+    std::uint32_t begin = 0u;
+    std::uint32_t end = 0u;
+    bool valid() const noexcept { return end > begin; }
+    bool contains(std::uint32_t addr) const noexcept {
+      return addr >= begin && addr < end;
+    }
+  };
 
   void install_bios_rom();
   void scan_and_install_pal_hooks();
+  bool is_in_pal_timer_wait_loop() const noexcept;
   void advance_pal_speed_counters();
-  void step_intro_skip();
+  void step_intro_skip(double dt_sec);
   void handle_bios_int09_trap();
   void handle_pal_big5_glyph_trap();
   void handle_pal_save_screen_trap();
   void handle_pal_restore_screen_trap();
   void handle_pal_rle_num_trap();
   void handle_pal_battle_exp_trap();
+  void handle_pal_key_poll_trap();
   void update_pit_period() noexcept;
   double current_pit_period_sec() const noexcept { return pit_period_sec_; }
   std::uint16_t current_pit_ch0_count() const;
@@ -210,6 +226,7 @@ class X86Machine {
   bool intro_skip_boosting_ = false;
   bool intro_skip_space_held_ = false;
   int intro_skip_countdown_ = 0;
+  double intro_skip_accum_sec_ = 0.0;
 
   // 8253 PIT Channel 0 & 8259 PIC (IRQ 0 = PIT, IRQ 1 = KBD, IRQ 7 = SB)
   std::uint16_t pit_ch0_divisor_ = 0u;
@@ -235,8 +252,13 @@ class X86Machine {
 
   // PAL!.EXE runtime hooks (discovered dynamically after PKLITE+EXEPACK unpack)
   bool pal_ticks_found_ = false;
+  std::uint16_t pal_tick_seg_ = 0u;
   std::uint32_t pal_tick_a_lin_ = 0u;
   std::uint32_t pal_tick_b_lin_ = 0u;
+  LinearRange pal_delay_loop_{};
+  LinearRange pal_wait_frame_loop_{};
+  bool pal_key_poll_hooked_ = false;
+  std::uint16_t pal_key_poll_scanned_seg_ = 0u;
   bool pal_glyph_hooked_ = false;
   std::uint32_t pal_glyph_fn_lin_ = 0u;
   bool pal_screen_hooks_installed_ = false;

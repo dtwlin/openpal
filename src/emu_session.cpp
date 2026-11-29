@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 #include "audio.h"
@@ -23,7 +24,21 @@ void discard_buffered_audio(MixedAudio& audio) {
 }
 
 EmuSession::EmuSession(X86Machine& machine, PixelUpscaler& upscaler)
-    : machine_(machine), upscaler_(upscaler) {}
+    : machine_(machine), upscaler_(upscaler) {
+  palette_smoother_.set_enabled(false);
+}
+
+void EmuSession::set_smooth_fade(bool enabled) {
+  palette_smoother_.set_enabled(enabled);
+  if (!enabled) {
+    palette_smoother_.reset();
+    smooth_clock_sec_ = 0.0;
+    if (machine_.video().clear_display_palette_override() &&
+        machine_.glyph_layer().hd_overlay_enabled()) {
+      machine_.glyph_layer().sync_and_latch(machine_.video());
+    }
+  }
+}
 
 void EmuSession::apply(const HostCmd& cmd) {
   switch (cmd.type) {
@@ -71,15 +86,39 @@ void EmuSession::run_guest_frame(double dt_sec, double budget_sec,
                                  FrameProfileRow* row) {
   if (row == nullptr) {
     machine_.run_frame(dt_sec, budget_sec);
-    return;
+  } else {
+    const auto t0 = FrameProfiler::Clock::now();
+    machine_.run_frame(dt_sec, budget_sec);
+    row->run_frame_ms =
+        FrameProfiler::ms_between(t0, FrameProfiler::Clock::now());
+    const GuestFrameStats& gs = machine_.last_frame_stats();
+    row->guest_instrs = gs.guest_instrs;
+    row->budget_capped = (gs.yield_reason == GuestYieldReason::Budget);
+    row->yield_reason = guest_yield_reason_name(gs.yield_reason);
   }
-  const auto t0 = FrameProfiler::Clock::now();
-  machine_.run_frame(dt_sec, budget_sec);
-  row->run_frame_ms = FrameProfiler::ms_between(t0, FrameProfiler::Clock::now());
-  const GuestFrameStats& gs = machine_.last_frame_stats();
-  row->guest_instrs = gs.guest_instrs;
-  row->budget_capped = (gs.yield_reason == GuestYieldReason::Budget);
-  row->yield_reason = guest_yield_reason_name(gs.yield_reason);
+
+  if (palette_smoother_.enabled() && !machine_.deterministic()) {
+    VgaMode13Video& vid = machine_.video();
+    if (std::isfinite(dt_sec)) {
+      smooth_clock_sec_ += std::clamp(dt_sec, 0.0, kMaxFrameSec);
+    }
+    palette_smoother_.on_guest_frame(
+        vid.latched_palette_argb(), vid.palette_generation(),
+        vid.last_latched_vram_dirty_tiles(), smooth_clock_sec_,
+        machine_.effective_speed_multiplier());
+    bool disp_changed = false;
+    if (palette_smoother_.is_animating()) {
+      palette_smoother_.sample(smooth_clock_sec_, smoothed_pal_);
+    }
+    if (palette_smoother_.is_animating()) {
+      disp_changed = vid.set_display_palette_override(smoothed_pal_);
+    } else {
+      disp_changed = vid.clear_display_palette_override();
+    }
+    if (disp_changed && machine_.glyph_layer().hd_overlay_enabled()) {
+      machine_.glyph_layer().sync_and_latch(vid);
+    }
+  }
 }
 
 void EmuSession::produce_frame(bool& force_full, FrameProfileRow* row) {
@@ -128,8 +167,8 @@ void EmuSession::produce_gpu_frame(bool& force_full, GpuFrameMailbox& mailbox,
       .mode = upscaler_.mode(),
       .vram = vid.latched_vram().data(),
       .vram_tile_gen = vid.latched_vram_tile_gen().data(),
-      .palette_argb = &vid.latched_palette_argb(),
-      .palette_gen = vid.palette_generation(),
+      .palette_argb = &vid.display_palette_argb(),
+      .palette_gen = vid.display_palette_generation(),
       .glyph_tiles = vid.latched_glyph_tiles().data(),
       .glyph_tile_gen = vid.latched_glyph_tile_gen().data(),
       .glyph_gen = vid.latched_glyph_generation(),

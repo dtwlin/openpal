@@ -55,7 +55,8 @@ class MixedAudio {
            port == 0x0061u || port <= 0x000Fu || port == 0x0083u;
   }
   std::uint8_t port_in8(std::uint16_t port);
-  void port_out8(std::uint16_t port, std::uint8_t val);
+  void port_out8(std::uint16_t port, std::uint8_t val,
+                 bool count_activity = true);
   void on_pit_control(std::uint8_t ctrl);
 
   // Advances virtual time (in seconds), synthesizing OPL2 + SB DMA + PC
@@ -75,6 +76,11 @@ class MixedAudio {
   bool sb_irq_pending() const noexcept { return sb_irq_pending_; }
   std::uint16_t dma_ch1_remaining() const noexcept { return dma_cur_count_; }
   std::uint8_t port61_state() const noexcept { return port61_; }
+  std::uint64_t consume_io_activity() noexcept {
+    const std::uint64_t v = io_activity_;
+    io_activity_ = 0u;
+    return v;
+  }
 
   // Lock-free consumer called from SDL2's audio thread (or unit tests).
   std::uint32_t pull_stereo_s16(std::int16_t* dst_interleaved,
@@ -203,6 +209,7 @@ class MixedAudio {
   std::atomic<std::int32_t> peak_music_sample_{0};
   std::atomic<std::int32_t> peak_sfx_sample_{0};
   std::atomic<std::uint64_t> sb_irq_count_{0};
+  std::uint64_t io_activity_ = 0u;
 };
 
 }  // namespace pal

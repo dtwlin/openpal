@@ -37,6 +37,7 @@ class Keyboard8042 {
   bool is_scancode_down(std::uint8_t scancode_7bit) const noexcept {
     return (scancode_7bit < 128u) && key_down_[scancode_7bit];
   }
+  bool any_key_down() const noexcept { return keys_down_count_ > 0; }
   bool left_shift_down() const noexcept { return key_down_[0x2Au]; }
   std::uint8_t last_scancode() const noexcept { return data_latch_; }
 
@@ -50,6 +51,7 @@ class Keyboard8042 {
 
   std::deque<std::uint8_t> queue_;
   std::array<bool, 128> key_down_{};
+  int keys_down_count_ = 0;
   std::uint8_t data_latch_ = 0x00u;
   bool output_full_ = false;
 };

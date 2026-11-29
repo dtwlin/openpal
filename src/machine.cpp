@@ -227,8 +227,13 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
     }
   }
   pal_ticks_found_ = false;
+  pal_tick_seg_ = 0u;
   pal_tick_a_lin_ = 0u;
   pal_tick_b_lin_ = 0u;
+  pal_delay_loop_ = {};
+  pal_wait_frame_loop_ = {};
+  pal_key_poll_hooked_ = false;
+  pal_key_poll_scanned_seg_ = 0u;
   pal_glyph_hooked_ = false;
   pal_glyph_fn_lin_ = 0u;
   pal_screen_hooks_installed_ = false;
@@ -240,6 +245,7 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   intro_skip_boosting_ = false;
   intro_skip_space_held_ = false;
   intro_skip_countdown_ = skip_intro_ ? 450 : 0;
+  intro_skip_accum_sec_ = 0.0;
   glyph_layer_.reset();
   cheats_.reset(guest_ram_.data(), guest_ram_.size());
   return dos_.boot_program(target, cmd_tail);
@@ -482,7 +488,7 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
   GuestYieldReason reason = GuestYieldReason::Exited;
   dt_sec = std::clamp(dt_sec, 0.0, 0.050);
 
-  step_intro_skip();
+  step_intro_skip(dt_sec);
 
   // Synchronize Shift-gated noclip before guest execution so Shift release or
   // focus loss restores original bytes immediately prior to the next frame.
@@ -495,6 +501,7 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
   yield_burst_now_ = false;
   video_.consume_vram_activity();
   dos_.consume_file_activity();
+  audio_.consume_io_activity();
 
   const auto start_tp = deterministic_ ? std::chrono::steady_clock::time_point{}
                                        : std::chrono::steady_clock::now();
@@ -502,19 +509,29 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
       max_cpu_budget_sec * kDeterministicInstrsPerSec;
   static constexpr std::uint64_t kSliceInstrs = 6000u;
 
+  auto has_deliverable_irq = [&](double pit_period) noexcept -> bool {
+    return (emu_->x86.R_EFLG & FB_IF) != 0u &&
+           ((pit_accum_sec_ >= pit_period && (pic_isr_ & 0x01u) == 0u &&
+             (pic_imr_ & 0x01u) == 0u) ||
+            (keyboard_.has_pending_scancode() && (pic_isr_ & 0x03u) == 0u &&
+             (pic_imr_ & 0x02u) == 0u) ||
+            (irq7_pending_ && pic_isr_ == 0u && (pic_imr_ & 0x80u) == 0u));
+  };
+
   while (!dos_.program_exited()) {
     const double pit_period = current_pit_period_sec();
-    try_dispatch_pending_irq(pit_period);
+    if (try_dispatch_pending_irq(pit_period) && !deterministic_) {
+      // A newly dispatched IRQ can wake a previously quiescent loop (e.g.,
+      // timer threshold or audio DMA completion); never carry a stale yield
+      // flag across the IRQ into post-ISR rendering.
+      yield_burst_now_ = false;
+      consecutive_idle_polls_ = 0;
+    }
 
-    const bool irq_pending_and_deliverable =
-        (emu_->x86.R_EFLG & FB_IF) != 0u &&
-        ((pit_accum_sec_ >= pit_period && (pic_isr_ & 0x01u) == 0u &&
-          (pic_imr_ & 0x01u) == 0u) ||
-         (keyboard_.has_pending_scancode() && (pic_isr_ & 0x03u) == 0u &&
-          (pic_imr_ & 0x02u) == 0u) ||
-         (irq7_pending_ && pic_isr_ == 0u && (pic_imr_ & 0x80u) == 0u));
+    const bool irq_pending_and_deliverable = has_deliverable_irq(pit_period);
 
-    if (yield_burst_now_ && !irq_pending_and_deliverable && pic_isr_ == 0u) {
+    if (yield_burst_now_ && !irq_pending_and_deliverable && pic_isr_ == 0u &&
+        (deterministic_ || (emu_->x86.R_EFLG & FB_IF) != 0u)) {
       reason = GuestYieldReason::Idle;
       break;
     }
@@ -543,6 +560,16 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
       }
     }
 
+    const bool irq_after_slice = has_deliverable_irq(current_pit_period_sec());
+    if (!deterministic_ && pic_isr_ == 0u &&
+        (emu_->x86.R_EFLG & FB_IF) != 0u && !irq_after_slice &&
+        !audio_.sb_dma_short_probe() && is_in_pal_timer_wait_loop()) {
+      // Do not set `yield_burst_now_`: timed delays/frame-waits are not
+      // waiting for user input (`is_waiting_for_input()` / headless wait_idle).
+      reason = GuestYieldReason::Idle;
+      break;
+    }
+
     const bool budget_spent =
         deterministic_
             ? static_cast<double>(emu_->x86.R_TSC - frame_start_tsc) >=
@@ -550,7 +577,9 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
             : std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                             start_tp)
                       .count() >= max_cpu_budget_sec;
-    if (budget_spent && !irq_pending_and_deliverable) {
+    const bool irq_defers_budget =
+        deterministic_ ? irq_pending_and_deliverable : irq_after_slice;
+    if (budget_spent && !irq_defers_budget) {
       reason = GuestYieldReason::Budget;
       break;
     }
@@ -566,7 +595,8 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
     audio_accum_sec_ = 0.0;
   }
 
-  if (!pal_ticks_found_ && video_.current_mode() == 0x13u) {
+  if ((!pal_ticks_found_ || !pal_key_poll_hooked_) &&
+      video_.current_mode() == 0x13u) {
     scan_and_install_pal_hooks();
   }
 
@@ -873,7 +903,10 @@ void X86Machine::port_out8(std::uint16_t port, std::uint8_t val) {
     return;
   }
   if (audio_.handles_port(port)) {
-    audio_.port_out8(port, val);
+    // Background RIX/OPL2 writes inside INT 08h and port 0x61 acks inside
+    // INT 09h execute with `pic_isr_ != 0` and must not prevent mainline
+    // idle-poll yielding or clobber prior mainline audio activity on EOI.
+    audio_.port_out8(port, val, /*count_activity=*/pic_isr_ == 0u);
     return;
   }
   switch (port) {
@@ -1122,6 +1155,10 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
 
     case kTrapPalBattleExp:
       handle_pal_battle_exp_trap();
+      return 1;
+
+    case kTrapPalKeyPoll:
+      handle_pal_key_poll_trap();
       return 1;
 
     // Vector guest-hooked interrupts through guest IVT:

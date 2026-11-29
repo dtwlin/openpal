@@ -441,7 +441,11 @@ std::uint8_t MixedAudio::port_in8(std::uint16_t port) {
   }
 }
 
-void MixedAudio::port_out8(std::uint16_t port, std::uint8_t val) {
+void MixedAudio::port_out8(std::uint16_t port, std::uint8_t val,
+                           bool count_activity) {
+  if (count_activity) {
+    ++io_activity_;
+  }
   switch (port) {
     // 8237 DMA Controller Channel 1 ports
     case 0x0002u:

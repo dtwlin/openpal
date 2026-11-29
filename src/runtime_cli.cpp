@@ -158,6 +158,8 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  --scale-font           Allow the active --scale upscaler to scale font pixels\n"
       << "  --hd-font              Enable 4x EPX/anti-aliased Big5 high-DPI font overlay\n"
       << "  --no-hd-font           Alias for --no-scale-font (disable 4x Big5 font overlay)\n"
+      << "  --smooth-fade          Enable 60-144 Hz 24-bit VGA palette crossfades (default)\n"
+      << "  --no-smooth-fade       Disable 24-bit palette smoothing (use raw stepped 6-bit DAC)\n"
       << "  --window-scale <1..8>  Initial window multiplier (default: 4 -> 1280x960 4:3)\n"
       << "  --speed <1|2|4>        Initial gameplay speed multiplier (default: 1)\n"
       << "  --music-vol <0..100>   OPL2 RIX music volume percent (default: 100)\n"
@@ -215,6 +217,8 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
   const BoolFlag bool_flags[] = {
       {"--wasd", &out.opts.wasd_movement, true},
       {"--skip-intro", &out.opts.skip_intro, true},
+      {"--smooth-fade", &out.opts.smooth_fade, true},
+      {"--no-smooth-fade", &out.opts.smooth_fade, false},
       {"--fullscreen", &out.opts.fullscreen, true},
       {"--windowed", &out.opts.fullscreen, false},
       {"--no-mouse-warp", &out.opts.mouse_warp, false},

@@ -14,7 +14,7 @@
 
 - **免 DOSBox 原生 16 位元執行架構**：
   - 採用 `libx86emu` 16 位元 x86 指令模擬，支援真實模式（Real-Mode）A20 1 MB 記憶體位址迴繞、XMS 3.0（`INT 2Fh` `4300h`／`4310h`）、零複製（Zero-Copy）`x86emu_set_page()` 4 MB LIM EMS 4.0（`INT 67h`）頁框映射，以及完整的 DOS `INT 21h`／BIOS／PIT／PIC／8042／`INT 33h` 虛擬環境，可原生解壓並執行 PKLITE 1.14 + Microsoft EXEPACK 壓縮的 `PAL!.EXE`。
-  - 原生 VGA Mode 13h（`0xA0000` `320x200` 256 色線性影格緩衝區）硬體模擬，完整捕捉 6 位元 DAC 調色盤、原子化垂直同步／影格鎖存，並提供 60–144 Hz 平滑畫面淡入淡出。
+  - 原生 VGA Mode 13h（`0xA0000` `320x200` 256 色線性影格緩衝區）硬體模擬，完整捕捉 6 位元 DAC 調色盤、原子化垂直同步／影格鎖存，並提供 60–144 Hz 真彩 24 位元平滑調色盤淡入淡出（預設啟用 `--smooth-fade`，可用 `--no-smooth-fade` 關閉，`--deterministic` 下自動停用）。
   - 不分大小寫的虛擬檔案系統（`INT 21h`），並**預設將遊戲存檔（`1.RPG`..`5.RPG`）完全隔離**至 `$XDG_DATA_HOME/pal/saves`（或 `~/.local/share/pal/saves`；Windows 11 為 `%LOCALAPPDATA%\PAL\saves`），確保您的原版 DOS 遊戲資料夾維持 100% 唯讀不變。
 - **即時 OpenGL 3.3 Core GPU 著色器、多執行緒 CPU／AVX2 備援與不放大清晰原版 Big5 中文字型**：
   - 在具備硬體 OpenGL 3.3+ 顯示卡的 Linux 與 Windows 11 電腦上，自動以 GLSL `#version 330 core` 片段著色器（`256x1` `GL_RGBA8UI` 調色盤紋理搭配 `320x200` 索引影格緩衝區）即時執行全部 6 種像素放大演算法（`nearest`、`sharp2x`、預設的 `sharp4x` `1280x800`、`scale2x`、`xbr2x` 與 `xbr4x`）——執行檔零靜態連結 OpenGL 函式庫（執行期透過 `SDL_GL_GetProcAddress` 動態載入）；若無硬體 GPU 或偵測到軟體光柵化驅動程式（`llvmpipe`、`softpipe`、`swrast`、`lavapipe`、`SVGA3D`、`GDI Generic`、`Microsoft Basic Render Driver`、`WARP`），則自動退回多執行緒 CPU 搭配執行期 AVX2 分派之軟體放大器與 `SDL_Renderer`。
@@ -23,7 +23,7 @@
 - **原生 OPL2 FM 音樂 + Sound Blaster 2.0/Pro 立體聲音效**：
   - 取樣精確的 `44.1 kHz` 立體聲混音器，原生整合 `DBOPL` YM3812 OPL2 FM 合成器（完整播放 `MUS.MKF` 內 86 首 RIX 配樂，無須任何 `.sf2` 音色庫）、Sound Blaster 2.0/Pro 8 位元 DMA PCM（播放 `VOC.MKF` 內 211 組音效並觸發 IRQ 7）以及 PC Speaker，並支援 `--music-vol` 與 `--sfx-vol` 獨立音量調整。
 - **流暢度、現代操控與章節書籤存檔**：
-  - 無節流 CPU 突發排程與靜止輪詢偵測、不影響 OPL2 配樂原速的獨立加速功能（按 `F4` 切換 `1x / 2x / 4x`；按住 `Tab` 啟動 `16x` 極速快轉）、SDL2 遊戲手把支援、`INT 33h` 滑鼠支援、完整保留原版仙劍快捷鍵（`A/W/S/E/R/F/Q`，並提供選用 `--wasd`）、`--skip-intro` 略過片頭，以及 `--load-save <PATH|0..48>` 將任意章節書籤 `.rpg` 直接掛載為虛擬 `1.RPG`。
+  - 無節流 CPU 突發排程搭配仙劍專用靜止迴圈讓渡（自動偵測 `PAL_Delay`、`PAL_WaitFrame` 與 `PAL_UpdateKeyState` 忙等迴圈，大幅降低待機 CPU 佔用）、不影響 OPL2 配樂原速的獨立加速功能（按 `F4` 切換 `1x / 2x / 4x`；按住 `Tab` 啟動 `16x` 極速快轉）、SDL2 遊戲手把支援、`INT 33h` 滑鼠支援、完整保留原版仙劍快捷鍵（`A/W/S/E/R/F/Q`，並提供選用 `--wasd`）、`--skip-intro` 略過片頭，以及 `--load-save <PATH|0..48>` 將任意章節書籤 `.rpg` 直接掛載為虛擬 `1.RPG`。
 - **啟動階段命令列（CLI）修改器與作弊功能（無遊戲內作弊介面）**：
   - 完整遊戲修改器功能皆僅透過啟動命令列參數與預設組合配置（`--cheat-preset story|god|rich|all`、無敵模式、無限體力／真氣、一擊必殺、起始／無限金錢、全屬性滿級 Lv99、全道具／無限道具、全仙術、不遇敵、按住 `Left Shift` 才生效的穿牆模式，以及經驗值／金錢倍率），絕不在遊戲畫面中顯示任何干擾性 HUD 或外掛選單。
 
@@ -245,6 +245,7 @@ ctest --test-dir build-tsan --output-on-failure
 - `--scale-font`：允許目前的 `--scale` 放大演算法一併處理字型與數字像素。
 - `--hd-font`：啟用 `4x` EPX／反鋸齒 `WOR16.FON`／`WOR16.ASC` 高解析度 Big5 中文字型疊層。
 - `--no-hd-font`：`--no-scale-font` 的向下相容別名。
+- `--smooth-fade`／`--no-smooth-fade`：啟用（**預設值**）或停用 60–144 Hz 真彩 24 位元平滑 VGA 調色盤淡入淡出（`--deterministic` 模式下自動停用）。
 - `--window-scale <1..8>`：設定初始視窗縮放倍率（預設為 `4`，對應 `1280x960` `4:3`）。
 - `--speed <1|2|4>`：設定初始遊戲速度倍率（預設為 `1`）。
 - `--music-vol <0..100>`：設定 OPL2 RIX 背景音樂音量百分比（預設為 `100`）。

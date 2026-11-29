@@ -44,7 +44,9 @@ SdlHost::SdlHost(const HostOptions& opts)
       upscaler_(4),
       session_(machine_, upscaler_),
       aspect_mode_(opts.aspect_mode),
-      fullscreen_(opts.fullscreen) {
+      fullscreen_(opts.fullscreen),
+      host_clock_epoch_(std::chrono::steady_clock::now()) {
+  gpu_palette_smoother_.set_enabled(false);
   upscaler_.set_mode(opts.upscale_mode);
   upscaler_.set_thread_pool(pool_.get());
   upscaler_.set_dirty_policy(UpscaleDirtyPolicy::TileRowSpans);
@@ -195,9 +197,24 @@ bool SdlHost::init_sdl() {
     machine_.audio().drain_consumer();
   }
 
+  configure_palette_smoothing();
   update_window_title_inline();
   guard.committed = true;
   return true;
+}
+
+bool SdlHost::use_gpu_palette_smoother() const noexcept {
+  return render_backend_ == RenderBackendKind::OpenGL33 && opts_.smooth_fade &&
+         !opts_.deterministic && opts_.font_scale_mode != FontScaleMode::Hd4x;
+}
+
+void SdlHost::configure_palette_smoothing() {
+  const bool smooth_allowed = opts_.smooth_fade && !opts_.deterministic;
+  const bool gpu_smooth = use_gpu_palette_smoother();
+  gpu_palette_smoother_.reset();
+  gpu_palette_smoother_.set_enabled(gpu_smooth);
+  gpu_last_slot_gen_ = 0u;
+  session_.set_smooth_fade(smooth_allowed && !gpu_smooth);
 }
 
 void SdlHost::shutdown_sdl() {
@@ -226,6 +243,8 @@ void SdlHost::shutdown_sdl() {
     gl_context_ = nullptr;
   }
   render_backend_ = RenderBackendKind::SdlRenderer;
+  gpu_palette_smoother_.reset();
+  gpu_last_slot_gen_ = 0u;
   if (texture_) {
     SDL_DestroyTexture(texture_);
     texture_ = nullptr;
@@ -325,7 +344,13 @@ int SdlHost::run_interactive() {
       std::chrono::duration_cast<Clock::duration>(
           std::chrono::duration<double>(0.9 / 60.0));
   constexpr auto kEventPollInterval = std::chrono::milliseconds(8);
+  auto compute_fade_interval = [this](int max_hz) {
+    const int hz = std::clamp(display_refresh_hz_, 60, max_hz);
+    return std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(0.9 / static_cast<double>(hz)));
+  };
 
+  host_clock_epoch_ = Clock::now();
   const EmuSession::LoopOptions loop_opts{
       .guest_budget_sec = 0.012,
       .drain_audio = false,
@@ -338,10 +363,13 @@ int SdlHost::run_interactive() {
     emu_thread_.start(session_, mailbox_, cmd_queue_, loop_opts);
   }
 
-  auto step_frame = [&](auto& mailbox, auto&& present_fn, auto&& can_redraw_fn,
-                        auto&& redraw_fn) -> bool {
+  auto step_frame = [&](auto& mailbox, auto&& present_fn, auto&& fade_fn,
+                        auto&& can_redraw_fn, auto&& redraw_fn) -> bool {
     if (const auto* slot = mailbox.acquire()) {
       return present_fn(*slot);
+    }
+    if (fade_fn()) {
+      return true;
     }
     if (present_.needs_redraw()) {
       if (present_.uploaded_gen() == 0u || !can_redraw_fn()) {
@@ -358,6 +386,7 @@ int SdlHost::run_interactive() {
   };
 
   auto next_present_allowed = Clock::time_point::min();
+  auto next_fade_step_allowed = Clock::time_point::min();
   bool running = true;
   while (running) {
     process_sdl_events(running);
@@ -367,14 +396,37 @@ int SdlHost::run_interactive() {
     drain_host_events();
 
     const auto now = Clock::now();
+    const auto min_fade_interval = compute_fade_interval(240);
+    const auto novsync_fade_interval = compute_fade_interval(144);
+    bool presented = false;
     if (has_vsync_ || now >= next_present_allowed) {
-      const bool presented =
+      auto try_fade_step = [&]() -> bool {
+        if (!gpu_palette_smoother_.is_animating()) {
+          return false;
+        }
+        if (has_vsync_ && now < next_fade_step_allowed) {
+          return false;
+        }
+        const bool did_present = step_gpu_palette_fade();
+        if (has_vsync_) {
+          next_fade_step_allowed = now + min_fade_interval;
+        }
+        return did_present;
+      };
+      presented =
           use_gpu
               ? step_frame(
                     gpu_mailbox_,
-                    [this](const GpuFrameMailbox::Slot& s) {
-                      return present_gpu_slot(s);
+                    [this, now, min_fade_interval,
+                     &next_fade_step_allowed](const GpuFrameMailbox::Slot& s) {
+                      const bool ok = present_gpu_slot(s);
+                      if (has_vsync_ &&
+                          (ok || gpu_palette_smoother_.is_animating())) {
+                        next_fade_step_allowed = now + min_fade_interval;
+                      }
+                      return ok;
                     },
+                    try_fade_step,
                     [this]() {
                       return gl_renderer_ &&
                              gl_renderer_->composed_width() > 0;
@@ -385,16 +437,34 @@ int SdlHost::run_interactive() {
                     [this](const FrameMailbox::Slot& s) {
                       return present_slot(s);
                     },
+                    []() { return false; },
                     [this]() { return texture_ != nullptr; },
                     [this]() { present_texture(); });
-      if (presented && !has_vsync_) {
-        next_present_allowed = now + kMinPresentInterval;
+    }
+    const bool fade_animating = use_gpu && gpu_palette_smoother_.is_animating();
+    if (!has_vsync_) {
+      if (presented) {
+        next_present_allowed =
+            now + (fade_animating ? novsync_fade_interval : kMinPresentInterval);
+      } else if (fade_animating && now >= next_present_allowed) {
+        next_present_allowed = now + novsync_fade_interval;
       }
     }
 
     const auto after = Clock::now();
     const auto poll_deadline = after + kEventPollInterval;
-    if (!has_vsync_ && after < next_present_allowed) {
+    if (fade_animating) {
+      if (has_vsync_) {
+        const auto wait_until =
+            std::min(next_fade_step_allowed, poll_deadline);
+        if (after < wait_until) {
+          gpu_mailbox_.wait_for_fresh_until(wait_until);
+        }
+      } else if (after < next_present_allowed) {
+        std::this_thread::sleep_until(
+            std::min(next_present_allowed, poll_deadline));
+      }
+    } else if (!has_vsync_ && after < next_present_allowed) {
       std::this_thread::sleep_until(
           std::min(next_present_allowed, poll_deadline));
     } else if (use_gpu) {

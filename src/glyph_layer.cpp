@@ -885,9 +885,10 @@ void GlyphLayer4x::sync_and_latch(VgaMode13Video& video) {
   }
 
   const bool build_hd = (mode_ == FontScaleMode::Hd4x);
-  const auto& pal = video.latched_palette_argb();
-  const bool pal_changed = (video.palette_generation() != last_palette_gen_);
-  last_palette_gen_ = video.palette_generation();
+  const auto& pal = video.display_palette_argb();
+  const bool pal_changed =
+      (video.display_palette_generation() != last_palette_gen_);
+  last_palette_gen_ = video.display_palette_generation();
 
   if (front_.active_tile_count == 0 && latched_active_count_ == 0 &&
       latched_hd_active_count_ == 0) {
