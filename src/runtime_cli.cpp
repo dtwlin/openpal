@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "dos/embedded_vfs.h"
+#include "endings.h"
 #include "game_manifest.h"
 #include "midi_synth.h"
 #include "render_policy.h"
@@ -167,6 +168,7 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  --soundfont <PATH>     SoundFont 2 (.sf2) for General MIDI (or $PAL_SOUNDFONT; implies --music midi)\n"
       << "  --music-vol <0..100>   Music volume percent (OPL2/MIDI, default: 100)\n"
       << "  --sfx-vol <0..100>     Sound Blaster VOC SFX volume percent (default: 100)\n"
+      << "  --endings <MODE>       Endings: canonical (default) | branching | golden | linger | yueru | anu\n"
       << "  --wasd                 Map W/A/S/D to directional arrows (default preserves PAL keys)\n"
       << "  --fullscreen           Start in borderless desktop fullscreen\n"
       << "  --windowed             Start in windowed mode (default)\n"
@@ -372,6 +374,13 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
                                    parsed_int)) != 0) {
       if (m < 0) return 2;
       out.opts.sfx_vol = parsed_int;
+    } else if ((m = match_value_flag("--endings")) != 0) {
+      if (m < 0) return 2;
+      if (!parse_endings_mode(opt_val, out.opts.endings_mode)) {
+        err_stream << "[pal] Unknown --endings mode: " << opt_val
+                   << " (expected canonical, branching, golden, linger, yueru, or anu)\n";
+        return 2;
+      }
     } else if ((m = match_value_flag("--headless-script")) != 0) {
       if (m < 0) return 2;
       out.opts.headless_script = opt_val;

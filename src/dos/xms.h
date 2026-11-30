@@ -25,7 +25,18 @@ class XmsManager {
   XmsManager();
 
   void attach(x86emu_t* emu, std::uint8_t* guest_ram, std::size_t ram_size);
+  // Resets A20/HMA state and frees all allocated EMB handles.
+  // Preserves configured `emb_min_kb_overrides_` across reboots.
   void reset();
+
+  // Optional EMB allocation floor (used when virtual VFS patches such as
+  // `--endings` grow `SSS.MKF` Chunk 3 / Chunk 4 past `PAL!.EXE`'s compile-time
+  // 52 KB / 332 KB `AH=09h` allocation request, or to lift vanilla `PAL!.EXE`'s
+  // truncated 78 KB `WOR16.FON` allocation to 80 KB).
+  void set_emb_min_kb_override(std::uint32_t requested_kb,
+                               std::uint32_t actual_kb);
+  void clear_emb_min_kb_override(std::uint32_t requested_kb);
+  void clear_emb_min_kb_overrides();
 
   // Handles INT 2Fh AX=4300h (install check) and AX=4310h (entry pointer).
   // Returns true if handled.
@@ -57,6 +68,7 @@ class XmsManager {
 
   void handle_move_0bh(x86emu_t* emu);
   bool is_valid_handle(std::uint16_t h) const noexcept;
+  std::uint32_t resolve_emb_min_kb(std::uint32_t req_kb) const noexcept;
 
   x86emu_t* emu_ = nullptr;
   std::uint8_t* guest_ram_ = nullptr;
@@ -68,6 +80,11 @@ class XmsManager {
   std::uint32_t used_kb_ = 0;
   std::array<Handle, kMaxHandles + 1> handles_{};
   std::vector<std::uint8_t> move_scratch_;
+  struct EmbMinKbOverride {
+    std::uint32_t requested_kb = 0u;
+    std::uint32_t actual_kb = 0u;
+  };
+  std::vector<EmbMinKbOverride> emb_min_kb_overrides_;
 };
 
 }  // namespace pal

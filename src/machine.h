@@ -11,6 +11,7 @@
 
 #include "audio.h"
 #include "cheats.h"
+#include "endings.h"
 #include "dos/dos_kernel.h"
 #include "dos/ems.h"
 #include "dos/keyboard.h"
@@ -40,6 +41,7 @@ struct MachineConfig {
   int music_vol = 100;       // 0..100
   int sfx_vol = 100;         // 0..100
   bool deterministic = false;
+  EndingsMode endings_mode = EndingsMode::Canonical;
   CheatConfig cheats{};
 };
 
@@ -179,6 +181,7 @@ class X86Machine {
   };
 
   void install_bios_rom();
+  void configure_overrides_for_target(std::string_view target);
   void scan_and_install_pal_hooks();
   bool is_in_pal_timer_wait_loop() const noexcept;
   void advance_pal_speed_counters();
@@ -230,6 +233,8 @@ class X86Machine {
 
   std::string default_exe_;
   MusicMode configured_music_mode_ = MusicMode::Opl;
+  EndingsMode endings_mode_ = EndingsMode::Canonical;
+  bool endings_overrides_installed_ = false;
   bool skip_intro_ = false;
   bool intro_skip_sent_ = false;
   bool intro_skip_boosting_ = false;

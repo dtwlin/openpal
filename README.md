@@ -23,9 +23,11 @@
 - **Native OPL2 FM, Optional General MIDI (`MIDI.MKF`) & Sound Blaster 2.0/Pro Stereo Audio**:
   - Sample-accurate `44.1 kHz` stereo mixer combining `DBOPL` YM3812 OPL2 FM synthesis (`MUS.MKF` 86 RIX tracks, default `--music opl`, zero SoundFonts required), optional Roland MPU-401 General MIDI playback (`MIDI.MKF` 86 arranged multi-instrument tracks via `--music midi` or `--soundfont <PATH>`, powered by embedded `TinySoundFont` `.sf2` synthesis + `CC 91` stereo room reverb, Windows 11 `winmm.dll` fallback when no `.sf2` is present, and in-RAM restoration of `MPU401.DRV`'s omitted pitch-bend MSB byte), Sound Blaster 2.0/Pro 8-bit DMA PCM (`VOC.MKF` 211 sound effects with IRQ 7 signaling), and PC Speaker, with independent `--music-vol` and `--sfx-vol` controls.
 - **Fluidity, Modern Input & Bookmark Saves**:
-  - Unthrottled CPU burst scheduling with PAL-aware quiescent idle-loop yielding (detecting `PAL_Delay`, `PAL_WaitFrame`, and `PAL_UpdateKeyState` busy-waits to cut idle CPU usage dramatically), independent fast-forward (`F4` `1x / 2x / 4x` with OPL2/MIDI music staying `1.0x`; hold `Tab` for `16x` Turbo), SDL2 Gamepad support, `INT 33h` mouse support, preserved native PAL keys (`A/W/S/E/R/F/Q`, opt-in `--wasd`), `--skip-intro`, and `--load-save <PATH|0..48>` to stage any bookmark `.rpg` file as virtual `1.RPG`.
+  - Unthrottled CPU burst scheduling with PAL-aware quiescent idle-loop yielding (detecting `PAL_Delay`, `PAL_WaitFrame`, and `PAL_UpdateKeyState` busy-waits to cut idle CPU usage dramatically), independent fast-forward (`F4` `1x / 2x / 4x` with OPL2/MIDI music staying `1.0x`; hold `Tab` for `16x` Turbo), SDL2 Gamepad support, `INT 33h` mouse support, preserved native PAL keys (`A/W/S/E/R/F/Q`, opt-in `--wasd`), `--skip-intro`, and `--load-save <PATH|N>` (numeric index `0..999`, e.g., `SAVES/0.rpg`..`SAVES/50.rpg`) to stage any bookmark `.rpg` file as virtual `1.RPG`.
 - **Launch-Time CLI Cheats & Hacks (No In-Game Cheat UI)**:
   - Full trainer suite configured strictly via CLI flags and presets (`--cheat-preset story|god|rich|all`, God Mode, Infinite HP/MP, One-Hit Kill, Starting/Infinite Cash, Max Stats + Lv99, All/Infinite Items, All Spells, No Encounters, Shift-gated Noclip, and EXP/Gold multipliers) with zero in-game cheat overlays or hotkeys cluttering the experience.
+- **Opt-In In-Memory Branching Endings (`--endings`)**:
+  - Default `--endings canonical` preserves the 1995 ending untouched. Opt-in `--endings branching` patches `SSS.MKF` and `M.MSG` strictly in memory (zero disk edits, full `.RPG` save compatibility) to offer 5 ending routes—**Canonical 1995**, **True Reunion / Golden (`golden`)**, **Zhao Ling'er Fairy Island (`linger`)**, **Lin Yueru Jianghu (`yueru`)**, and **Anu Miaojiang / Sword Immortal (`anu`)**—with organic endgame relic checks (Five Elemental Spirit Pearls + Holy Spirit Pearl = 6 Spirit Pearls, plus **36 extra Puppet Worms** remaining in inventory in addition to the 36 turned in to Saint Aunt), looping dialogue choices, and a playable Phase-2 Fused Water Beast final boss (with defeat-rematch support). Direct route flags (`golden`, `linger`, `yueru`, `anu`; aliases: `original`/`1995`/`default`, `branch`/`all`, `reunion`/`true`, `ling`) trigger at the endgame climax and still include the Phase-2 boss battle.
 
 ## Dependencies
 
@@ -236,7 +238,7 @@ All value-taking flags accept both `--flag <VALUE>` and `--flag=<VALUE>`:
 
 - `--game-dir <DIR>`: Path to your original DOS `PAL` directory (also supported via `PAL_GAME_DIR`, or a `pal/` folder next to the executable).
 - `--save-dir <DIR>`: Directory for `1.RPG`..`5.RPG` writes (default: `$XDG_DATA_HOME/pal/saves` / `~/.local/share/pal/saves` on Linux, `%LOCALAPPDATA%\PAL\saves` on Windows 11, keeping `--game-dir` read-only).
-- `--load-save <PATH|N>`: Stage any `.rpg` save file—or numeric bookmark index `0..48` from `SAVES/<N>.rpg`—as virtual `1.RPG` in `--save-dir` so you can load it immediately from the title screen.
+- `--load-save <PATH|N>`: Stage any `.rpg` save file—or numeric bookmark index `0..999` from `SAVES/<N>.rpg` (e.g., `0..50`)—as virtual `1.RPG` in `--save-dir` so you can load it immediately from the title screen.
 - `--exe <NAME>`: Launch a specific DOS executable in `--game-dir` (default: `PAL!.EXE`).
 - `--skip-intro`: Skip intro splash screens cleanly directly to the title screen.
 - `--scale <nearest|sharp2x|sharp4x|scale2x|xbr2x|xbr4x>`: Choose initial pixel upscaler (`sharp4x` default).
@@ -252,6 +254,7 @@ All value-taking flags accept both `--flag <VALUE>` and `--flag=<VALUE>`:
 - `--soundfont <PATH>`: Path to a SoundFont 2 (`.sf2`) bank for General MIDI synthesis (automatically implies `--music midi` unless `--music` was explicitly specified; fails fast with an error if the specified file is missing or invalid). When `--music midi` is used without `--soundfont`, OpenPal searches `PAL_SOUNDFONT`, `<exe_dir>` and `--game-dir` (`soundfont.sf2`, `default.sf2`, `gm.sf2`, `soundfonts/*.sf2`), user data directories (`$XDG_DATA_HOME/pal/soundfonts` or `~/.local/share/pal/soundfonts` on Linux; `%LOCALAPPDATA%\PAL\soundfonts` or `%APPDATA%\PAL\soundfonts` on Windows 11), standard Linux system SoundFonts (`/usr/share/sounds/sf2/...`, `/usr/share/soundfonts/...`), and Windows 11's interactive inbox `winmm.dll` (`MIDI_MAPPER`) fallback.
 - `--music-vol <0..100>`: Background music volume percent for both OPL2 RIX and General MIDI (`100` default).
 - `--sfx-vol <0..100>`: Sound Blaster VOC sound effects volume percent (`100` default).
+- `--endings <canonical|branching|golden|linger|yueru|anu>`: Opt-in in-memory branching endings mode (case-insensitive; aliases: `original`/`1995`/`default` -> `canonical`, `branch`/`all` -> `branching`, `reunion`/`true` -> `golden`, `ling` -> `linger`). `canonical` (**default**) preserves 100% original 1995 endings. `branching` adds an in-game Saint Aunt hint, endgame relic checks—without all 6 Spirit Pearls, **Anu Miaojiang / Sword Immortal (`anu`)** and **Canonical 1995** are offered; collecting all 6 Spirit Pearls (Five Elemental Spirit Pearls + Holy Spirit Pearl) also unlocks **Zhao Ling'er Fairy Island (`linger`)**; also holding **36 extra Puppet Worms** remaining in inventory (in addition to the 36 turned in to Saint Aunt) unlocks **True Reunion / Golden (`golden`)** and **Lin Yueru Jianghu (`yueru`)** for all 5 routes—looping dialogue choices, and a playable Phase-2 Fused Water Beast final boss with defeat-rematch support. Direct route overrides (`golden`, `linger`, `yueru`, `anu`) bypass relic checks at the endgame climax (after defeating Baiyue) and launch directly into that route's playable Phase-2 boss battle and epilogue, strictly in memory without altering files on disk or breaking existing `.RPG` saves.
 - `--wasd`: Map `W/A/S/D` to directional arrows (off by default to preserve native PAL battle keys).
 - `--fullscreen` / `--windowed`: Start in borderless desktop fullscreen or windowed mode (`--windowed` default).
 - `--no-mouse-warp`: Disable automatic host cursor snapping on DOS `INT 33h AX=0004h`.
@@ -300,6 +303,12 @@ Examples:
 
 # Custom trainer run with Shift-gated noclip and 10x EXP:
 ./build/pal-linux --game-dir /path/to/pal --cheat-god --cheat-noclip --cheat-xp-mult 10 --skip-intro
+
+# Branching endings (organic relic checks: Five Elemental + Holy Spirit Pearls
+# + 36 extra Puppet Worms in inventory; or direct True Reunion / Golden Ending
+# climax + Phase-2 boss preview from late-game bookmark #50):
+./build/pal-linux --game-dir /path/to/pal --endings branching
+./build/pal-linux --game-dir /path/to/pal --load-save 50 --endings golden
 ```
 
 ## License

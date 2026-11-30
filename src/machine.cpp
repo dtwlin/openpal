@@ -90,6 +90,7 @@ X86Machine::X86Machine(const MachineConfig& cfg)
       cheats_(cfg.cheats),
       default_exe_(cfg.exe_name),
       configured_music_mode_(cfg.music_mode),
+      endings_mode_(cfg.endings_mode),
       skip_intro_(cfg.skip_intro) {
   set_base_speed_multiplier(cfg.speed_multiplier);
   set_deterministic(cfg.deterministic);
@@ -109,11 +110,7 @@ X86Machine::X86Machine(const MachineConfig& cfg)
   }
 
   if (!cfg.game_dir.empty() || cfg.embedded_vfs != nullptr) {
-    if (CaseInsensitiveVfs::dos_basename_upper(cfg.exe_name) != "INSTALL.EXE") {
-      const MusicMode eff_music =
-          audio_.midi_active() ? configured_music_mode_ : MusicMode::Opl;
-      vfs_.ensure_audio_setup_override(eff_music);
-    }
+    configure_overrides_for_target(cfg.exe_name);
     if (!cfg.load_save_spec.empty()) {
       std::string err;
       if (!vfs_.stage_bookmark_save(cfg.load_save_spec, &err)) {
@@ -223,6 +220,44 @@ void X86Machine::install_bios_rom() {
   guest_ram_[kBdaScreenRows] = 24u;
 }
 
+void X86Machine::configure_overrides_for_target(std::string_view target) {
+  if (vfs_.root_dir().empty() && vfs_.embedded_vfs() == nullptr) {
+    return;
+  }
+  if (CaseInsensitiveVfs::dos_basename_upper(target) == "INSTALL.EXE") {
+    vfs_.clear_memory_override("SETUP.DAT");
+    vfs_.clear_memory_override("SSS.MKF");
+    vfs_.clear_memory_override("M.MSG");
+    xms_.clear_emb_min_kb_override(52u);
+    xms_.clear_emb_min_kb_override(78u);
+    xms_.clear_emb_min_kb_override(332u);
+    endings_overrides_installed_ = false;
+    return;
+  }
+  const MusicMode eff_music =
+      audio_.midi_active() ? configured_music_mode_ : MusicMode::Opl;
+  vfs_.ensure_audio_setup_override(eff_music);
+  if (endings_mode_ != EndingsMode::Canonical &&
+      (!endings_overrides_installed_ ||
+       !vfs_.resolve_memory_override("SSS.MKF").has_value() ||
+       !vfs_.resolve_memory_override("M.MSG").has_value())) {
+    std::string err;
+    if (install_endings_vfs_overrides(vfs_, endings_mode_, &err, &xms_)) {
+      endings_overrides_installed_ = true;
+    } else {
+      endings_overrides_installed_ = false;
+      std::cerr << "[pal] warning: branching endings patch skipped: " << err
+                << "\n";
+    }
+  }
+  // Vanilla `PAL!.EXE` truncates `WOR16.FON` bitmap payload size
+  // (`80,640 / 1024 = 78` KiB = 79,872 B < 80,640 B) when requesting its
+  // XMS EMB, causing the final 15 KiB `AH=0Bh` copy (503 Big5 glyphs with
+  // `gidx >= 2185`, e.g. `暖`/`境`) to fail XMS bounds checks (`BL=0xA6`).
+  // Grant 80 KiB so every Big5 glyph loads cleanly in all modes.
+  xms_.set_emb_min_kb_override(78u, 80u);
+}
+
 bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   std::string target(program);
   if (target.empty()) {
@@ -262,12 +297,8 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   intro_skip_space_held_ = false;
   intro_skip_countdown_ = skip_intro_ ? 450 : 0;
   intro_skip_accum_sec_ = 0.0;
-  if ((!vfs_.root_dir().empty() || vfs_.embedded_vfs() != nullptr) &&
-      CaseInsensitiveVfs::dos_basename_upper(target) != "INSTALL.EXE") {
-    const MusicMode eff_music =
-        audio_.midi_active() ? configured_music_mode_ : MusicMode::Opl;
-    vfs_.ensure_audio_setup_override(eff_music);
-  }
+  xms_.reset();
+  configure_overrides_for_target(target);
   audio_.reset_for_boot();
   glyph_layer_.reset();
   cheats_.reset(guest_ram_.data(), guest_ram_.size());

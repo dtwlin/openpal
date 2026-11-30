@@ -281,11 +281,28 @@ bool CaseInsensitiveVfs::is_valid_write_path(std::string_view dos_path) {
 }
 
 void CaseInsensitiveVfs::set_memory_override(std::string_view dos_name,
-                                             std::vector<std::uint8_t> bytes) {
+                                             std::vector<std::uint8_t> bytes,
+                                             bool read_only) {
   const std::string key = dos_basename_upper(dos_name);
   if (!key.empty()) {
-    mem_overrides_[key] = std::move(bytes);
+    mem_overrides_[key] = MemoryOverride{std::move(bytes), read_only};
   }
+}
+
+bool CaseInsensitiveVfs::is_read_only_memory_override(
+    std::string_view dos_path) const {
+  if (mem_overrides_.empty() ||
+      classify_device(dos_path) != DosDeviceKind::None) {
+    return false;
+  }
+  const std::string rel = normalize_dos_relpath(dos_path);
+  if (rel.empty() || rel.find('/') != std::string::npos ||
+      contains_parent_ref(rel) || has_invalid_dos_chars(rel) ||
+      has_reserved_segment(rel)) {
+    return false;
+  }
+  const auto it = mem_overrides_.find(util::ascii_upper(rel));
+  return it != mem_overrides_.end() && it->second.read_only;
 }
 
 void CaseInsensitiveVfs::clear_memory_override(std::string_view dos_name) {
@@ -465,7 +482,8 @@ CaseInsensitiveVfs::resolve_memory_override(std::string_view dos_path) const {
   if (it == mem_overrides_.end()) {
     return std::nullopt;
   }
-  return std::span<const std::uint8_t>(it->second.data(), it->second.size());
+  return std::span<const std::uint8_t>(it->second.bytes.data(),
+                                       it->second.bytes.size());
 }
 
 std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_read(
@@ -518,6 +536,30 @@ bool CaseInsensitiveVfs::read_all_bytes(std::string_view dos_path,
   return false;
 }
 
+bool CaseInsensitiveVfs::read_base_asset_bytes(
+    std::string_view dos_path, std::vector<std::uint8_t>& out) const {
+  out.clear();
+  if (classify_device(dos_path) != DosDeviceKind::None) {
+    return false;
+  }
+  const std::string rel = normalize_dos_relpath(dos_path);
+  if (rel.empty() || rel == "." || rel.back() == '/' ||
+      contains_parent_ref(rel) || has_invalid_dos_chars(rel) ||
+      has_reserved_segment(rel)) {
+    return false;
+  }
+  if (auto host_path = lookup_case_insensitive(root_dir_, rel, true)) {
+    return read_host_file_bytes(*host_path, out);
+  }
+  if (embedded_vfs_ != nullptr) {
+    if (auto mem = embedded_vfs_->try_find_file(rel)) {
+      out.assign(mem->begin(), mem->end());
+      return true;
+    }
+  }
+  return false;
+}
+
 std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
     std::string_view dos_path, bool truncate_or_create) {
   std::string rel;
@@ -530,6 +572,10 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
     return std::nullopt;
   }
   const std::string upper_rel = util::ascii_upper(rel);
+  if (const auto ro_it = mem_overrides_.find(upper_rel);
+      ro_it != mem_overrides_.end() && ro_it->second.read_only) {
+    return std::nullopt;
+  }
   std::error_code ec;
   std::filesystem::create_directories(target_base, ec);
   isolated_save_dir_ =
@@ -549,8 +595,9 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
     }
   }
 
-  // If the guest opens a staged memory-override file for write, materialize
-  // it (when not truncating) or supersede it cleanly after symlink validation.
+  // If the guest opens a staged mutable memory-override file for write,
+  // materialize it (when not truncating) or supersede it cleanly after symlink
+  // validation.
   auto ov_it = mem_overrides_.find(upper_rel);
   if (ov_it != mem_overrides_.end()) {
     if (existing && using_cow_save_dir) {
@@ -559,9 +606,10 @@ std::optional<std::filesystem::path> CaseInsensitiveVfs::resolve_for_write(
     if (!truncate_or_create) {
       std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
       if (!ofs ||
-          (!ov_it->second.empty() &&
-           !ofs.write(reinterpret_cast<const char*>(ov_it->second.data()),
-                      static_cast<std::streamsize>(ov_it->second.size())))) {
+          (!ov_it->second.bytes.empty() &&
+           !ofs.write(reinterpret_cast<const char*>(ov_it->second.bytes.data()),
+                      static_cast<std::streamsize>(
+                          ov_it->second.bytes.size())))) {
         ofs.close();
         if (!existing) {
           std::filesystem::remove(dst, ec);
@@ -783,12 +831,12 @@ std::vector<DosDirMatch> CaseInsensitiveVfs::find_matching(
     scan_dir(save_dir_);
   }
   if (dir_part.empty()) {
-    for (const auto& [up_name, data] : mem_overrides_) {
+    for (const auto& [up_name, ov] : mem_overrides_) {
       if (up_name.size() <= 12u && wildcard_match(up_pat, up_name)) {
         merged[up_name] = DosDirMatch{
             .dos_name = up_name,
-            .size = static_cast<std::uint32_t>(data.size()),
-            .attr = 0x20u,
+            .size = static_cast<std::uint32_t>(ov.bytes.size()),
+            .attr = ov.read_only ? std::uint8_t{0x01u} : std::uint8_t{0x20u},
         };
       }
     }

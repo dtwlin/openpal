@@ -37,6 +37,41 @@ void XmsManager::reset() {
   }
 }
 
+void XmsManager::set_emb_min_kb_override(std::uint32_t requested_kb,
+                                         std::uint32_t actual_kb) {
+  if (requested_kb == 0u || actual_kb <= requested_kb || actual_kb > kTotalKb) {
+    return;
+  }
+  for (EmbMinKbOverride& ov : emb_min_kb_overrides_) {
+    if (ov.requested_kb == requested_kb) {
+      ov.actual_kb = std::max(ov.actual_kb, actual_kb);
+      return;
+    }
+  }
+  emb_min_kb_overrides_.push_back(EmbMinKbOverride{requested_kb, actual_kb});
+}
+
+void XmsManager::clear_emb_min_kb_override(std::uint32_t requested_kb) {
+  std::erase_if(emb_min_kb_overrides_,
+                [requested_kb](const EmbMinKbOverride& ov) {
+                  return ov.requested_kb == requested_kb;
+                });
+}
+
+void XmsManager::clear_emb_min_kb_overrides() {
+  emb_min_kb_overrides_.clear();
+}
+
+std::uint32_t XmsManager::resolve_emb_min_kb(
+    std::uint32_t req_kb) const noexcept {
+  for (const EmbMinKbOverride& ov : emb_min_kb_overrides_) {
+    if (req_kb == ov.requested_kb && ov.actual_kb > req_kb) {
+      return ov.actual_kb;
+    }
+  }
+  return req_kb;
+}
+
 bool XmsManager::is_valid_handle(std::uint16_t h) const noexcept {
   return h >= 1u && h <= static_cast<std::uint16_t>(kMaxHandles) &&
          handles_[h].allocated;
@@ -302,8 +337,9 @@ void XmsManager::handle_xms_call(x86emu_t* emu) {
 
     case 0x09u:   // Allocate EMB (DX = KB)
     case 0x89u: { // Allocate Any EMB (EDX = KB)
-      const std::uint32_t req_kb =
-          (ah == 0x89u) ? emu->x86.R_EDX : static_cast<std::uint32_t>(emu->x86.R_DX);
+      const std::uint32_t req_kb = resolve_emb_min_kb(
+          (ah == 0x89u) ? emu->x86.R_EDX
+                        : static_cast<std::uint32_t>(emu->x86.R_DX));
       if (req_kb > free_kb()) {
         emu->x86.R_AX = 0u;
         emu->x86.R_BL = 0xA0u;  // All extended memory allocated
@@ -433,8 +469,9 @@ void XmsManager::handle_xms_call(x86emu_t* emu) {
         emu->x86.R_BL = 0xABu;
         break;
       }
-      const std::uint32_t new_kb =
-          (ah == 0x8Fu) ? emu->x86.R_EBX : static_cast<std::uint32_t>(emu->x86.R_BX);
+      const std::uint32_t new_kb = resolve_emb_min_kb(
+          (ah == 0x8Fu) ? emu->x86.R_EBX
+                        : static_cast<std::uint32_t>(emu->x86.R_BX));
       const std::uint32_t old_kb = handles_[h_id].size_kb;
       if (new_kb > old_kb && (new_kb - old_kb) > free_kb()) {
         emu->x86.R_AX = 0u;

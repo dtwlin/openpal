@@ -67,6 +67,8 @@ fi
 expect_exit 0 "--no-scale-font" "pal-linux --help" "${RUNTIME_BIN}" --help
 expect_exit 0 "--no-smooth-fade" "pal-linux --help smooth-fade" "${RUNTIME_BIN}" --help
 expect_exit 0 "--soundfont" "pal-linux --help soundfont" "${RUNTIME_BIN}" --help
+expect_exit 0 "--endings" "pal-linux --help endings" "${RUNTIME_BIN}" --help
+expect_exit 0 "canonical (default) | branching | golden | linger | yueru | anu" "pal-linux --help endings modes" "${RUNTIME_BIN}" --help
 expect_exit 0 "PAL_SOUNDFONT" "pal-linux --help PAL_SOUNDFONT" "${RUNTIME_BIN}" --help
 expect_exit 0 "PAL_GAME_DIR" "pal-linux --help PAL_GAME_DIR" "${RUNTIME_BIN}" --help
 expect_exit 0 "--cheat-preset" "pal-linux -h" "${RUNTIME_BIN}" -h
@@ -86,6 +88,10 @@ expect_exit 2 "Unknown --cheat-preset" "pal-linux invalid cheat preset" "${RUNTI
 expect_exit 2 "Unknown --music mode" "pal-linux invalid music mode" "${RUNTIME_BIN}" --music=bogus
 expect_exit 2 "Missing argument for --music" "pal-linux missing music value" "${RUNTIME_BIN}" --music
 expect_exit 2 "Missing argument for --music" "pal-linux empty =music value" "${RUNTIME_BIN}" --music=
+expect_exit 2 "Unknown --endings mode" "pal-linux invalid endings mode" "${RUNTIME_BIN}" --endings=bogus
+expect_exit 2 "Missing argument for --endings" "pal-linux missing endings value" "${RUNTIME_BIN}" --endings
+expect_exit 2 "Missing argument for --endings" "pal-linux empty =endings value" "${RUNTIME_BIN}" --endings=
+expect_exit 2 "Missing argument for --endings" "pal-linux empty separate endings value" "${RUNTIME_BIN}" --endings ""
 expect_exit 2 "Missing argument for --soundfont" "pal-linux missing soundfont" "${RUNTIME_BIN}" --soundfont
 expect_exit 2 "Missing argument for --soundfont" "pal-linux empty =soundfont" "${RUNTIME_BIN}" --soundfont=
 expect_exit 2 "Missing argument for --soundfont" "pal-linux empty soundfont arg" "${RUNTIME_BIN}" --soundfont ""
@@ -107,6 +113,20 @@ expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --music=midi CLI accepte
   "${RUNTIME_BIN}" --music=midi --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --music=opl CLI accepted" \
   "${RUNTIME_BIN}" --music=opl --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --endings=canonical CLI accepted" \
+  "${RUNTIME_BIN}" --endings=canonical --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --endings=branching CLI accepted" \
+  "${RUNTIME_BIN}" --endings=branching --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --endings golden CLI accepted" \
+  "${RUNTIME_BIN}" --endings golden --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --endings=linger CLI accepted" \
+  "${RUNTIME_BIN}" --endings=linger --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --endings=yueru CLI accepted" \
+  "${RUNTIME_BIN}" --endings=yueru --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --endings=anu CLI accepted" \
+  "${RUNTIME_BIN}" --endings=anu --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --endings aliases + last-flag-wins accepted" \
+  "${RUNTIME_BIN}" --endings original --endings=1995 --endings=reunion --endings=ling --endings=branch --endings=all --endings=true --endings=default --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --no-smooth-fade CLI accepted" \
   "${RUNTIME_BIN}" --no-smooth-fade --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --smooth-fade CLI accepted" \

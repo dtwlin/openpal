@@ -38,6 +38,7 @@
 #include "dos/vfs.h"
 #include "dos/xms.h"
 #include "emu_session.h"
+#include "endings.h"
 #include "frame_mailbox.h"
 #include "frame_profiler.h"
 #include "game_manifest.h"
@@ -5729,6 +5730,1298 @@ void test_general_midi_and_mpu401() {
   }
 }
 
+void test_branching_endings() {
+  using namespace pal;
+
+  // 1. Mode parsing & canonical string names (all aliases + case-insensitivity)
+  {
+    EndingsMode m = EndingsMode::Branching;
+    EXT_TRUE(parse_endings_mode("canonical", m) && m == EndingsMode::Canonical);
+    EXT_TRUE(parse_endings_mode("ORIGINAL", m) && m == EndingsMode::Canonical);
+    EXT_TRUE(parse_endings_mode("1995", m) && m == EndingsMode::Canonical);
+    EXT_TRUE(parse_endings_mode("default", m) && m == EndingsMode::Canonical);
+    EXT_TRUE(parse_endings_mode("branching", m) && m == EndingsMode::Branching);
+    EXT_TRUE(parse_endings_mode("BRANCH", m) && m == EndingsMode::Branching);
+    EXT_TRUE(parse_endings_mode("all", m) && m == EndingsMode::Branching);
+    EXT_TRUE(parse_endings_mode("golden", m) && m == EndingsMode::Golden);
+    EXT_TRUE(parse_endings_mode("Reunion", m) && m == EndingsMode::Golden);
+    EXT_TRUE(parse_endings_mode("true", m) && m == EndingsMode::Golden);
+    EXT_TRUE(parse_endings_mode("linger", m) && m == EndingsMode::Linger);
+    EXT_TRUE(parse_endings_mode("Ling", m) && m == EndingsMode::Linger);
+    EXT_TRUE(parse_endings_mode("yueru", m) && m == EndingsMode::Yueru);
+    EXT_TRUE(parse_endings_mode("Anu", m) && m == EndingsMode::Anu);
+    EXT_TRUE(!parse_endings_mode("", m));
+    EXT_EQ(m, EndingsMode::Anu);
+    EXT_TRUE(!parse_endings_mode("secret", m));
+    EXT_EQ(m, EndingsMode::Anu);
+    EXT_TRUE(!parse_endings_mode("canonical_too_long_for_stack_buf", m));
+    EXT_EQ(m, EndingsMode::Anu);
+
+    EXT_EQ(std::string(endings_mode_name(EndingsMode::Canonical)), "canonical");
+    EXT_EQ(std::string(endings_mode_name(EndingsMode::Branching)), "branching");
+    EXT_EQ(std::string(endings_mode_name(EndingsMode::Golden)), "golden");
+    EXT_EQ(std::string(endings_mode_name(EndingsMode::Linger)), "linger");
+    EXT_EQ(std::string(endings_mode_name(EndingsMode::Yueru)), "yueru");
+    EXT_EQ(std::string(endings_mode_name(EndingsMode::Anu)), "anu");
+    EXT_EQ(std::string(endings_mode_name(static_cast<EndingsMode>(99))),
+           "canonical");
+  }
+
+  // 2. UTF-8 -> Big5 encoder & WOR16.ASC glyph validation
+  {
+    std::vector<std::uint8_t> out_big5 = {0x99u};
+    std::string err;
+    EXT_TRUE(encode_endings_big5("", {}, out_big5, &err));
+    EXT_TRUE(out_big5.empty());
+
+    EXT_TRUE(encode_endings_big5("A1\xE6\x9D\x8E\xE9\x80\x8D\xE9\x81\x99", {},
+                                 out_big5, &err));
+    // "A1" + 李(A7 F5) 逍(B3 70) 遙(BB BB)
+    EXT_EQ(out_big5.size(), 8u);
+    EXT_EQ(out_big5[0], static_cast<std::uint8_t>('A'));
+    EXT_EQ(out_big5[1], static_cast<std::uint8_t>('1'));
+    EXT_EQ(out_big5[2], 0xA7u);
+    EXT_EQ(out_big5[3], 0xF5u);
+    EXT_EQ(out_big5[4], 0xB3u);
+    EXT_EQ(out_big5[5], 0x70u);
+    EXT_EQ(out_big5[6], 0xBBu);
+    EXT_EQ(out_big5[7], 0xBBu);
+
+    // Passing WOR16.ASC subset containing only 李(A7 F5) accepts 李 and rejects 逍.
+    const std::array<std::uint8_t, 2> mini_wor16 = {0xA7u, 0xF5u};
+    EXT_TRUE(encode_endings_big5("\xE6\x9D\x8E", mini_wor16, out_big5, &err));
+    err.clear();
+    EXT_TRUE(!encode_endings_big5("\xE9\x80\x8D", mini_wor16, out_big5, &err));
+    EXT_TRUE(err.find("WOR16.ASC") != std::string::npos);
+    EXT_TRUE(!encode_endings_big5("\xE9\x80\x8D", mini_wor16, out_big5, nullptr));
+
+    // Odd-length WOR16.ASC (1 byte or 3 bytes) is rejected cleanly (never silently skipped).
+    const std::array<std::uint8_t, 1> odd1_wor16 = {0xA7u};
+    const std::array<std::uint8_t, 3> odd3_wor16 = {0xA7u, 0xF5u, 0xB3u};
+    out_big5 = {0x42u};
+    err.clear();
+    EXT_TRUE(!encode_endings_big5("\xE6\x9D\x8E", odd1_wor16, out_big5, &err));
+    EXT_TRUE(out_big5.empty());
+    EXT_TRUE(err.find("WOR16.ASC") != std::string::npos);
+    err.clear();
+    EXT_TRUE(!encode_endings_big5("\xE6\x9D\x8E", odd3_wor16, out_big5, &err));
+    EXT_TRUE(err.find("odd") != std::string::npos);
+    EXT_TRUE(!encode_endings_big5("\xE6\x9D\x8E", odd1_wor16, out_big5, nullptr));
+
+    // Unsupported non-ASCII codepoints (2-byte Latin-1, 3-byte missing CJK, 4-byte emoji)
+    for (std::string_view bad_cp : {
+             std::string_view("\xC3\xA9"),        // U+00E9
+             std::string_view("\xE8\xA9\x94"),    // 詔 (absent from WOR16.ASC)
+             std::string_view("\xF0\x9F\x98\x80") // U+1F600
+         }) {
+      err.clear();
+      EXT_TRUE(!encode_endings_big5(bad_cp, {}, out_big5, &err));
+      EXT_TRUE(err.find("Unsupported") != std::string::npos);
+      EXT_TRUE(!encode_endings_big5(bad_cp, {}, out_big5, nullptr));
+    }
+
+    // Malformed, overlong, surrogate, and out-of-range UTF-8 byte sequences
+    for (std::string_view bad_utf8 : {
+             std::string_view("\x80"),                // stray continuation
+             std::string_view("\xC2"),                // truncated 2-byte
+             std::string_view("\xC2\x20"),            // bad 2-byte b1
+             std::string_view("\xC0\xAF"),            // overlong 2-byte '/'
+             std::string_view("\xC1\xBF"),            // overlong 2-byte U+007F
+             std::string_view("\xE4\xB8"),            // truncated 3-byte
+             std::string_view("\xE4\x20\x80"),        // bad 3-byte b1
+             std::string_view("\xE4\xB8\x20"),        // bad 3-byte b2
+             std::string_view("\xE0\x80\x80"),        // overlong 3-byte U+0000
+             std::string_view("\xE0\x9F\xBF"),        // overlong 3-byte U+07FF
+             std::string_view("\xED\xA0\x80"),        // UTF-16 surrogate U+D800
+             std::string_view("\xED\xBF\xBF"),        // UTF-16 surrogate U+DFFF
+             std::string_view("\xF0\x90\x80"),        // truncated 4-byte
+             std::string_view("\xF0\x20\x80\x80"),    // bad 4-byte b1
+             std::string_view("\xF0\x90\x20\x80"),    // bad 4-byte b2
+             std::string_view("\xF0\x90\x80\x20"),    // bad 4-byte b3
+             std::string_view("\xF0\x80\x80\x80"),    // overlong 4-byte U+0000
+             std::string_view("\xF0\x8F\xBF\xBF"),    // overlong 4-byte U+FFFF
+             std::string_view("\xF4\x90\x80\x80"),    // > U+10FFFF (U+110000)
+             std::string_view("\xF7\xBF\xBF\xBF"),    // > U+10FFFF
+             std::string_view("\xF8\x80\x80\x80"),    // invalid 5-byte lead
+         }) {
+      err.clear();
+      EXT_TRUE(!encode_endings_big5(bad_utf8, {}, out_big5, &err));
+      EXT_TRUE(err.find("Invalid UTF-8") != std::string::npos);
+      EXT_TRUE(!encode_endings_big5(bad_utf8, {}, out_big5, nullptr));
+    }
+  }
+
+  // Helper to synthesize a valid 5-chunk SSS.MKF + M.MSG with all 1995 DOS PAL
+  // anchors and realistic default script count (`0xA534` so `0x97B2..0x98B4`
+  // Yueru equip scripts are in bounds).
+  auto make_synthetic_sss_and_msg =
+      [](std::uint32_t script_count = 0xA534u,
+         std::uint32_t msg_count = 0x2A00u,
+         bool odd_msg_tail = false) {
+        const std::uint32_t m_msg_bytes =
+            msg_count * 2u + (odd_msg_tail ? 1u : 0u);
+        std::vector<std::uint8_t> m_msg(m_msg_bytes, 0x20u);
+        for (std::size_t i = 0; i < m_msg.size(); ++i) {
+          m_msg[i] = static_cast<std::uint8_t>(0x21u + (i % 63u));
+        }
+        const std::uint32_t chunk0_size = 32u;
+        const std::uint32_t chunk1_size = 8u;
+        const std::uint32_t chunk2_size = 12u;
+        const std::uint32_t chunk3_size = (msg_count + 1u) * 4u;
+        const std::uint32_t chunk4_size = script_count * 8u;
+        const std::array<std::uint32_t, 6> offs = {
+            24u,
+            24u + chunk0_size,
+            24u + chunk0_size + chunk1_size,
+            24u + chunk0_size + chunk1_size + chunk2_size,
+            24u + chunk0_size + chunk1_size + chunk2_size + chunk3_size,
+            24u + chunk0_size + chunk1_size + chunk2_size + chunk3_size +
+                chunk4_size,
+        };
+        std::vector<std::uint8_t> sss(offs[5], 0u);
+        for (std::size_t i = 0; i < offs.size(); ++i) {
+          ext_write_le32(sss.data() + i * 4u, offs[i]);
+        }
+        // Populate distinctive non-zero Chunk 0..2 payloads to verify preservation.
+        for (std::uint32_t p = offs[0]; p < offs[3]; ++p) {
+          sss[p] = static_cast<std::uint8_t>((p * 17u + 3u) & 0xFFu);
+        }
+        for (std::uint32_t i = 0; i < msg_count; ++i) {
+          ext_write_le32(sss.data() + offs[3] + i * 4u, i * 2u);
+        }
+        ext_write_le32(sss.data() + offs[3] + msg_count * 4u, m_msg_bytes);
+        auto set_inst = [&](std::uint16_t idx, std::uint16_t op,
+                            std::uint16_t a, std::uint16_t b, std::uint16_t c) {
+          std::uint8_t* p = sss.data() + offs[4] + static_cast<std::size_t>(idx) * 8u;
+          ext_write_le16(p + 0u, op);
+          ext_write_le16(p + 2u, a);
+          ext_write_le16(p + 4u, b);
+          ext_write_le16(p + 6u, c);
+        };
+        if (script_count > 0x803Cu) {
+          set_inst(0x1000u, 0x0011u, 1u, 2u, 3u);        // Non-anchor sentinel
+          set_inst(0x1123u, 0x0005u, 0u, 0u, 0u);        // ClearDialog anchor
+          set_inst(0x1124u, 0x0043u, 0x001Au, 3u, 0u);   // PlayMusic anchor
+          set_inst(0x1137u, 0x008Bu, 8u, 0u, 0u);        // Gallery SetPalette(8)
+          set_inst(0x1144u, 0x0077u, 1u, 0u, 0u);        // Credits FadeOutMusic(1)
+          set_inst(0x8038u, 0x0009u, 5u, 0u, 0u);        // Non-anchor sentinel
+          set_inst(0x8039u, 0x003Du, 0x0052u, 0u, 0u);   // Saint Aunt DialogLower
+          set_inst(0x803Au, 0xFFFFu, 0x29A4u, 0u, 0u);   // Saint Aunt speaker
+          set_inst(0x803Bu, 0xFFFFu, 0x29A5u, 0u, 0u);   // Saint Aunt turn-in
+          set_inst(0x803Cu, 0x0020u, 0x0098u, 36u, 0u);  // RemoveItem 36 worms
+        }
+        if (script_count > 0x98B4u) {
+          for (std::uint16_t eq : {0x97B2u, 0x9814u, 0x97EDu, 0x98B4u, 0x984Au,
+                                   0x9866u}) {
+            set_inst(eq, 0x0018u, 0x000Bu, 0x00CEu, 0u);
+          }
+        }
+        return std::make_pair(std::move(sss), std::move(m_msg));
+      };
+
+  const auto [base_sss, base_msg] = make_synthetic_sss_and_msg();
+
+  // Build a populated WOR16.ASC covering every double-byte Big5 glyph emitted
+  // across Branching mode so all 5 modes are verified with non-empty WOR16.ASC.
+  std::vector<std::uint8_t> populated_wor16;
+  {
+    PatchedEndingsArchives probe;
+    std::string err;
+    EXT_TRUE(build_endings_archive_overrides(EndingsMode::Branching, base_sss,
+                                             base_msg, {}, probe, &err));
+    std::unordered_set<std::uint16_t> seen;
+    for (std::size_t i = base_msg.size(); i + 1u < probe.m_msg.size();) {
+      if (probe.m_msg[i] >= 0x80u) {
+        const std::uint16_t code = static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(probe.m_msg[i]) << 8) |
+            static_cast<std::uint16_t>(probe.m_msg[i + 1u]));
+        if (seen.insert(code).second) {
+          populated_wor16.push_back(probe.m_msg[i]);
+          populated_wor16.push_back(probe.m_msg[i + 1u]);
+        }
+        i += 2u;
+      } else {
+        ++i;
+      }
+    }
+    EXT_TRUE(seen.size() >= 300u);
+    // Removing a single required glyph from populated_wor16 must fail validation.
+    std::vector<std::uint8_t> minus_one(populated_wor16.begin() + 2,
+                                        populated_wor16.end());
+    PatchedEndingsArchives fail_probe;
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Branching, base_sss,
+                                              base_msg, minus_one, fail_probe,
+                                              &err));
+    EXT_TRUE(err.find("WOR16.ASC") != std::string::npos);
+  }
+
+  // 3. Structural + semantic bytecode graph validation across all 5 non-canonical modes
+  for (EndingsMode mode : {EndingsMode::Branching, EndingsMode::Golden,
+                           EndingsMode::Linger, EndingsMode::Yueru,
+                           EndingsMode::Anu}) {
+    PatchedEndingsArchives patched;
+    std::string err;
+    EXT_TRUE(build_endings_archive_overrides(mode, base_sss, base_msg,
+                                             populated_wor16, patched, &err));
+    EXT_TRUE(err.empty());
+    EXT_TRUE(patched.added_messages >= 15u);
+    EXT_TRUE(patched.added_scripts >= 60u);
+    if (mode == EndingsMode::Branching) {
+      EXT_TRUE(patched.added_messages > 80u);
+      EXT_TRUE(patched.added_scripts > 300u);
+    }
+    EXT_TRUE(patched.chunk3_bytes > 0u && patched.chunk4_bytes > 0u);
+    EXT_EQ((patched.m_msg.size() & 1u), 0u);
+
+    std::array<std::uint32_t, 6> boffs{}, poffs{};
+    for (std::size_t i = 0; i < 6u; ++i) {
+      boffs[i] = ext_read_le32(base_sss.data() + i * 4u);
+      poffs[i] = ext_read_le32(patched.sss_mkf.data() + i * 4u);
+    }
+    EXT_EQ(poffs[0], 24u);
+    EXT_EQ(poffs[1], boffs[1]);
+    EXT_EQ(poffs[2], boffs[2]);
+    EXT_EQ(poffs[3], boffs[3]);
+    EXT_EQ(poffs[5], static_cast<std::uint32_t>(patched.sss_mkf.size()));
+
+    // Bit-for-bit preservation of Chunks 0..2, base msg_offsets, and base M.MSG.
+    EXT_EQ(std::memcmp(base_sss.data() + boffs[0],
+                       patched.sss_mkf.data() + poffs[0], boffs[3] - boffs[0]),
+           0);
+    EXT_EQ(std::memcmp(base_sss.data() + boffs[3],
+                       patched.sss_mkf.data() + poffs[3], boffs[4] - boffs[3]),
+           0);
+    EXT_EQ(std::memcmp(base_msg.data(), patched.m_msg.data(), base_msg.size()),
+           0);
+
+    const std::uint32_t c3_bytes = poffs[4] - poffs[3];
+    const std::uint32_t c4_bytes = poffs[5] - poffs[4];
+    EXT_EQ(c3_bytes % 4u, 0u);
+    EXT_EQ(c4_bytes % 8u, 0u);
+    // Even-byte XMS AH=0Bh alignment guarantee:
+    EXT_EQ(c3_bytes & 1u, 0u);
+    EXT_EQ(c4_bytes & 1u, 0u);
+
+    const std::uint32_t base_scripts = (boffs[5] - boffs[4]) / 8u;
+    const std::uint32_t total_msgs = (c3_bytes / 4u) - 1u;
+    const std::uint32_t total_scripts = c4_bytes / 8u;
+
+    struct Inst {
+      std::uint16_t op, a, b, c;
+    };
+    auto get_inst = [&](std::uint32_t idx) -> Inst {
+      const std::uint8_t* p =
+          patched.sss_mkf.data() + poffs[4] + static_cast<std::size_t>(idx) * 8u;
+      return Inst{ext_read_le16(p), ext_read_le16(p + 2u),
+                  ext_read_le16(p + 4u), ext_read_le16(p + 6u)};
+    };
+
+    // Every base script except 0x1123 (and 0x8039 in Branching) stays bit-identical.
+    for (std::uint32_t si = 0u; si < base_scripts; ++si) {
+      if (si == 0x1123u || (mode == EndingsMode::Branching && si == 0x8039u)) {
+        continue;
+      }
+      EXT_EQ(std::memcmp(base_sss.data() + boffs[4] + si * 8u,
+                         patched.sss_mkf.data() + poffs[4] + si * 8u, 8u),
+             0);
+    }
+
+    const Inst hook = get_inst(0x1123u);
+    EXT_EQ(hook.op, 0x0003u);  // Unconditional jump
+    EXT_EQ(hook.a, static_cast<std::uint16_t>(base_scripts));
+
+    const Inst aunt = get_inst(0x8039u);
+    if (mode == EndingsMode::Branching) {
+      EXT_EQ(aunt.op, 0x0003u);  // Jump to Saint Aunt hint block
+      EXT_TRUE(aunt.a >= base_scripts && aunt.a < total_scripts);
+      // Verify Saint Aunt block preserves 0x003D(0x52), 0x29A4, 0x29A5 and returns to 0x803C.
+      const Inst a0 = get_inst(aunt.a + 0u);
+      const Inst a1 = get_inst(aunt.a + 1u);
+      const Inst a2 = get_inst(aunt.a + 2u);
+      EXT_EQ(a0.op, 0x003Du);
+      EXT_EQ(a0.a, 0x0052u);
+      EXT_EQ(a1.op, 0xFFFFu);
+      EXT_EQ(a1.a, 0x29A4u);
+      EXT_EQ(a2.op, 0xFFFFu);
+      EXT_EQ(a2.a, 0x29A5u);
+      bool returned_to_803c = false;
+      for (std::uint32_t k = aunt.a; k < total_scripts; ++k) {
+        const Inst ki = get_inst(k);
+        if (ki.op == 0x0003u && ki.a == 0x803Cu) {
+          EXT_EQ(get_inst(k - 1u).op, 0x0005u);  // ClearDialog before return
+          returned_to_803c = true;
+          break;
+        }
+      }
+      EXT_TRUE(returned_to_803c);
+    } else {
+      EXT_EQ(aunt.op, 0x003Du);  // Untouched outside branching
+      EXT_EQ(aunt.a, 0x0052u);
+    }
+
+    // Verify all newly emitted instructions stay in bounds and track key semantics.
+    std::vector<std::uint32_t> battle_addrs;
+    std::vector<std::uint16_t> scene_changes;
+    std::unordered_set<std::uint16_t> equip_calls;
+    std::unordered_set<std::uint16_t> pearl_inv_checks;
+    std::unordered_set<std::uint16_t> pearl_eq_checks;
+    std::uint16_t tier_anu_target = 0u;
+    std::uint16_t tier_pearls_target = 0u;
+    int recovery_triads = 0;
+    int fade_out_music_count = 0;
+    int gallery_jumps = 0;
+    int credits_jumps = 0;
+    int backward_menu_loops = 0;
+
+    for (std::uint32_t si = base_scripts; si < total_scripts; ++si) {
+      const Inst ins = get_inst(si);
+      if (ins.op == 0xFFFFu) {
+        EXT_TRUE(ins.a < total_msgs);
+      } else if (ins.op == 0x0003u || ins.op == 0x000Au) {
+        EXT_TRUE(ins.a < total_scripts);
+        if (ins.op == 0x0003u && ins.a == 0x1137u) {
+          ++gallery_jumps;
+        }
+        if (ins.op == 0x0003u && ins.a == 0x1144u) {
+          EXT_EQ(get_inst(si - 1u).op, 0x008Bu);  // SetPalette(5) before credits
+          EXT_EQ(get_inst(si - 1u).a, 5u);
+          ++credits_jumps;
+        }
+        if (ins.op == 0x0003u && ins.a >= base_scripts && ins.a < si) {
+          // Distinguish retry menu loops from boss rematch jumps.
+          if (get_inst(ins.a).op == 0x003Bu) {
+            ++backward_menu_loops;
+          }
+        }
+      } else if (ins.op == 0x0004u) {
+        EXT_TRUE(ins.a < total_scripts);
+        if (ins.b == 2u) {
+          equip_calls.insert(ins.a);
+        }
+      } else if (ins.op == 0x0058u) {
+        EXT_TRUE(ins.c < total_scripts);
+        if (ins.a == 0x0098u && ins.b == 36u) {
+          tier_pearls_target = ins.c;
+        } else if (ins.b == 1u) {
+          // Verify paired 0x0058 -> 0x0003(ok) -> 0x0086(equipped) sequence.
+          pearl_inv_checks.insert(ins.a);
+          const Inst next_jmp = get_inst(si + 1u);
+          EXT_EQ(next_jmp.op, 0x0003u);
+          const Inst eq_chk = get_inst(ins.c);
+          EXT_EQ(eq_chk.op, 0x0086u);
+          EXT_EQ(eq_chk.a, ins.a);
+          EXT_EQ(next_jmp.a, static_cast<std::uint16_t>(ins.c + 1u));
+        }
+      } else if (ins.op == 0x0086u) {
+        EXT_TRUE(ins.c < total_scripts);
+        pearl_eq_checks.insert(ins.a);
+        if (tier_anu_target == 0u) {
+          tier_anu_target = ins.c;
+        } else {
+          EXT_EQ(ins.c, tier_anu_target);
+        }
+      } else if (ins.op == 0x0007u) {
+        EXT_EQ(ins.a, 0x013Bu);  // Water Beast Team 315
+        EXT_TRUE(ins.b >= base_scripts && ins.b < total_scripts);
+        battle_addrs.push_back(si);
+      } else if (ins.op == 0x006Du && ins.b != 0u) {
+        EXT_TRUE(ins.b < total_scripts);
+      } else if (ins.op == 0x0059u) {
+        scene_changes.push_back(ins.a);
+      } else if (ins.op == 0x0077u && ins.a == 1u) {
+        ++fade_out_music_count;
+      } else if (ins.op == 0x0022u && ins.a == 1u && ins.b == 10u &&
+                 si + 2u < total_scripts) {
+        const Inst cure = get_inst(si + 1u);
+        const Inst heal = get_inst(si + 2u);
+        EXT_EQ(cure.op, 0x002Cu);
+        EXT_EQ(cure.a, 1u);
+        EXT_EQ(cure.b, 3u);
+        EXT_EQ(heal.op, 0x001Du);
+        EXT_EQ(heal.a, 1u);
+        EXT_EQ(heal.b, 9999u);
+        EXT_EQ(heal.c, 9999u);
+        ++recovery_triads;
+      }
+    }
+
+    // Verify every Phase-2 battle has SetBattleMusic(0x0012), FadeOutMusic on
+    // victory, and a defeat-rematch loop with revive+cure+heal and 0x1124 fallback.
+    const std::size_t expected_routes = (mode == EndingsMode::Branching) ? 4u : 1u;
+    EXT_EQ(battle_addrs.size(), expected_routes);
+    EXT_EQ(recovery_triads, static_cast<int>(expected_routes * 2u));
+    EXT_EQ(fade_out_music_count, static_cast<int>(expected_routes));
+    for (std::uint32_t bi : battle_addrs) {
+      EXT_EQ(get_inst(bi - 2u).op, 0x0045u);  // SetBattleMusic (not PlayMusic)
+      EXT_EQ(get_inst(bi - 2u).a, 0x0012u);
+      EXT_EQ(get_inst(bi - 1u).op, 0x004Au);  // SetBattleField
+      EXT_EQ(get_inst(bi - 1u).a, 0x0037u);
+      const Inst win_jmp = get_inst(bi + 1u);
+      EXT_EQ(win_jmp.op, 0x0003u);
+      EXT_EQ(get_inst(win_jmp.a).op, 0x008Bu);     // SetPalette(0)
+      EXT_EQ(get_inst(win_jmp.a + 1u).op, 0x0077u); // FadeOutMusic(1)
+
+      const std::uint16_t defeat_addr = get_inst(bi).b;
+      bool saw_fallback_branch = false;
+      bool saw_defeat_revive = false;
+      bool saw_retry_jump = false;
+      for (std::uint32_t k = defeat_addr; k < defeat_addr + 24u && k < total_scripts;
+           ++k) {
+        const Inst ki = get_inst(k);
+        if (ki.op == 0x000Au) {
+          // JumpIfNo -> canonical_fallback (ClearDialog; Jump 0x1124)
+          EXT_EQ(get_inst(ki.a).op, 0x0005u);
+          EXT_EQ(get_inst(ki.a + 1u).op, 0x0003u);
+          EXT_EQ(get_inst(ki.a + 1u).a, 0x1124u);
+          saw_fallback_branch = true;
+        } else if (ki.op == 0x0022u && get_inst(k + 1u).op == 0x002Cu &&
+                   get_inst(k + 2u).op == 0x001Du) {
+          saw_defeat_revive = true;
+        } else if (ki.op == 0x0003u && ki.a == bi - 3u) {
+          saw_retry_jump = true;
+          break;
+        }
+      }
+      EXT_TRUE(saw_fallback_branch);
+      EXT_TRUE(saw_defeat_revive);
+      EXT_TRUE(saw_retry_jump);
+    }
+
+    // Verify per-route epilogue scenes, Yueru equip calls, and credits/gallery targets.
+    const std::array<std::uint16_t, 6> expected_equips = {
+        0x97B2u, 0x9814u, 0x97EDu, 0x98B4u, 0x984Au, 0x9866u};
+    if (mode == EndingsMode::Golden) {
+      EXT_EQ(scene_changes.size(), 2u);
+      EXT_EQ(scene_changes[0], 173u);
+      EXT_EQ(scene_changes[1], 16u);
+      EXT_EQ(gallery_jumps, 1);
+      EXT_EQ(credits_jumps, 0);
+      for (std::uint16_t eq : expected_equips) {
+        EXT_TRUE(equip_calls.contains(eq));
+      }
+    } else if (mode == EndingsMode::Linger) {
+      EXT_EQ(scene_changes.size(), 1u);
+      EXT_EQ(scene_changes[0], 16u);
+      EXT_EQ(gallery_jumps, 0);
+      EXT_EQ(credits_jumps, 1);
+      EXT_TRUE(equip_calls.empty());
+    } else if (mode == EndingsMode::Yueru) {
+      EXT_EQ(scene_changes.size(), 1u);
+      EXT_EQ(scene_changes[0], 34u);
+      EXT_EQ(gallery_jumps, 1);
+      EXT_EQ(credits_jumps, 0);
+      for (std::uint16_t eq : expected_equips) {
+        EXT_TRUE(equip_calls.contains(eq));
+      }
+    } else if (mode == EndingsMode::Anu) {
+      EXT_EQ(scene_changes.size(), 1u);
+      EXT_EQ(scene_changes[0], 204u);
+      EXT_EQ(gallery_jumps, 0);
+      EXT_EQ(credits_jumps, 1);
+      EXT_TRUE(equip_calls.empty());
+    } else {
+      // Branching: all 6 Spirit Pearls (inv OR equipped), 36 Puppet Worms,
+      // Tier 1/2 retry loops, and all 4 routes (5 scene transitions).
+      for (std::uint16_t pearl :
+           {0x0104u, 0x0107u, 0x0108u, 0x0109u, 0x010Au, 0x010Bu}) {
+        EXT_TRUE(pearl_inv_checks.contains(pearl));
+        EXT_TRUE(pearl_eq_checks.contains(pearl));
+      }
+      EXT_TRUE(tier_anu_target >= base_scripts && tier_anu_target < total_scripts);
+      EXT_TRUE(tier_pearls_target >= base_scripts &&
+               tier_pearls_target < total_scripts);
+      EXT_EQ(backward_menu_loops, 2);
+      EXT_EQ(scene_changes.size(), 5u);
+      EXT_EQ(gallery_jumps, 2);
+      EXT_EQ(credits_jumps, 2);
+    }
+  }
+
+  // Verify odd-length base M.MSG is padded cleanly to even byte alignment.
+  {
+    const auto [odd_sss, odd_msg] =
+        make_synthetic_sss_and_msg(0xA534u, 0x2A00u, /*odd_msg_tail=*/true);
+    EXT_EQ((odd_msg.size() & 1u), 1u);
+    PatchedEndingsArchives patched;
+    std::string err;
+    EXT_TRUE(build_endings_archive_overrides(EndingsMode::Golden, odd_sss,
+                                             odd_msg, {}, patched, &err));
+    EXT_EQ((patched.m_msg.size() & 1u), 0u);
+    EXT_EQ(patched.m_msg.back(), 0u);
+  }
+
+  // 4. Defensive error handling paths in build_endings_archive_overrides
+  {
+    PatchedEndingsArchives patched;
+    std::string err;
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Canonical, base_sss,
+                                              base_msg, {}, patched, &err));
+    EXT_TRUE(err.find("Canonical") != std::string::npos);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Canonical, base_sss,
+                                              base_msg, {}, patched, nullptr));
+
+    // Odd-length WOR16.ASC rejected upfront
+    const std::array<std::uint8_t, 1> odd_wor16 = {0xA4u};
+    err.clear();
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, base_sss,
+                                              base_msg, odd_wor16, patched, &err));
+    EXT_TRUE(err.find("WOR16.ASC") != std::string::npos);
+
+    // Truncated header
+    const std::array<std::uint8_t, 12> tiny{};
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, tiny,
+                                              base_msg, {}, patched, &err));
+
+    // Bad header offset[0] and bad header offset[5] != file size
+    auto bad_hdr0 = base_sss;
+    ext_write_le32(bad_hdr0.data(), 20u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, bad_hdr0,
+                                              base_msg, {}, patched, &err));
+    auto bad_hdr5 = base_sss;
+    bad_hdr5.push_back(0u);
+    bad_hdr5.push_back(0u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, bad_hdr5,
+                                              base_msg, {}, patched, &err));
+
+    // Non-monotonic header offsets
+    auto non_mono = base_sss;
+    ext_write_le32(non_mono.data() + 4u, 60u);
+    ext_write_le32(non_mono.data() + 8u, 40u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, non_mono,
+                                              base_msg, {}, patched, &err));
+
+    // Misaligned chunk 3 size and too-small chunk 3 (< 8 bytes)
+    const std::uint32_t orig_o3 = ext_read_le32(base_sss.data() + 12u);
+    const std::uint32_t orig_o4 = ext_read_le32(base_sss.data() + 16u);
+    auto bad_c3 = base_sss;
+    ext_write_le32(bad_c3.data() + 16u, orig_o4 - 2u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, bad_c3,
+                                              base_msg, {}, patched, &err));
+    auto tiny_c3 = base_sss;
+    ext_write_le32(tiny_c3.data() + 16u, orig_o3 + 4u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, tiny_c3,
+                                              base_msg, {}, patched, &err));
+
+    // Too-small chunk 4 and misaligned chunk 4 (% 8 != 0)
+    const auto [small_sss, small_msg] = make_synthetic_sss_and_msg(16u, 0x2A00u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, small_sss,
+                                              small_msg, {}, patched, &err));
+    auto unaligned_c4 = base_sss;
+    unaligned_c4.resize(base_sss.size() + 4u, 0u);
+    ext_write_le32(unaligned_c4.data() + 20u,
+                   static_cast<std::uint32_t>(unaligned_c4.size()));
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, unaligned_c4,
+                                              base_msg, {}, patched, &err));
+
+    // Non-monotonic chunk 3 msg_offsets
+    auto bad_moff = base_sss;
+    ext_write_le32(bad_moff.data() + orig_o3 + 4u, 100u);
+    ext_write_le32(bad_moff.data() + orig_o3 + 8u, 50u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, bad_moff,
+                                              base_msg, {}, patched, &err));
+
+    // M.MSG shorter than offset sentinel
+    std::vector<std::uint8_t> short_msg(4u, 0u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, base_sss,
+                                              short_msg, {}, patched, &err));
+
+    // Chunk 3 message table too small to contain Saint Aunt anchor (<= 0x29A5 + 1)
+    const auto [short_m_sss, short_m_msg] =
+        make_synthetic_sss_and_msg(0xA534u, 0x100u);
+    err.clear();
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, short_m_sss,
+                                              short_m_msg, {}, patched, &err));
+    EXT_TRUE(err.find("message table") != std::string::npos);
+
+    // Exhausted script headroom (>= 0xF000 scripts)
+    const auto [huge_sss, huge_msg] =
+        make_synthetic_sss_and_msg(0xF000u, 0x2A00u);
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, huge_sss,
+                                              huge_msg, {}, patched, &err));
+
+    // Message index table limit exceeded (>= 0x7FF0 message offsets)
+    const auto [max_m_sss, max_m_msg] =
+        make_synthetic_sss_and_msg(0xA534u, 0x7FF0u);
+    err.clear();
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, max_m_sss,
+                                              max_m_msg, {}, patched, &err));
+    EXT_TRUE(err.find("message index table limit") != std::string::npos);
+
+    // Mismatched vanilla anchor instructions across every verified anchor slot
+    struct AnchorMutation {
+      std::uint16_t script_idx;
+      std::size_t field_off;  // 0=op, 2=a, 4=b
+      std::uint16_t bad_val;
+    };
+    for (const AnchorMutation& mut : {
+             AnchorMutation{0x1123u, 0u, 0x0099u},
+             AnchorMutation{0x1124u, 0u, 0x0099u},
+             AnchorMutation{0x1137u, 0u, 0x0099u},
+             AnchorMutation{0x1137u, 2u, 9u},
+             AnchorMutation{0x1144u, 0u, 0x0099u},
+             AnchorMutation{0x1144u, 2u, 2u},
+             AnchorMutation{0x8039u, 0u, 0x0099u},
+             AnchorMutation{0x8039u, 2u, 0x0051u},
+             AnchorMutation{0x803Au, 0u, 0x0099u},
+             AnchorMutation{0x803Au, 2u, 0x29A0u},
+             AnchorMutation{0x803Bu, 0u, 0x0099u},
+             AnchorMutation{0x803Bu, 2u, 0x29A0u},
+             AnchorMutation{0x803Cu, 0u, 0x0099u},
+             AnchorMutation{0x803Cu, 2u, 0x0099u},
+             AnchorMutation{0x803Cu, 4u, 35u},
+         }) {
+      auto bad_anchor = base_sss;
+      ext_write_le16(
+          bad_anchor.data() + orig_o4 +
+              static_cast<std::size_t>(mut.script_idx) * 8u + mut.field_off,
+          mut.bad_val);
+      EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, bad_anchor,
+                                                base_msg, {}, patched, &err));
+    }
+
+    // Missing glyph against restricted WOR16.ASC
+    const std::array<std::uint8_t, 2> tiny_wor16 = {0xA4u, 0x40u};
+    err.clear();
+    EXT_TRUE(!build_endings_archive_overrides(EndingsMode::Golden, base_sss,
+                                              base_msg, tiny_wor16, patched,
+                                              &err));
+    EXT_TRUE(err.find("WOR16.ASC") != std::string::npos);
+  }
+
+  // 5. VFS read-only overrides, realistic XMS 52/332 KB floors, QuickBASIC AL=02h
+  //    in-memory open (zero disk writes), X86Machine boot() lifecycle & CLI checks
+  {
+    ExtTempDir td("pal_endings_vfs");
+    const auto gdir = td.path / "game";
+    const auto sdir = td.path / "saves";
+    std::filesystem::create_directories(gdir);
+    std::filesystem::create_directories(sdir);
+
+    // Realistic-size SSS.MKF (`script_count = 0xA534`, `msg_count = 13260`) so
+    // Branching grows both Chunk 3 (> 52 KB) and Chunk 4 (> 332 KB).
+    const auto [big_sss, big_msg] =
+        make_synthetic_sss_and_msg(0xA534u, 13260u);
+
+    CaseInsensitiveVfs vfs(gdir, sdir);
+    std::string err;
+    EXT_TRUE(install_endings_vfs_overrides(vfs, EndingsMode::Canonical, &err));
+    EXT_TRUE(!vfs.resolve_memory_override("SSS.MKF").has_value());
+    EXT_TRUE(!install_endings_vfs_overrides(vfs, EndingsMode::Golden, &err));
+    EXT_TRUE(err.find("SSS.MKF") != std::string::npos);
+
+    ext_write_bytes(gdir / "SSS.MKF", big_sss);
+    EXT_TRUE(!install_endings_vfs_overrides(vfs, EndingsMode::Golden, &err));
+    EXT_TRUE(err.find("M.MSG") != std::string::npos);
+
+    ext_write_bytes(gdir / "M.MSG", big_msg);
+
+    // read_base_asset_bytes defensive rejections & save_dir isolation
+    {
+      std::vector<std::uint8_t> tmp;
+      EXT_TRUE(!vfs.read_base_asset_bytes("CON", tmp));
+      EXT_TRUE(!vfs.read_base_asset_bytes("", tmp));
+      EXT_TRUE(!vfs.read_base_asset_bytes("../SSS.MKF", tmp));
+      EXT_TRUE(!vfs.read_base_asset_bytes("dir/", tmp));
+      EXT_TRUE(!vfs.read_base_asset_bytes("NO_SUCH_FILE.DAT", tmp));
+      // Poison save_dir with a corrupted SSS.MKF; read_base_asset_bytes must bypass it.
+      ext_write_bytes(sdir / "SSS.MKF", {0xDEu, 0xADu, 0xBEu, 0xEFu});
+      EXT_TRUE(vfs.read_base_asset_bytes("SSS.MKF", tmp));
+      EXT_EQ(tmp.size(), big_sss.size());
+      std::filesystem::remove(sdir / "SSS.MKF");
+    }
+
+    // Odd-length or missing-glyph WOR16.ASC on disk propagates failure cleanly.
+    ext_write_bytes(gdir / "WOR16.ASC", {0xA4u});
+    err.clear();
+    EXT_TRUE(!install_endings_vfs_overrides(vfs, EndingsMode::Branching, &err));
+    EXT_TRUE(err.find("WOR16.ASC") != std::string::npos);
+    ext_write_bytes(gdir / "WOR16.ASC", {0xA4u, 0x40u});
+    err.clear();
+    EXT_TRUE(!install_endings_vfs_overrides(vfs, EndingsMode::Branching, &err));
+    EXT_TRUE(err.find("WOR16.ASC") != std::string::npos);
+    ext_write_bytes(gdir / "WOR16.ASC", populated_wor16);
+
+    // Targeted XMS override management: pre-register unrelated 78 -> 80 KB floor
+    // and verify Branching installs 52 -> >52 KB & 332 -> >332 KB while keeping
+    // 78 -> 80 KB intact, and Canonical clears only 52 & 332 while keeping 78 -> 80.
+    {
+      X86Machine xm_floor;
+      auto* e = xm_floor.emu();
+      auto& xms = xm_floor.xms();
+      xms.set_emb_min_kb_override(78u, 80u);
+
+      EXT_TRUE(install_endings_vfs_overrides(vfs, EndingsMode::Branching, &err,
+                                             &xms));
+      const auto ov1 = vfs.resolve_memory_override("SSS.MKF");
+      const auto msg1 = vfs.resolve_memory_override("M.MSG");
+      EXT_TRUE(ov1.has_value() && ov1->size() > big_sss.size());
+      EXT_TRUE(msg1.has_value() && msg1->size() > big_msg.size());
+      EXT_TRUE(vfs.is_read_only_memory_override("SSS.MKF"));
+      EXT_TRUE(vfs.is_read_only_memory_override("M.MSG"));
+      EXT_TRUE(!vfs.is_read_only_memory_override("NUL"));
+      EXT_TRUE(!vfs.is_read_only_memory_override("sub/SSS.MKF"));
+      EXT_TRUE(!vfs.is_read_only_memory_override("../SSS.MKF"));
+      EXT_TRUE(!vfs.is_read_only_memory_override("MISSING.DAT"));
+      EXT_TRUE(!vfs.resolve_for_write("SSS.MKF", false).has_value());
+      EXT_TRUE(!vfs.resolve_for_write("SSS.MKF", true).has_value());
+      const auto matches = vfs.find_matching("SSS.MKF");
+      EXT_EQ(matches.size(), 1u);
+      EXT_EQ(matches[0].attr, 0x01u);  // Read-only attribute
+
+      auto alloc_kb = [&](std::uint16_t req_kb) -> std::uint32_t {
+        e->x86.R_AH = 0x09u;
+        e->x86.R_DX = req_kb;
+        xms.handle_xms_call(e);
+        EXT_EQ(e->x86.R_AX, 1u);
+        const std::uint16_t h = e->x86.R_DX;
+        const std::uint32_t got_kb =
+            static_cast<std::uint32_t>(xms.emb(h).size() / 1024u);
+        e->x86.R_AH = 0x0Au;
+        e->x86.R_DX = h;
+        xms.handle_xms_call(e);
+        EXT_EQ(e->x86.R_AX, 1u);
+        return got_kb;
+      };
+      EXT_EQ(alloc_kb(78u), 80u);
+      EXT_TRUE(alloc_kb(52u) > 52u);
+      EXT_TRUE(alloc_kb(332u) > 332u);
+
+      // Repeated install re-reads immutable base file and does not double-patch.
+      const std::size_t sz1 = ov1->size();
+      EXT_TRUE(install_endings_vfs_overrides(vfs, EndingsMode::Branching, &err,
+                                             &xms));
+      EXT_EQ(vfs.resolve_memory_override("SSS.MKF")->size(), sz1);
+      EXT_EQ(alloc_kb(78u), 80u);
+
+      // Switching to Canonical clears SSS.MKF/M.MSG and 52/332 KB overrides only.
+      EXT_TRUE(install_endings_vfs_overrides(vfs, EndingsMode::Canonical, &err,
+                                             &xms));
+      EXT_TRUE(!vfs.resolve_memory_override("SSS.MKF").has_value());
+      EXT_TRUE(!vfs.resolve_memory_override("M.MSG").has_value());
+      EXT_EQ(alloc_kb(78u), 80u);
+      EXT_EQ(alloc_kb(52u), 52u);
+      EXT_EQ(alloc_kb(332u), 332u);
+    }
+
+    // Full XmsManager override matrix: 09h, 89h, 0Eh/8Eh, 0Fh/8Fh, 0Bh tail,
+    // 0Ah refund, OOM BL=0xA0, clear_emb_min_kb_override, reset() preservation.
+    {
+      X86Machine xm_xms;
+      auto* e = xm_xms.emu();
+      auto* ram = xm_xms.guest_ram();
+      auto& xms = xm_xms.xms();
+      const std::uint32_t total_kb = xms.free_kb();
+
+      xms.set_emb_min_kb_override(0u, 10u);                    // ignored
+      xms.set_emb_min_kb_override(332u, 300u);                 // ignored (<)
+      xms.set_emb_min_kb_override(332u, 332u);                 // ignored (==)
+      xms.set_emb_min_kb_override(332u, XmsManager::kTotalKb + 1u);  // > kTotalKb
+      xms.set_emb_min_kb_override(52u, 56u);
+      xms.set_emb_min_kb_override(78u, 80u);
+      xms.set_emb_min_kb_override(332u, 336u);
+      xms.set_emb_min_kb_override(332u, 340u);  // upgrades existing
+      xms.set_emb_min_kb_override(332u, 338u);  // non-downgrade
+
+      // Unmatched request stays unmodified while multiple overrides are active.
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 100u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      const std::uint16_t h_plain = e->x86.R_DX;
+      EXT_EQ(xms.emb(h_plain).size(), 100u * 1024u);
+
+      // AH=09h (16-bit) upgrades 332 -> 340; AH=0Eh reports 340; free_kb tracks 340.
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 332u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      const std::uint16_t h332 = e->x86.R_DX;
+      EXT_EQ(xms.emb(h332).size(), 340u * 1024u);
+      e->x86.R_AH = 0x0Eu;
+      e->x86.R_DX = h332;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(e->x86.R_DX, 340u);
+      EXT_EQ(xms.free_kb(), total_kb - 100u - 340u);
+
+      // AH=89h (32-bit EDX) upgrades 52 -> 56; AH=8Eh reports 56.
+      e->x86.R_AH = 0x89u;
+      e->x86.R_EDX = 52u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      const std::uint16_t h52 = e->x86.R_DX;
+      EXT_EQ(xms.emb(h52).size(), 56u * 1024u);
+      e->x86.R_AH = 0x8Eu;
+      e->x86.R_DX = h52;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(e->x86.R_EDX, 56u);
+
+      // AH=0Bh copy into expanded WOR16.FON tail [79872, 80640) of 78 -> 80 KB EMB.
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 78u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      const std::uint16_t h78 = e->x86.R_DX;
+      EXT_EQ(xms.emb(h78).size(), 80u * 1024u);
+      const std::uint16_t xfer_seg = 0x2000u;
+      const std::uint32_t xfer_lin = static_cast<std::uint32_t>(xfer_seg) << 4;
+      for (std::uint32_t i = 0u; i < 768u; ++i) {
+        ram[xfer_lin + 0x0100u + i] = static_cast<std::uint8_t>((i * 7u + 5u) & 0xFFu);
+      }
+      // XMS Move descriptor at 2000:0000: len=768, src=conv 2000:0100, dst=h78+79872
+      ext_write_le32(ram + xfer_lin + 0x00u, 768u);
+      ext_write_le16(ram + xfer_lin + 0x04u, 0u);
+      ext_write_le32(ram + xfer_lin + 0x06u,
+                     (static_cast<std::uint32_t>(xfer_seg) << 16) | 0x0100u);
+      ext_write_le16(ram + xfer_lin + 0x0Au, h78);
+      ext_write_le32(ram + xfer_lin + 0x0Cu, 79872u);
+      x86emu_set_seg_register(e, e->x86.R_DS_SEL, xfer_seg);
+      e->x86.R_SI = 0x0000u;
+      e->x86.R_AH = 0x0Bu;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(e->x86.R_BL, 0u);
+      EXT_EQ(std::memcmp(xms.emb(h78).data() + 79872u,
+                         ram + xfer_lin + 0x0100u, 768u),
+             0);
+
+      // AH=0Fh / AH=8Fh (Reallocate EMB) also apply resolve_emb_min_kb & track free_kb.
+      e->x86.R_AH = 0x0Fu;
+      e->x86.R_DX = h_plain;
+      e->x86.R_BX = 332u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.emb(h_plain).size(), 340u * 1024u);
+
+      e->x86.R_AH = 0x8Fu;
+      e->x86.R_DX = h_plain;
+      e->x86.R_EBX = 52u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.emb(h_plain).size(), 56u * 1024u);
+
+      // AH=0Ah refunds full upgraded sizes.
+      for (std::uint16_t h : {h_plain, h332, h52, h78}) {
+        e->x86.R_AH = 0x0Au;
+        e->x86.R_DX = h;
+        xms.handle_xms_call(e);
+        EXT_EQ(e->x86.R_AX, 1u);
+      }
+      EXT_EQ(xms.free_kb(), total_kb);
+
+      // OOM boundary when requested_kb (332) <= free_kb (335) < actual_kb (340).
+      e->x86.R_AH = 0x89u;
+      e->x86.R_EDX = total_kb - 335u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.free_kb(), 335u);
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 332u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 0u);
+      EXT_EQ(e->x86.R_BL, 0xA0u);
+      EXT_EQ(xms.free_kb(), 335u);
+
+      // Targeted clear_emb_min_kb_override removes 332 only; reset() frees handles
+      // while preserving remaining 52 -> 56 & 78 -> 80 overrides.
+      xms.clear_emb_min_kb_override(332u);
+      xms.reset();
+      EXT_EQ(xms.free_kb(), total_kb);
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 332u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.emb(e->x86.R_DX).size(), 332u * 1024u);
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 78u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.emb(e->x86.R_DX).size(), 80u * 1024u);
+      e->x86.R_AH = 0x89u;
+      e->x86.R_EDX = 52u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.emb(e->x86.R_DX).size(), 56u * 1024u);
+
+      xms.clear_emb_min_kb_overrides();
+      xms.reset();
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 78u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.emb(e->x86.R_DX).size(), 78u * 1024u);
+    }
+
+    // Minimal DOS executables for boot() & INT 21h integration tests
+    const std::vector<std::uint8_t> stub_exe =
+        build_synthetic_mz_exe({0xB8u, 0x00u, 0x4Cu, 0xCDu, 0x21u}, false);
+    ext_write_bytes(gdir / "PAL!.EXE", stub_exe);
+    ext_write_bytes(gdir / "PALS!.EXE", stub_exe);
+    ext_write_bytes(gdir / "PALS.EXE", stub_exe);
+    ext_write_bytes(gdir / "INSTALL.EXE", stub_exe);
+    ext_write_bytes(gdir / "ROOT.COM", {0x90u, 0xEBu, 0xFEu});
+
+    // [P0] QuickBASIC INT 21h AH=3Dh AL=02h R/W open on read-only virtual
+    // SSS.MKF/M.MSG serves patched MemoryFile, blocks create/delete/setattr/write
+    // with DOS error 5, writes ZERO bytes to save_dir or game_dir, and works
+    // cleanly across consecutive sessions sharing the same persistent save_dir
+    // (as well as save_dir == game_dir).
+    auto run_dos_ro_open_check = [&](const std::filesystem::path& check_sdir) {
+      MachineConfig rw_cfg;
+      rw_cfg.game_dir = gdir;
+      rw_cfg.save_dir = check_sdir;
+      rw_cfg.endings_mode = EndingsMode::Branching;
+      X86Machine xm_rw(rw_cfg);
+      EXT_TRUE(xm_rw.boot("ROOT.COM"));
+      const auto sss_ov = xm_rw.vfs().resolve_memory_override("SSS.MKF");
+      const auto msg_ov = xm_rw.vfs().resolve_memory_override("M.MSG");
+      EXT_TRUE(sss_ov.has_value() && msg_ov.has_value());
+
+      auto* e = xm_rw.emu();
+      auto* ram = xm_rw.guest_ram();
+      auto& dos = xm_rw.dos();
+      const std::uint16_t str_seg = 0x3000u;
+      const std::uint32_t str_lin = static_cast<std::uint32_t>(str_seg) << 4;
+      x86emu_set_seg_register(e, e->x86.R_DS_SEL, str_seg);
+
+      for (const auto& [dos_name, expected_sz] : {
+               std::make_pair(std::string_view("SSS.MKF"), sss_ov->size()),
+               std::make_pair(std::string_view("C:\\M.MSG"), msg_ov->size()),
+           }) {
+        write_guest_str(ram, str_seg, 0x0000u, dos_name);
+        // AH=4300h Get File Attributes -> 0x0001 (read-only)
+        e->x86.R_AX = 0x4300u;
+        e->x86.R_DX = 0x0000u;
+        dos.handle_int21(e);
+        EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+        EXT_EQ(e->x86.R_CX, 0x0001u);
+
+        // AH=4301h Set File Attributes -> Access Denied (5)
+        e->x86.R_AX = 0x4301u;
+        e->x86.R_CX = 0x0020u;
+        e->x86.R_DX = 0x0000u;
+        dos.handle_int21(e);
+        EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+        EXT_EQ(e->x86.R_AX, 5u);
+
+        // AH=41h Delete File -> Access Denied (5)
+        e->x86.R_AH = 0x41u;
+        e->x86.R_DX = 0x0000u;
+        dos.handle_int21(e);
+        EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+        EXT_EQ(e->x86.R_AX, 5u);
+
+        // AH=3Ch Create/Truncate -> Access Denied (5)
+        e->x86.R_AH = 0x3Cu;
+        e->x86.R_CX = 0u;
+        e->x86.R_DX = 0x0000u;
+        dos.handle_int21(e);
+        EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+        EXT_EQ(e->x86.R_AX, 5u);
+
+        // AH=6Ch Extended Open (replace/truncate existing) -> Access Denied (5)
+        e->x86.R_AX = 0x6C00u;
+        e->x86.R_BX = 0x0002u;
+        e->x86.R_CX = 0u;
+        e->x86.R_DX = 0x0002u;  // Replace if exists
+        e->x86.R_SI = 0x0000u;
+        dos.handle_int21(e);
+        EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+        EXT_EQ(e->x86.R_AX, 5u);
+
+        // AH=3Dh AL=02h (QuickBASIC OPEN FOR BINARY R/W) -> serves MemoryFile!
+        e->x86.R_AX = 0x3D02u;
+        e->x86.R_DX = 0x0000u;
+        dos.handle_int21(e);
+        EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+        const std::uint16_t fh = e->x86.R_AX;
+        EXT_TRUE(fh >= 5u);
+
+        // Seek to EOF (AH=4202h) to confirm patched in-memory size
+        e->x86.R_AX = 0x4202u;
+        e->x86.R_BX = fh;
+        e->x86.R_CX = 0u;
+        e->x86.R_DX = 0u;
+        dos.handle_int21(e);
+        EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+        const std::uint32_t fsize =
+            (static_cast<std::uint32_t>(e->x86.R_DX) << 16) | e->x86.R_AX;
+        EXT_EQ(fsize, static_cast<std::uint32_t>(expected_sz));
+
+        // Seek to start and read first 4 bytes
+        e->x86.R_AX = 0x4200u;
+        e->x86.R_BX = fh;
+        e->x86.R_CX = 0u;
+        e->x86.R_DX = 0u;
+        dos.handle_int21(e);
+        e->x86.R_AH = 0x3Fu;
+        e->x86.R_BX = fh;
+        e->x86.R_CX = 4u;
+        e->x86.R_DX = 0x0100u;
+        dos.handle_int21(e);
+        EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+        EXT_EQ(e->x86.R_AX, 4u);
+        if (dos_name == "SSS.MKF") {
+          EXT_EQ(ext_read_le32(ram + str_lin + 0x0100u), 24u);
+        }
+
+        // Write attempt to read-only MemoryFile fails with Access Denied (5)
+        e->x86.R_AH = 0x40u;
+        e->x86.R_BX = fh;
+        e->x86.R_CX = 4u;
+        e->x86.R_DX = 0x0100u;
+        dos.handle_int21(e);
+        EXT_TRUE((e->x86.R_EFLG & FB_CF) != 0u);
+        EXT_EQ(e->x86.R_AX, 5u);
+
+        // Close handle
+        e->x86.R_AH = 0x3Eu;
+        e->x86.R_BX = fh;
+        dos.handle_int21(e);
+        EXT_EQ(e->x86.R_EFLG & FB_CF, 0u);
+      }
+
+      // Override must STILL exist in memory (never evicted/materialized).
+      EXT_TRUE(xm_rw.vfs().is_read_only_memory_override("SSS.MKF"));
+      EXT_TRUE(xm_rw.vfs().is_read_only_memory_override("M.MSG"));
+    };
+
+    run_dos_ro_open_check(sdir);
+    EXT_TRUE(!std::filesystem::exists(sdir / "SSS.MKF"));
+    EXT_TRUE(!std::filesystem::exists(sdir / "M.MSG"));
+    EXT_EQ(std::filesystem::file_size(gdir / "SSS.MKF"), big_sss.size());
+    EXT_EQ(std::filesystem::file_size(gdir / "M.MSG"), big_msg.size());
+
+    // Same check when save_dir == game_dir: original disk files stay 100% untouched.
+    run_dos_ro_open_check(gdir);
+    EXT_EQ(std::filesystem::file_size(gdir / "SSS.MKF"), big_sss.size());
+    EXT_EQ(std::filesystem::file_size(gdir / "M.MSG"), big_msg.size());
+    {
+      std::vector<std::uint8_t> disk_sss;
+      EXT_TRUE(vfs.read_base_asset_bytes("SSS.MKF", disk_sss));
+      EXT_TRUE(disk_sss == big_sss);
+    }
+
+    // Consecutive X86Machine sessions sharing the same persistent save_dir:
+    // Branching -> Golden -> Canonical all succeed with zero warnings.
+    for (EndingsMode seq_mode :
+         {EndingsMode::Branching, EndingsMode::Golden, EndingsMode::Canonical}) {
+      MachineConfig seq_cfg;
+      seq_cfg.game_dir = gdir;
+      seq_cfg.save_dir = sdir;
+      seq_cfg.endings_mode = seq_mode;
+      std::ostringstream warn_buf;
+      auto* old_cerr = std::cerr.rdbuf(warn_buf.rdbuf());
+      X86Machine xm_seq(seq_cfg);
+      std::cerr.rdbuf(old_cerr);
+      EXT_TRUE(warn_buf.str().empty());
+      if (seq_mode == EndingsMode::Canonical) {
+        EXT_TRUE(!xm_seq.vfs().resolve_memory_override("SSS.MKF").has_value());
+        EXT_TRUE(!xm_seq.vfs().resolve_memory_override("M.MSG").has_value());
+        std::vector<std::uint8_t> cur_sss, cur_msg;
+        EXT_TRUE(xm_seq.vfs().read_all_bytes("SSS.MKF", cur_sss));
+        EXT_TRUE(xm_seq.vfs().read_all_bytes("M.MSG", cur_msg));
+        EXT_TRUE(cur_sss == big_sss);
+        EXT_TRUE(cur_msg == big_msg);
+        auto* e = xm_seq.emu();
+        e->x86.R_AH = 0x09u;
+        e->x86.R_DX = 78u;
+        xm_seq.xms().handle_xms_call(e);
+        EXT_EQ(xm_seq.xms().emb(e->x86.R_DX).size(), 80u * 1024u);
+        e->x86.R_AH = 0x09u;
+        e->x86.R_DX = 52u;
+        xm_seq.xms().handle_xms_call(e);
+        EXT_EQ(xm_seq.xms().emb(e->x86.R_DX).size(), 52u * 1024u);
+        e->x86.R_AH = 0x09u;
+        e->x86.R_DX = 332u;
+        xm_seq.xms().handle_xms_call(e);
+        EXT_EQ(xm_seq.xms().emb(e->x86.R_DX).size(), 332u * 1024u);
+      } else {
+        EXT_TRUE(xm_seq.vfs().resolve_memory_override("SSS.MKF").has_value());
+        EXT_TRUE(xm_seq.vfs().resolve_memory_override("M.MSG").has_value());
+        auto* e = xm_seq.emu();
+        e->x86.R_AH = 0x09u;
+        e->x86.R_DX = 78u;
+        xm_seq.xms().handle_xms_call(e);
+        EXT_EQ(xm_seq.xms().emb(e->x86.R_DX).size(), 80u * 1024u);
+      }
+    }
+
+    // X86Machine constructor vs boot() lifecycle: INSTALL.EXE <-> PAL!.EXE /
+    // PALS!.EXE / PALS.EXE, lowercase install.exe, and xms_.reset() on reboot.
+    {
+      MachineConfig inst_cfg;
+      inst_cfg.game_dir = gdir;
+      inst_cfg.save_dir = sdir;
+      inst_cfg.exe_name = "INSTALL.EXE";
+      inst_cfg.endings_mode = EndingsMode::Branching;
+      X86Machine xm_life(inst_cfg);
+      EXT_TRUE(!xm_life.vfs().resolve_memory_override("SSS.MKF").has_value());
+      EXT_TRUE(!xm_life.vfs().resolve_memory_override("M.MSG").has_value());
+      auto* e = xm_life.emu();
+      auto probe_xms_kb = [&](std::uint16_t req_kb) -> std::uint32_t {
+        e->x86.R_AH = 0x09u;
+        e->x86.R_DX = req_kb;
+        xm_life.xms().handle_xms_call(e);
+        EXT_EQ(e->x86.R_AX, 1u);
+        return static_cast<std::uint32_t>(xm_life.xms().emb(e->x86.R_DX).size() /
+                                          1024u);
+      };
+      // INSTALL.EXE leaves 78 KB un-overridden and allocates a handle to test reset().
+      EXT_EQ(probe_xms_kb(78u), 78u);
+      EXT_TRUE(xm_life.xms().free_kb() < XmsManager::kTotalKb);
+
+      // Rebooting into PAL!.EXE resets XMS handles and installs endings + 78/52/332 floors.
+      EXT_TRUE(xm_life.boot("PAL!.EXE"));
+      EXT_EQ(xm_life.xms().free_kb(), XmsManager::kTotalKb);
+      EXT_TRUE(xm_life.vfs().resolve_memory_override("SSS.MKF").has_value());
+      EXT_TRUE(xm_life.vfs().resolve_memory_override("M.MSG").has_value());
+      EXT_EQ(probe_xms_kb(78u), 80u);
+      EXT_TRUE(probe_xms_kb(52u) > 52u);
+      EXT_TRUE(probe_xms_kb(332u) > 332u);
+
+      // Rebooting into INSTALL.EXE clears overrides and 52/78/332 XMS floors.
+      EXT_TRUE(xm_life.boot("INSTALL.EXE"));
+      EXT_EQ(xm_life.xms().free_kb(), XmsManager::kTotalKb);
+      EXT_TRUE(!xm_life.vfs().resolve_memory_override("SSS.MKF").has_value());
+      EXT_TRUE(!xm_life.vfs().resolve_memory_override("M.MSG").has_value());
+      EXT_TRUE(!xm_life.vfs().resolve_memory_override("SETUP.DAT").has_value());
+      EXT_EQ(probe_xms_kb(78u), 78u);
+      EXT_EQ(probe_xms_kb(52u), 52u);
+      EXT_EQ(probe_xms_kb(332u), 332u);
+
+      // Rebooting into PALS!.EXE and PALS.EXE installs overrides cleanly too.
+      for (const char* alt_exe : {"PALS!.EXE", "PALS.EXE"}) {
+        EXT_TRUE(xm_life.boot(alt_exe));
+        EXT_EQ(xm_life.xms().free_kb(), XmsManager::kTotalKb);
+        EXT_TRUE(xm_life.vfs().resolve_memory_override("SSS.MKF").has_value());
+        EXT_TRUE(xm_life.vfs().resolve_memory_override("M.MSG").has_value());
+        EXT_EQ(probe_xms_kb(78u), 80u);
+        EXT_TRUE(probe_xms_kb(332u) > 332u);
+      }
+    }
+    {
+      // Lowercase install.exe also skips overrides at construction.
+      MachineConfig lc_cfg;
+      lc_cfg.game_dir = gdir;
+      lc_cfg.save_dir = sdir;
+      lc_cfg.exe_name = "install.exe";
+      lc_cfg.endings_mode = EndingsMode::Golden;
+      X86Machine xm_lc(lc_cfg);
+      EXT_TRUE(!xm_lc.vfs().resolve_memory_override("SSS.MKF").has_value());
+    }
+    {
+      // EmbeddedGameVfs (empty game_dir, personal --embed-game-dir build) + --endings.
+      std::vector<EmbeddedRawFile> emb_files = {
+          {"SSS.MKF", big_sss},
+          {"M.MSG", big_msg},
+          {"WOR16.ASC", populated_wor16},
+          {"PAL!.EXE", stub_exe},
+      };
+      std::string emb_err;
+      auto evfs = EmbeddedGameVfs::from_raw_files(emb_files, &emb_err);
+      EXT_TRUE(evfs != nullptr);
+      MachineConfig emb_cfg;
+      emb_cfg.save_dir = sdir;
+      emb_cfg.embedded_vfs = evfs;
+      emb_cfg.endings_mode = EndingsMode::Yueru;
+      X86Machine xm_emb(emb_cfg);
+      EXT_TRUE(xm_emb.vfs().resolve_memory_override("SSS.MKF").has_value());
+      EXT_TRUE(xm_emb.vfs().resolve_memory_override("M.MSG").has_value());
+      EXT_TRUE(xm_emb.vfs().is_read_only_memory_override("SSS.MKF"));
+      auto* e = xm_emb.emu();
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 78u;
+      xm_emb.xms().handle_xms_call(e);
+      EXT_EQ(xm_emb.xms().emb(e->x86.R_DX).size(), 80u * 1024u);
+    }
+    {
+      // Bare directory lacking SSS.MKF warns gracefully without failing construction.
+      const auto bare = td.path / "bare";
+      std::filesystem::create_directories(bare);
+      MachineConfig bare_cfg;
+      bare_cfg.game_dir = bare;
+      bare_cfg.save_dir = sdir;
+      bare_cfg.endings_mode = EndingsMode::Anu;
+      std::ostringstream warn_buf;
+      auto* old_cerr = std::cerr.rdbuf(warn_buf.rdbuf());
+      X86Machine xm_bare(bare_cfg);
+      std::cerr.rdbuf(old_cerr);
+      EXT_TRUE(!xm_bare.vfs().resolve_memory_override("SSS.MKF").has_value());
+      EXT_TRUE(warn_buf.str().find("branching endings patch skipped") !=
+               std::string::npos);
+    }
+
+    // CLI parser checks for --endings (default, all modes, aliases, case, errors, --help)
+    std::ostringstream cout_s, cerr_s;
+    ParsedRuntimeCli parsed;
+    EXT_EQ(parse_runtime_cli({"pal-linux"}, "pal-linux", parsed, cout_s, cerr_s),
+           0);
+    EXT_EQ(parsed.opts.endings_mode, EndingsMode::Canonical);
+
+    struct CliEndingsCase {
+      const char* val;
+      EndingsMode expected;
+    };
+    for (const CliEndingsCase& c : {
+             CliEndingsCase{"canonical", EndingsMode::Canonical},
+             CliEndingsCase{"original", EndingsMode::Canonical},
+             CliEndingsCase{"1995", EndingsMode::Canonical},
+             CliEndingsCase{"default", EndingsMode::Canonical},
+             CliEndingsCase{"branching", EndingsMode::Branching},
+             CliEndingsCase{"branch", EndingsMode::Branching},
+             CliEndingsCase{"all", EndingsMode::Branching},
+             CliEndingsCase{"golden", EndingsMode::Golden},
+             CliEndingsCase{"REUNION", EndingsMode::Golden},
+             CliEndingsCase{"true", EndingsMode::Golden},
+             CliEndingsCase{"linger", EndingsMode::Linger},
+             CliEndingsCase{"Ling", EndingsMode::Linger},
+             CliEndingsCase{"yueru", EndingsMode::Yueru},
+             CliEndingsCase{"ANU", EndingsMode::Anu},
+         }) {
+      EXT_EQ(parse_runtime_cli({"pal-linux", "--endings", c.val}, "pal-linux",
+                               parsed, cout_s, cerr_s),
+             0);
+      EXT_EQ(parsed.opts.endings_mode, c.expected);
+      EXT_EQ(parse_runtime_cli({"pal-linux", std::string("--endings=") + c.val},
+                               "pal-linux", parsed, cout_s, cerr_s),
+             0);
+      EXT_EQ(parsed.opts.endings_mode, c.expected);
+    }
+    // Last-flag-wins override
+    EXT_EQ(parse_runtime_cli(
+               {"pal-linux", "--endings", "golden", "--endings=canonical"},
+               "pal-linux", parsed, cout_s, cerr_s),
+           0);
+    EXT_EQ(parsed.opts.endings_mode, EndingsMode::Canonical);
+
+    // Invalid / missing / empty values return exit code 2
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--endings"}, "pal-linux", parsed,
+                             cout_s, cerr_s),
+           2);
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--endings="}, "pal-linux", parsed,
+                             cout_s, cerr_s),
+           2);
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--endings", ""}, "pal-linux", parsed,
+                             cout_s, cerr_s),
+           2);
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--endings=invalid"}, "pal-linux",
+                             parsed, cout_s, cerr_s),
+           2);
+
+    // --help prints --endings and all 6 canonical modes
+    cout_s.str("");
+    EXT_EQ(parse_runtime_cli({"pal-linux", "--help"}, "pal-linux", parsed,
+                             cout_s, cerr_s),
+           0);
+    EXT_TRUE(parsed.show_help);
+    EXT_TRUE(cout_s.str().find("--endings") != std::string::npos);
+    EXT_TRUE(cout_s.str().find("canonical (default) | branching | golden | linger | yueru | anu") !=
+             std::string::npos);
+  }
+}
+
 }  // namespace
 
 void run_extended_coverage_tests(int& passed, int& failures) {
@@ -5740,5 +7033,6 @@ void run_extended_coverage_tests(int& passed, int& failures) {
   test_vfs_manifest_cheats_gpu_upscaler_cli();
   test_idle_yielding_and_smooth_fade();
   test_general_midi_and_mpu401();
+  test_branching_endings();
   pal::SdlHostTestPeer::run_all();
 }

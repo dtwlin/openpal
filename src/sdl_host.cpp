@@ -34,6 +34,7 @@ MachineConfig make_machine_config(const HostOptions& opts) {
   cfg.music_vol = opts.music_vol;
   cfg.sfx_vol = opts.sfx_vol;
   cfg.deterministic = opts.deterministic;
+  cfg.endings_mode = opts.endings_mode;
   cfg.cheats = opts.cheats;
   return cfg;
 }

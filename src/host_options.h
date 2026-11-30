@@ -5,6 +5,7 @@
 #include <string>
 
 #include "cheats.h"
+#include "endings.h"
 #include "midi_synth.h"
 #include "render_policy.h"
 #include "upscale_types.h"
@@ -35,6 +36,7 @@ struct HostOptions {
   std::shared_ptr<MidiEventSink> midi_synth;
   int music_vol = 100;
   int sfx_vol = 100;
+  EndingsMode endings_mode = EndingsMode::Canonical;
   CheatConfig cheats{};
   std::string headless_script;
   std::filesystem::path profile_frames_path;

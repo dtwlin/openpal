@@ -118,9 +118,13 @@ void DosKernel::int21_open_or_create(x86emu_t* emu, bool create_mode,
   const std::string base_upper = CaseInsensitiveVfs::dos_basename_upper(path);
   const bool is_save_file = is_pal_save_file(base_upper);
 
-  // Staged in-memory overrides (e.g. --load-save -> virtual 1.RPG, or
-  // normalized OPL2+SB SETUP.DAT) take highest priority for read-only opens.
-  if (!create_mode && !want_write) {
+  // Staged in-memory overrides (e.g. --load-save -> virtual 1.RPG,
+  // normalized OPL2+SB SETUP.DAT, or read-only --endings SSS.MKF/M.MSG)
+  // take highest priority for read-only opens. Read-only overrides also
+  // satisfy non-creating R/W opens (e.g. QuickBASIC `AL=02h`) strictly in
+  // memory without materializing onto disk.
+  const bool is_ro_override = vfs_.is_read_only_memory_override(path);
+  if (!create_mode && (!want_write || is_ro_override)) {
     if (auto ov = vfs_.resolve_memory_override(path)) {
       files_[slot] = FileSlot{};
       files_[slot].kind = HandleKind::MemoryFile;
@@ -198,8 +202,8 @@ void DosKernel::int21_open_or_create(x86emu_t* emu, bool create_mode,
     }
   }
 
-  if (is_save_file && want_write &&
-      (create_mode || resolved.has_value() ||
+  if ((is_save_file || is_ro_override) && want_write &&
+      (create_mode || resolved.has_value() || is_ro_override ||
        vfs_.resolve_for_read(path).has_value() ||
        vfs_.resolve_embedded_for_read(path).has_value())) {
     emu->x86.R_AX = 5u;  // Access denied
@@ -424,6 +428,11 @@ void DosKernel::int21_write_file(x86emu_t* emu) {
 
 void DosKernel::int21_delete_file(x86emu_t* emu) {
   const std::string path = read_asciiz(emu->x86.R_DS, emu->x86.R_DX);
+  if (vfs_.is_read_only_memory_override(path)) {
+    emu->x86.R_AX = 5u;  // Access denied
+    dos_detail::set_cf(emu, true);
+    return;
+  }
   const std::string upper = CaseInsensitiveVfs::dos_basename_upper(path);
   bool deleted = false;
   if (vfs_.resolve_memory_override(path)) {
@@ -576,7 +585,15 @@ void DosKernel::int21_seek_file(x86emu_t* emu, std::uint8_t al) {
 
 void DosKernel::int21_file_attr(x86emu_t* emu, std::uint8_t al) {
   const std::string path = read_asciiz(emu->x86.R_DS, emu->x86.R_DX);
-  if (vfs_.resolve_memory_override(path) || vfs_.resolve_for_read(path)) {
+  if (vfs_.is_read_only_memory_override(path)) {
+    if (al == 0x01u) {
+      emu->x86.R_AX = 5u;
+      dos_detail::set_cf(emu, true);
+    } else {
+      emu->x86.R_CX = 0x0001u;
+      dos_detail::set_cf(emu, false);
+    }
+  } else if (vfs_.resolve_memory_override(path) || vfs_.resolve_for_read(path)) {
     emu->x86.R_CX = 0x0020u;
     dos_detail::set_cf(emu, false);
   } else if (vfs_.resolve_embedded_for_read(path)) {

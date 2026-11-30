@@ -23,9 +23,11 @@
 - **原生 OPL2 FM 音樂、選用 General MIDI（`MIDI.MKF`）與 Sound Blaster 2.0/Pro 立體聲音效**：
   - 取樣精確的 `44.1 kHz` 立體聲混音器，原生整合 `DBOPL` YM3812 OPL2 FM 合成器（預設 `--music opl`，完整播放 `MUS.MKF` 內 86 首 RIX 配樂，無須任何 `.sf2` 音色庫）、選用 Roland MPU-401 General MIDI 配樂引擎（透過 `--music midi` 或 `--soundfont <PATH>` 播放 `MIDI.MKF` 內 86 首多樂器編曲配樂，內建跨平台 `TinySoundFont` `.sf2` 音色庫合成器與 `CC 91` 立體聲空間殘響，Windows 11 無 `.sf2` 時可自動退回系統內建 `winmm.dll`，並於記憶體中即時修復原版 `MPU401.DRV` 遺漏滑音彎音 MSB 位元組之問題）、Sound Blaster 2.0/Pro 8 位元 DMA PCM（播放 `VOC.MKF` 內 211 組音效並觸發 IRQ 7）以及 PC Speaker，並支援 `--music-vol` 與 `--sfx-vol` 獨立音量調整。
 - **流暢度、現代操控與章節書籤存檔**：
-  - 無節流 CPU 突發排程搭配仙劍專用靜止迴圈讓渡（自動偵測 `PAL_Delay`、`PAL_WaitFrame` 與 `PAL_UpdateKeyState` 忙等迴圈，大幅降低待機 CPU 佔用）、不影響 OPL2／MIDI 配樂原速的獨立加速功能（按 `F4` 切換 `1x / 2x / 4x`；按住 `Tab` 啟動 `16x` 極速快轉）、SDL2 遊戲手把支援、`INT 33h` 滑鼠支援、完整保留原版仙劍快捷鍵（`A/W/S/E/R/F/Q`，並提供選用 `--wasd`）、`--skip-intro` 略過片頭，以及 `--load-save <PATH|0..48>` 將任意章節書籤 `.rpg` 直接掛載為虛擬 `1.RPG`。
+  - 無節流 CPU 突發排程搭配仙劍專用靜止迴圈讓渡（自動偵測 `PAL_Delay`、`PAL_WaitFrame` 與 `PAL_UpdateKeyState` 忙等迴圈，大幅降低待機 CPU 佔用）、不影響 OPL2／MIDI 配樂原速的獨立加速功能（按 `F4` 切換 `1x / 2x / 4x`；按住 `Tab` 啟動 `16x` 極速快轉）、SDL2 遊戲手把支援、`INT 33h` 滑鼠支援、完整保留原版仙劍快捷鍵（`A/W/S/E/R/F/Q`，並提供選用 `--wasd`）、`--skip-intro` 略過片頭，以及 `--load-save <PATH|N>`（支援數字索引 `0..999`，例如 `SAVES/0.rpg`..`SAVES/50.rpg`）將任意章節書籤 `.rpg` 直接掛載為虛擬 `1.RPG`。
 - **啟動階段命令列（CLI）修改器與作弊功能（無遊戲內作弊介面）**：
   - 完整遊戲修改器功能皆僅透過啟動命令列參數與預設組合配置（`--cheat-preset story|god|rich|all`、無敵模式、無限體力／真氣、一擊必殺、起始／無限金錢、全屬性滿級 Lv99、全道具／無限道具、全仙術、不遇敵、按住 `Left Shift` 才生效的穿牆模式，以及經驗值／金錢倍率），絕不在遊戲畫面中顯示任何干擾性 HUD 或外掛選單。
+- **可選純記憶體多重結局模式（`--endings`）**：
+  - 預設 `--endings canonical` 完整保留 1995 年原版結局；啟用 `--endings branching` 則全程於記憶體內修補 `SSS.MKF` 與 `M.MSG`（不修改任何磁碟檔案，完整相容既有 `.RPG` 存檔），提供 5 種結局路線——**1995 年原版結局（`canonical`）**、**天上人間 大團圓結局（`golden`）**、**仙靈島歸隱 靈兒結局（`linger`）**、**紅顏如月 江湖相伴結局（`yueru`）**與**苗疆情緣 劍仙伴侶結局（`anu`）**——支援聖姑提示與終局道具判定（集齊五靈珠＋聖靈珠共 6 顆靈珠，並於背包留存**額外 36 隻傀儡蟲**（除劇情交給聖姑的 36 隻外）即可解鎖完整 5 路線）、防誤觸循環對話選單，以及可遊玩的第二階段合體水魔獸最終頭目戰（含戰敗即時重戰選項）。直接路線模式（`golden`、`linger`、`yueru`、`anu`；另支援別名 `original`／`1995`／`default`、`branch`／`all`、`reunion`／`true`、`ling`）會於終局高潮觸發並包含第二階段頭目戰。
 
 ## 相依套件
 
@@ -236,7 +238,7 @@ ctest --test-dir build-tsan --output-on-failure
 
 - `--game-dir <DIR>`：指定原版 DOS `PAL` 遊戲目錄（亦可透過 `PAL_GAME_DIR` 環境變數，或將 `pal/` 置於執行檔同目錄）。
 - `--save-dir <DIR>`：指定 `1.RPG`..`5.RPG` 存檔寫入目錄（預設為 Linux `$XDG_DATA_HOME/pal/saves`／`~/.local/share/pal/saves`、Windows 11 `%LOCALAPPDATA%\PAL\saves`，保持 `--game-dir` 唯讀）。
-- `--load-save <PATH|N>`：將任意 `.rpg` 存檔（或輸入數字 `0..48` 對應 `SAVES/<N>.rpg` 章節書籤）載入至 `--save-dir` 作為虛擬 `1.RPG`，進入標題畫面即可直接讀取「舊的回憶」。
+- `--load-save <PATH|N>`：將任意 `.rpg` 存檔（或輸入數字索引 `0..999` 對應 `SAVES/<N>.rpg` 章節書籤，例如 `0..50`）載入至 `--save-dir` 作為虛擬 `1.RPG`，進入標題畫面即可直接讀取「舊的回憶」。
 - `--exe <NAME>`：指定要執行的 DOS 執行檔名稱（預設為 `PAL!.EXE`）。
 - `--skip-intro`：略過片頭開場動畫，直接進入標題選單。
 - `--scale <nearest|sharp2x|sharp4x|scale2x|xbr2x|xbr4x>`：設定初始像素放大演算法（預設為 `sharp4x`）。
@@ -252,6 +254,7 @@ ctest --test-dir build-tsan --output-on-failure
 - `--soundfont <PATH>`：指定 General MIDI 專用之 SoundFont 2（`.sf2`）音色庫檔案路徑（未明確指定 `--music` 時會自動啟用 `--music midi`；若明確指定的音色庫檔案不存在或格式無效則會立即報錯結束）。若使用 `--music midi` 而未傳入 `--soundfont`，OpenPal 會依序搜尋 `PAL_SOUNDFONT` 環境變數、執行檔同目錄與 `--game-dir`（`soundfont.sf2`、`default.sf2`、`gm.sf2`、`soundfonts/*.sf2`）、使用者資料目錄（Linux 為 `$XDG_DATA_HOME/pal/soundfonts` 或 `~/.local/share/pal/soundfonts`；Windows 11 為 `%LOCALAPPDATA%\PAL\soundfonts` 或 `%APPDATA%\PAL\soundfonts`）、Linux 系統預設音色庫（`/usr/share/sounds/sf2/...`、`/usr/share/soundfonts/...`），以及 Windows 11 互動模式下之系統內建 `winmm.dll`（`MIDI_MAPPER`）備援合成器。
 - `--music-vol <0..100>`：設定背景音樂（OPL2 RIX 與 General MIDI）音量百分比（預設為 `100`）。
 - `--sfx-vol <0..100>`：設定 Sound Blaster VOC 音效音量百分比（預設為 `100`）。
+- `--endings <canonical|branching|golden|linger|yueru|anu>`：可選純記憶體多重結局模式（不分大小寫；別名：`original`／`1995`／`default` → `canonical`、`branch`／`all` → `branching`、`reunion`／`true` → `golden`、`ling` → `linger`）。預設 `canonical` 完整保留 1995 年原版結局；`branching` 啟用聖姑提示與終局道具條件判定（未集齊靈珠時可選**苗疆情緣 劍仙伴侶結局（`anu`）**或 **1995 年原版結局**；集齊五靈珠＋聖靈珠共 6 顆靈珠額外解鎖**仙靈島歸隱 靈兒結局（`linger`）**；若背包中另留存**額外 36 隻傀儡蟲**（除劇情交給聖姑的 36 隻外）則再解鎖**天上人間 大團圓結局（`golden`）**與**紅顏如月 江湖相伴結局（`yueru`）**共 5 種路線）、防誤觸循環劇情選項，以及可遊玩的第二階段合體水魔獸最終頭目戰（含戰敗即時重戰選項）；直接路線模式（`golden`、`linger`、`yueru`、`anu`）於終局擊敗拜月教主後的高潮處跳過道具判定，直接進入該路線之可遊玩第二階段頭目戰與專屬尾聲，全程僅於記憶體內套用，不修改原版磁碟檔案且相容既有 `.RPG` 存檔。
 - `--wasd`：將 `W/A/S/D` 對應為方向鍵（預設關閉以保留仙劍原版戰鬥熱鍵）。
 - `--fullscreen`／`--windowed`：以無邊框桌面全螢幕或視窗模式啟動（預設 `--windowed`）。
 - `--no-mouse-warp`：停用 DOS `INT 33h AX=0004h` 自動吸附滑鼠游標。
@@ -300,6 +303,11 @@ ctest --test-dir build-tsan --output-on-failure
 
 # 自訂修改器：無敵 + 按住 Left Shift 穿牆 + 10 倍經驗值 + 略過片頭：
 ./build/pal-linux --game-dir /path/to/pal --cheat-god --cheat-noclip --cheat-xp-mult 10 --skip-intro
+
+# 多重結局模式（五靈珠 + 聖靈珠 + 背包額外 36 隻傀儡蟲有機解鎖，
+# 或搭配 50 號書籤於終局高潮直接體驗大團圓結局與第二階段頭目戰）：
+./build/pal-linux --game-dir /path/to/pal --endings branching
+./build/pal-linux --game-dir /path/to/pal --load-save 50 --endings golden
 ```
 
 ## 授權條款（License）

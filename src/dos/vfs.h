@@ -39,10 +39,16 @@ class CaseInsensitiveVfs {
   }
 
   // Installs a virtual in-memory read override for a root DOS 8.3 file
-  // (e.g. "1.RPG" from `--load-save`, or normalized "SETUP.DAT" for OPL2+SB).
-  // Cleared automatically for that filename if the guest writes to it.
+  // (e.g. "1.RPG" from `--load-save`, normalized "SETUP.DAT" for OPL2+SB, or
+  // read-only virtual `SSS.MKF`/`M.MSG` overrides for `--endings`).
+  // Mutable overrides (`read_only == false`, default) are materialized/cleared
+  // if the guest opens them for write. Read-only overrides (`read_only == true`)
+  // stay strictly in memory even on R/W opens (e.g. QuickBASIC `AL=02h`) and
+  // never materialize onto disk or overwrite base files.
   void set_memory_override(std::string_view dos_name,
-                           std::vector<std::uint8_t> bytes);
+                           std::vector<std::uint8_t> bytes,
+                           bool read_only = false);
+  bool is_read_only_memory_override(std::string_view dos_path) const;
   void clear_memory_override(std::string_view dos_name);
   void clear_all_memory_overrides();
 
@@ -91,6 +97,10 @@ class CaseInsensitiveVfs {
       std::string_view dos_path) const;
   bool read_all_bytes(std::string_view dos_path,
                       std::vector<std::uint8_t>& out) const;
+  // Reads immutable base game asset bytes directly from `root_dir_` or
+  // `embedded_vfs_`, bypassing `save_dir_` and `mem_overrides_`.
+  bool read_base_asset_bytes(std::string_view dos_path,
+                             std::vector<std::uint8_t>& out) const;
   std::optional<std::filesystem::path> resolve_for_write(
       std::string_view dos_path, bool truncate_or_create);
   std::optional<std::filesystem::path> resolve_existing_in_write_dir(
@@ -101,11 +111,16 @@ class CaseInsensitiveVfs {
  private:
   static bool wildcard_match(std::string_view pattern, std::string_view name);
 
+  struct MemoryOverride {
+    std::vector<std::uint8_t> bytes;
+    bool read_only = false;
+  };
+
   std::filesystem::path root_dir_;
   std::filesystem::path save_dir_;
   bool isolated_save_dir_ = false;
   std::shared_ptr<const EmbeddedGameVfs> embedded_vfs_;
-  std::unordered_map<std::string, std::vector<std::uint8_t>> mem_overrides_;
+  std::unordered_map<std::string, MemoryOverride> mem_overrides_;
 };
 
 }  // namespace pal
