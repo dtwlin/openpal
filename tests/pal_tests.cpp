@@ -1484,7 +1484,7 @@ void test_video_glyphs_audio() {
   audio.set_output_enabled(true);
   EXPECT_TRUE(audio.output_enabled());
 
-  // Concurrent SPSC producer/consumer stress test (>20 ring wraparounds under TSan)
+  // Concurrent SPSC producer/consumer stress test (>10 ring wraparounds under TSan)
   {
     std::atomic<bool> stop_consumer{false};
     std::atomic<std::uint64_t> pulled_frames{0};

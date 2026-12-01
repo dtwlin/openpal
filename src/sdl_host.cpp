@@ -363,13 +363,16 @@ int SdlHost::run_interactive() {
       .profiling = profiler_.enabled(),
   };
   if (audio_dev_ != 0) {
-    SDL_PauseAudioDevice(audio_dev_, 0);
+    machine_.audio().prefill_silence(2048u);
   }
   const bool use_gpu = (render_backend_ == RenderBackendKind::OpenGL33);
   if (use_gpu) {
     emu_thread_.start(session_, gpu_mailbox_, cmd_queue_, loop_opts);
   } else {
     emu_thread_.start(session_, mailbox_, cmd_queue_, loop_opts);
+  }
+  if (audio_dev_ != 0) {
+    SDL_PauseAudioDevice(audio_dev_, 0);
   }
 
   auto step_frame = [&](auto& mailbox, auto&& present_fn, auto&& fade_fn,

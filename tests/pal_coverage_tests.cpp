@@ -7022,6 +7022,961 @@ void test_branching_endings() {
   }
 }
 
+void test_audio_xms_dma_and_timing() {
+  using namespace pal;
+
+  // 1. XmsManager contiguous physical address allocator, gap reuse, in-place
+  //    growth (`ignore_handle`), shrink-to-0 KB, compaction around locked
+  //    barriers, `largest_free_kb()`, and physical byte readback (matching
+  //    PAL!.EXE's 16-handle VOC.MKF layout below the 16 MiB ISA DMA ceiling).
+  {
+    X86Machine xm;
+    auto* e = xm.emu();
+    auto& xms = xm.xms();
+
+    auto alloc_emb = [&](std::uint32_t kb) -> std::uint16_t {
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = static_cast<std::uint16_t>(kb);
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      return e->x86.R_DX;
+    };
+    auto lock_emb = [&](std::uint16_t h) -> std::uint32_t {
+      e->x86.R_AH = 0x0Cu;
+      e->x86.R_DX = h;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      return (static_cast<std::uint32_t>(e->x86.R_DX) << 16) |
+             static_cast<std::uint32_t>(e->x86.R_BX);
+    };
+    auto unlock_emb = [&](std::uint16_t h) {
+      e->x86.R_AH = 0x0Du;
+      e->x86.R_DX = h;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+    };
+    auto free_emb = [&](std::uint16_t h) {
+      e->x86.R_AH = 0x0Au;
+      e->x86.R_DX = h;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+    };
+
+    // AH=88h reports exact physical pool ceiling (kPhysEnd - 1u) and free KB.
+    e->x86.R_AH = 0x88u;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_EAX, XmsManager::kTotalKb);
+    EXT_EQ(e->x86.R_EDX, XmsManager::kTotalKb);
+    EXT_EQ(e->x86.R_ECX, XmsManager::kPhysEnd - 1u);
+
+    // 15 small handles (~1012 KB) + handle #16 (2048 KB VOC.MKF-sized EMB)
+    std::vector<std::uint16_t> handles;
+    std::uint32_t expected_phys = XmsManager::kPhysBase;
+    for (int i = 0; i < 15; ++i) {
+      const std::uint32_t kb = (i == 0) ? 116u : 64u;
+      const std::uint16_t h = alloc_emb(kb);
+      handles.push_back(h);
+      EXT_EQ(xms.emb_phys_base(h), expected_phys);
+      expected_phys += kb * 1024u;
+    }
+    const std::uint16_t h16 = alloc_emb(2048u);
+    const std::uint32_t h16_phys = lock_emb(h16);
+    EXT_EQ(h16_phys, expected_phys);
+    EXT_EQ(h16_phys, 0x0020D000u);
+    EXT_TRUE(h16_phys + 2048u * 1024u < 0x01000000u);  // < 16 MiB ISA DMA limit!
+
+    // Physical readback: below kPhysBase, exact EMB edges, fast-path hit,
+    // cross-handle switch, out-of-range miss, and invalid handles 0 / 999.
+    std::uint8_t byte_out = 0x77u;
+    EXT_TRUE(!xms.read_physical_byte(XmsManager::kPhysBase - 1u, byte_out));
+    EXT_EQ(byte_out, 0x77u);
+    EXT_EQ(xms.emb_phys_base(0u), 0u);
+    EXT_EQ(xms.emb_phys_base(999u), 0u);
+    xms.mutable_emb(h16)[0u] = 0x11u;
+    xms.mutable_emb(h16)[0x1234u] = 0xA5u;
+    xms.mutable_emb(h16)[0x1235u] = 0x5Au;
+    xms.mutable_emb(h16)[2048u * 1024u - 1u] = 0xEEu;
+    xms.mutable_emb(handles[0])[0x0010u] = 0x3Cu;
+    EXT_TRUE(xms.read_physical_byte(h16_phys, byte_out));
+    EXT_EQ(byte_out, 0x11u);
+    EXT_TRUE(xms.read_physical_byte(h16_phys + 0x1234u, byte_out));
+    EXT_EQ(byte_out, 0xA5u);
+    EXT_TRUE(xms.read_physical_byte(h16_phys + 0x1235u, byte_out));  // cache hit
+    EXT_EQ(byte_out, 0x5Au);
+    EXT_TRUE(xms.read_physical_byte(h16_phys + 2048u * 1024u - 1u, byte_out));
+    EXT_EQ(byte_out, 0xEEu);
+    EXT_TRUE(!xms.read_physical_byte(h16_phys + 2048u * 1024u, byte_out));
+    EXT_TRUE(xms.read_physical_byte(XmsManager::kPhysBase + 0x0010u, byte_out));
+    EXT_EQ(byte_out, 0x3Cu);
+    EXT_TRUE(!xms.read_physical_byte(0x00F00000u, byte_out));
+
+    // Freeing cached handle invalidates cache; gap reuse, in-place growth
+    // (`ignore_handle`), relocating growth (`last_phys_handle_` invalidation),
+    // and shrink-to-0 KB (`phys_base = kPhysBase`).
+    free_emb(handles[0]);
+    EXT_TRUE(!xms.read_physical_byte(XmsManager::kPhysBase + 0x0010u, byte_out));
+    const std::uint16_t h_reuse = alloc_emb(32u);
+    EXT_EQ(xms.emb_phys_base(h_reuse), XmsManager::kPhysBase);  // first-fit gap!
+    xms.mutable_emb(h_reuse)[0x0020u] = 0x7Au;
+    EXT_TRUE(xms.read_physical_byte(XmsManager::kPhysBase + 0x0020u, byte_out));
+    EXT_EQ(byte_out, 0x7Au);  // primes last_phys_handle_ == h_reuse
+    // Grow in-place within the 116 KB hole (32 -> 100 KB): stays at kPhysBase
+    // ONLY when allocate_phys_base() ignores h_reuse itself!
+    e->x86.R_AH = 0x0Fu;
+    e->x86.R_DX = h_reuse;
+    e->x86.R_BX = 100u;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    EXT_EQ(xms.emb_phys_base(h_reuse), XmsManager::kPhysBase);
+    EXT_TRUE(xms.read_physical_byte(XmsManager::kPhysBase + 0x0020u, byte_out));
+    EXT_EQ(byte_out, 0x7Au);  // re-primes last_phys_handle_ == h_reuse
+    // Grow beyond the 116 KB hole (100 -> 256 KB): relocates past h16 and
+    // invalidates last_phys_handle_ so old address misses and new address hits!
+    e->x86.R_AH = 0x0Fu;
+    e->x86.R_DX = h_reuse;
+    e->x86.R_BX = 256u;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    const std::uint32_t h_reuse_reloc = xms.emb_phys_base(h_reuse);
+    EXT_EQ(h_reuse_reloc, h16_phys + 2048u * 1024u);
+    EXT_TRUE(!xms.read_physical_byte(XmsManager::kPhysBase + 0x0020u, byte_out));
+    EXT_TRUE(xms.read_physical_byte(h_reuse_reloc + 0x0020u, byte_out));
+    EXT_EQ(byte_out, 0x7Au);
+    // Shrink to 0 KB via AH=8Fh resets phys_base to kPhysBase and invalidates cache.
+    e->x86.R_AH = 0x8Fu;
+    e->x86.R_DX = h_reuse;
+    e->x86.R_EBX = 0u;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    EXT_EQ(xms.emb_phys_base(h_reuse), XmsManager::kPhysBase);
+    EXT_TRUE(!xms.read_physical_byte(h_reuse_reloc + 0x0020u, byte_out));
+    EXT_TRUE(!xms.read_physical_byte(XmsManager::kPhysBase, byte_out));
+    // Reallocating a locked handle fails with BL=0xAB and preserves phys_base.
+    e->x86.R_AH = 0x0Fu;
+    e->x86.R_DX = h16;
+    e->x86.R_BX = 64u;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 0u);
+    EXT_EQ(e->x86.R_BL, 0xABu);
+    EXT_EQ(xms.emb_phys_base(h16), h16_phys);
+    // 0 KB EMB allocation returns kPhysBase cleanly and does not shadow reads.
+    const std::uint16_t h_zero = alloc_emb(0u);
+    EXT_EQ(xms.emb_phys_base(h_zero), XmsManager::kPhysBase);
+    EXT_TRUE(!xms.read_physical_byte(XmsManager::kPhysBase, byte_out));
+    // Prime last_phys_handle_ on h16, then verify reset() invalidates cache.
+    EXT_TRUE(xms.read_physical_byte(h16_phys + 0x1234u, byte_out));
+    EXT_EQ(byte_out, 0xA5u);
+    unlock_emb(h16);
+    xms.reset();
+    EXT_TRUE(!xms.read_physical_byte(h16_phys + 0x1234u, byte_out));
+    EXT_EQ(xms.free_kb(), XmsManager::kTotalKb);
+
+    // 1b. Unlocked compaction under fragmentation keeps all EMBs < kPhysEnd
+    //     (both AH=09h/89h allocation and AH=0Fh realloc growth).
+    {
+      const std::uint16_t h_a = alloc_emb(10000u);
+      const std::uint16_t h_b = alloc_emb(1000u);
+      xms.mutable_emb(h_b)[0u] = 0xBEu;
+      const std::uint32_t old_b_phys = xms.emb_phys_base(h_b);
+      EXT_TRUE(xms.read_physical_byte(old_b_phys, byte_out));
+      EXT_EQ(byte_out, 0xBEu);  // prime last_phys_handle_ on h_b
+      free_emb(h_a);
+      EXT_EQ(xms.free_kb(), 15384u);
+      EXT_EQ(xms.largest_free_kb(), 15384u);
+      // 12000 KB misses both [0,10000) and [11000,16384) -> compacts h_b down!
+      e->x86.R_AH = 0x89u;
+      e->x86.R_EDX = 12000u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      const std::uint16_t h_c = e->x86.R_DX;
+      EXT_EQ(xms.emb_phys_base(h_b), XmsManager::kPhysBase);
+      EXT_EQ(xms.emb_phys_base(h_c), XmsManager::kPhysBase + 1000u * 1024u);
+      EXT_TRUE(xms.emb_phys_base(h_c) + 12000u * 1024u <= XmsManager::kPhysEnd);
+      EXT_TRUE(xms.read_physical_byte(XmsManager::kPhysBase, byte_out));
+      EXT_EQ(byte_out, 0xBEu);
+      // Old h_b physical address now belongs to zero-filled h_c (cache cleared!).
+      EXT_TRUE(xms.read_physical_byte(old_b_phys, byte_out));
+      EXT_EQ(byte_out, 0x00u);
+
+      // Realloc growth triggering unlocked compaction to fill exact 16384 KB pool.
+      free_emb(h_b);
+      const std::uint16_t h_d = alloc_emb(500u);
+      const std::uint16_t h_e = alloc_emb(500u);
+      free_emb(h_d);
+      e->x86.R_AH = 0x0Fu;
+      e->x86.R_DX = h_c;
+      e->x86.R_BX = 15884u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 1u);
+      EXT_EQ(xms.emb_phys_base(h_e), XmsManager::kPhysBase);
+      EXT_EQ(xms.emb_phys_base(h_c), XmsManager::kPhysBase + 500u * 1024u);
+      EXT_EQ(xms.free_kb(), 0u);
+      EXT_EQ(xms.largest_free_kb(), 0u);
+      e->x86.R_AH = 0x08u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 0u);
+      EXT_EQ(e->x86.R_DX, 0u);
+      EXT_EQ(e->x86.R_BL, 0xA0u);
+    }
+
+    // 1c. Locked barriers: largest_free_kb() differs from free_kb() in AH=08h/88h,
+    //     unplaceable alloc/realloc fails atomically with BL=0xA0, and unlocked
+    //     handles still compact around locked barriers (including reserve-then-pack
+    //     and binary-search largest_free_kb()).
+    {
+      xms.reset();
+      const std::uint16_t h_a = alloc_emb(6000u);
+      const std::uint16_t h_l = alloc_emb(1000u);
+      const std::uint16_t h_b = alloc_emb(2000u);
+      const std::uint32_t l_phys = lock_emb(h_l);
+      EXT_EQ(l_phys, XmsManager::kPhysBase + 6000u * 1024u);
+      const std::uint32_t b_phys_before = xms.emb_phys_base(h_b);
+      free_emb(h_a);
+
+      // Total free = 13384 KB, but locked h_l splits pool into 6000 KB and 9384 KB.
+      e->x86.R_AH = 0x08u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 9384u);
+      EXT_EQ(e->x86.R_DX, 13384u);
+      EXT_EQ(e->x86.R_BL, 0x00u);
+      e->x86.R_AH = 0x88u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_EAX, 9384u);
+      EXT_EQ(e->x86.R_EDX, 13384u);
+      EXT_EQ(e->x86.R_ECX, XmsManager::kPhysEnd - 1u);
+
+      // 10000 KB <= free_kb (13384), but > max gap (9384) -> BL=0xA0, no mutation.
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 10000u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 0u);
+      EXT_EQ(e->x86.R_BL, 0xA0u);
+      EXT_EQ(xms.emb_phys_base(h_l), l_phys);
+      EXT_EQ(xms.emb_phys_base(h_b), b_phys_before);
+      EXT_EQ(xms.free_kb(), 13384u);
+
+      // Growing h_b to 10000 KB also fails atomically with BL=0xA0.
+      e->x86.R_AH = 0x0Fu;
+      e->x86.R_DX = h_b;
+      e->x86.R_BX = 10000u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 0u);
+      EXT_EQ(e->x86.R_BL, 0xA0u);
+      EXT_EQ(xms.emb_phys_base(h_b), b_phys_before);
+
+      // 9000 KB fits once unlocked h_b compacts into left gap [0, 2000).
+      const std::uint16_t h_big = alloc_emb(9000u);
+      EXT_EQ(xms.emb_phys_base(h_l), l_phys);  // locked barrier immovable
+      EXT_EQ(xms.emb_phys_base(h_b), XmsManager::kPhysBase);
+      EXT_EQ(xms.emb_phys_base(h_big), XmsManager::kPhysBase + 7000u * 1024u);
+      unlock_emb(h_l);
+    }
+    {
+      // Multi-barrier packing: exercises FFD/BFD + reserve-then-pack + binary
+      // search in largest_free_kb() when unlocked blocks cannot all vacate hi.
+      xms.reset();
+      const std::uint16_t u1 = alloc_emb(3500u);   // [0, 3500)
+      const std::uint16_t pad1 = alloc_emb(500u);  // [3500, 4000)
+      const std::uint16_t l1 = alloc_emb(500u);    // [4000, 4500) locked
+      const std::uint16_t u2 = alloc_emb(3500u);   // [4500, 8000)
+      const std::uint16_t pad2 = alloc_emb(1500u); // [8000, 9500)
+      const std::uint16_t l2 = alloc_emb(500u);    // [9500, 10000) locked
+      const std::uint16_t pad3 = alloc_emb(2000u); // [10000, 12000)
+      const std::uint16_t u3 = alloc_emb(3500u);   // [12000, 15500)
+      const std::uint32_t l1_phys = lock_emb(l1);
+      const std::uint32_t l2_phys = lock_emb(l2);
+      free_emb(pad1);
+      free_emb(pad2);
+      free_emb(pad3);
+      (void)u1;
+      (void)u2;
+      (void)u3;
+      // Gaps around locked barriers are 4000, 5000, 6384 KB; each holds at
+      // most one 3500 KB unlocked block -> max contiguous alloc = 6384 - 3500 = 2884.
+      EXT_EQ(xms.free_kb(), 4884u);
+      EXT_EQ(xms.largest_free_kb(), 2884u);
+      e->x86.R_AH = 0x09u;
+      e->x86.R_DX = 2885u;
+      xms.handle_xms_call(e);
+      EXT_EQ(e->x86.R_AX, 0u);
+      EXT_EQ(e->x86.R_BL, 0xA0u);
+      const std::uint16_t h_exact = alloc_emb(2884u);
+      EXT_TRUE(xms.emb_phys_base(h_exact) + 2884u * 1024u <= XmsManager::kPhysEnd);
+      EXT_EQ(xms.emb_phys_base(l1), l1_phys);
+      EXT_EQ(xms.emb_phys_base(l2), l2_phys);
+      unlock_emb(l1);
+      unlock_emb(l2);
+    }
+    {
+      // Reserve-then-pack success path: Gap0=[0,6000), L1=[6000,6500),
+      // Gap1=[6500,13500) (7000 KB), L2=[13500,16384). With U1=3500 & U2=3500,
+      // requesting 6000 KB fails naive compaction (splits U1/U2 across Gap0/Gap1)
+      // and succeeds by reserving Gap0 and packing U1+U2 into Gap1.
+      xms.reset();
+      const std::uint16_t g0 = alloc_emb(6000u);
+      const std::uint16_t l1 = alloc_emb(500u);
+      const std::uint16_t u1 = alloc_emb(3500u);
+      const std::uint16_t u2 = alloc_emb(3500u);
+      const std::uint16_t l2 = alloc_emb(2884u);
+      const std::uint32_t l1_phys = lock_emb(l1);
+      const std::uint32_t l2_phys = lock_emb(l2);
+      free_emb(g0);
+      // Put U1 at Gap0 and U2 in Gap1 so naive address-order/FFD/BFD all keep
+      // U1 in Gap0 and fail to open a 6000 KB span.
+      const std::uint16_t g0_re = alloc_emb(3500u);
+      free_emb(u1);
+      (void)g0_re;
+      (void)u2;
+      EXT_EQ(xms.largest_free_kb(), 6000u);
+      const std::uint16_t h_res = alloc_emb(6000u);
+      EXT_EQ(xms.emb_phys_base(h_res), XmsManager::kPhysBase);
+      EXT_EQ(xms.emb_phys_base(l1), l1_phys);
+      EXT_EQ(xms.emb_phys_base(l2), l2_phys);
+      unlock_emb(l1);
+      unlock_emb(l2);
+    }
+  }
+
+  // 2. MixedAudio 24-bit ISA DMA playback: locked XMS EMB (page >= 0x20),
+  //    64 KB page wrap (0xFFFF -> 0x0000), EMS slots 0..3 + boundary crossing
+  //    + unmapped slot, HMA (0x10xxxx), unmapped high phys, and null guest RAM.
+  {
+    X86Machine xm;
+    auto* e = xm.emu();
+    auto& xms = xm.xms();
+    auto& audio = xm.audio();
+
+    // Allocate 1024 KB dummy block + 256 KB sound block so sound block starts
+    // at 0x00210000 (ISA DMA page 0x21 -- bits 4..7 non-zero!).
+    e->x86.R_AH = 0x09u;
+    e->x86.R_DX = 1024u;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    const std::uint16_t dummy_h = e->x86.R_DX;
+    e->x86.R_AH = 0x09u;
+    e->x86.R_DX = 256u;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    const std::uint16_t voc_h = e->x86.R_DX;
+    e->x86.R_AH = 0x0Cu;
+    e->x86.R_DX = voc_h;
+    xms.handle_xms_call(e);
+    EXT_EQ(e->x86.R_AX, 1u);
+    const std::uint32_t voc_phys =
+        (static_cast<std::uint32_t>(e->x86.R_DX) << 16) |
+        static_cast<std::uint32_t>(e->x86.R_BX);
+    EXT_EQ(voc_phys, 0x00210000u);
+
+    // Fill dummy XMS block, unused EMB bytes, and conventional RAM alias
+    // (0x010000) with 0x80 silence so zero-byte reads cannot false-pass!
+    auto dummy_emb = xms.mutable_emb(dummy_h);
+    std::memset(dummy_emb.data(), 0x80, dummy_emb.size());
+    auto emb = xms.mutable_emb(voc_h);
+    std::memset(emb.data(), 0x80, emb.size());
+    std::memset(xm.guest_ram() + 0x010000u, 0x80, 512u);
+    for (std::size_t i = 0; i < 256u; ++i) {
+      emb[0x0100u + i] = (i & 1u) ? 0xE0u : 0x20u;
+    }
+
+    auto play_dma = [&](std::uint32_t phys, std::uint16_t count_minus_1) {
+      audio.port_out8(0x022Cu, 0xD1u);  // speaker on
+      audio.port_out8(0x000Au, 0x05u);  // mask ch1
+      audio.port_out8(0x000Cu, 0x00u);  // clear flip-flop
+      audio.port_out8(0x000Bu, 0x49u);  // single read ch1
+      audio.port_out8(0x0083u, static_cast<std::uint8_t>((phys >> 16) & 0xFFu));
+      audio.port_out8(0x0002u, static_cast<std::uint8_t>(phys & 0xFFu));
+      audio.port_out8(0x0002u, static_cast<std::uint8_t>((phys >> 8) & 0xFFu));
+      audio.port_out8(0x0003u, static_cast<std::uint8_t>(count_minus_1 & 0xFFu));
+      audio.port_out8(0x0003u, static_cast<std::uint8_t>((count_minus_1 >> 8) & 0xFFu));
+      audio.port_out8(0x000Au, 0x01u);  // unmask ch1
+      audio.port_out8(0x022Cu, 0x40u);
+      audio.port_out8(0x022Cu, 0xA6u);  // ~11025 Hz
+      audio.port_out8(0x022Cu, 0x14u);
+      audio.port_out8(0x022Cu, static_cast<std::uint8_t>(count_minus_1 & 0xFFu));
+      audio.port_out8(0x022Cu, static_cast<std::uint8_t>((count_minus_1 >> 8) & 0xFFu));
+    };
+
+    auto pull_min_max_pcm = [&](MixedAudio& dev, std::int16_t& min_s,
+                                std::int16_t& max_s) {
+      min_s = 0;
+      max_s = 0;
+      const std::uint32_t avail = dev.buffered_frames();
+      std::vector<std::int16_t> buf(static_cast<std::size_t>(avail) * 2u, 0);
+      if (avail > 0u) {
+        EXT_EQ(dev.pull_stereo_s16(buf.data(), avail), avail);
+        for (std::uint32_t i = 0u; i < avail; ++i) {
+          min_s = std::min(min_s, buf[static_cast<std::size_t>(i) * 2u]);
+          max_s = std::max(max_s, buf[static_cast<std::size_t>(i) * 2u]);
+        }
+      }
+    };
+
+    // 2a. XMS locked EMB DMA read (page 0x21): verify both + and - PCM swings
+    //     within +/-14400 (0x00 bytes would produce -19200 and no positive swing).
+    audio.drain_consumer();
+    audio.reset_peak_samples();
+    const std::uint64_t irq_before_2a = audio.sb_irq_count();
+    play_dma(voc_phys + 0x0100u, 255u);
+    audio.advance_seconds(0.030);
+    EXT_EQ(audio.sb_irq_count(), irq_before_2a + 1u);
+    EXT_TRUE(audio.peak_sfx_sample() > 10000 && audio.peak_sfx_sample() <= 14400);
+    std::int16_t min_s = 0, max_s = 0;
+    pull_min_max_pcm(audio, min_s, max_s);
+    EXT_TRUE(max_s > 10000 && max_s <= 14400);
+    EXT_TRUE(min_s < -10000 && min_s >= -14400);
+
+    // 2b. 8237A 64 KB ISA DMA page wrap (0x21FFF0..0x21FFFF wraps to 0x210000,
+    //     staying in page 0x21 rather than spilling into page 0x22 = 0x220000).
+    std::memset(emb.data(), 0x80, emb.size());
+    std::memset(emb.data() + 0x0000u, 0xE0, 128u);  // page 0x21 offset 0x0000
+    // Page 0x22 (emb[0x10000..]) remains 0x80 silence!
+    audio.port_out8(0x022Cu, 0xD3u);
+    audio.drain_consumer();
+    audio.reset_peak_samples();
+    const std::uint64_t irq_before_wrap = audio.sb_irq_count();
+    play_dma(voc_phys + 0xFFF0u, 127u);  // 16 bytes at 0xFFF0..0xFFFF + 112 at 0x0000..0x006F
+    audio.advance_seconds(0.020);
+    EXT_EQ(audio.sb_irq_count(), irq_before_wrap + 1u);
+    pull_min_max_pcm(audio, min_s, max_s);
+    EXT_TRUE(max_s > 10000 && max_s <= 14400);
+    EXT_EQ(min_s, 0);
+
+    // 2c. EMS page frame DMA reads across slots 1..3 (0xD4000, 0xD8000, 0xDC000),
+    //     slot 0 -> slot 1 boundary crossing (0xD3FF8..0xD4077), and unmapped slot.
+    std::memset(xm.guest_ram() + 0xD0000u, 0x80, 0x10000u);
+    e->x86.R_AH = 0x43u;
+    e->x86.R_BX = 4u;
+    xm.ems().handle_int67(e);
+    EXT_EQ(e->x86.R_AH, 0x00u);
+    const std::uint16_t ems_h = e->x86.R_DX;
+    for (std::uint16_t slot = 0u; slot < 4u; ++slot) {
+      e->x86.R_AX = static_cast<std::uint16_t>(0x4400u | slot);
+      e->x86.R_BX = slot;
+      e->x86.R_DX = ems_h;
+      xm.ems().handle_int67(e);
+      EXT_EQ(e->x86.R_AH, 0x00u);
+      // Fill every mapped EMS slot with 0x80 silence first (no 0x00 false passes).
+      std::memset(xm.ems().phys_slot_ptr(slot), 0x80, EmsManager::kEmsPageBytes);
+    }
+    for (const std::uint32_t ems_addr :
+         {0x0D4000u, 0x0D8000u + 0x3E00u, 0x0DC000u + 0x3F00u}) {
+      for (std::uint32_t i = 0u; i < 256u; ++i) {
+        x86emu_write_byte_noperm(e, ems_addr + i, (i & 1u) ? 0xE0u : 0x20u);
+      }
+      audio.port_out8(0x022Cu, 0xD3u);
+      audio.drain_consumer();
+      audio.reset_peak_samples();
+      const std::uint64_t irq_before = audio.sb_irq_count();
+      play_dma(ems_addr, 255u);
+      audio.advance_seconds(0.030);
+      EXT_EQ(audio.sb_irq_count(), irq_before + 1u);
+      pull_min_max_pcm(audio, min_s, max_s);
+      EXT_TRUE(max_s > 10000 && max_s <= 14400);
+      EXT_TRUE(min_s < -10000 && min_s >= -14400);
+    }
+    // Slot 0 -> Slot 1 boundary crossing: 8 bytes of 0x80 in slot 0 + 120 bytes
+    // of 0xE0 in slot 1 (starting at 0xD4000).
+    std::memset(xm.ems().phys_slot_ptr(0u), 0x80, EmsManager::kEmsPageBytes);
+    std::memset(xm.ems().phys_slot_ptr(1u), 0x80, EmsManager::kEmsPageBytes);
+    for (std::uint32_t i = 0u; i < 120u; ++i) {
+      x86emu_write_byte_noperm(e, 0x0D4000u + i, 0xE0u);
+    }
+    audio.port_out8(0x022Cu, 0xD3u);
+    audio.drain_consumer();
+    audio.reset_peak_samples();
+    const std::uint64_t irq_before_cross = audio.sb_irq_count();
+    play_dma(0x0D3FF8u, 127u);
+    audio.advance_seconds(0.020);
+    EXT_EQ(audio.sb_irq_count(), irq_before_cross + 1u);
+    pull_min_max_pcm(audio, min_s, max_s);
+    EXT_TRUE(max_s > 10000 && max_s <= 14400);
+    EXT_EQ(min_s, 0);
+
+    // Unmapped EMS slot 1 reads unmapped_frame_ (filled with 0x80) instead of
+    // stale logical page 1 (which still holds 0xE0).
+    e->x86.R_AX = 0x4401u;
+    e->x86.R_BX = 0xFFFFu;
+    e->x86.R_DX = ems_h;
+    xm.ems().handle_int67(e);
+    EXT_EQ(e->x86.R_AH, 0x00u);
+    std::memset(xm.ems().phys_slot_ptr(1u), 0x80, EmsManager::kEmsPageBytes);
+    audio.port_out8(0x022Cu, 0xD3u);
+    audio.reset_peak_samples();
+    const std::uint64_t irq_before_unmap = audio.sb_irq_count();
+    play_dma(0x0D4000u, 127u);
+    audio.advance_seconds(0.020);
+    EXT_EQ(audio.sb_irq_count(), irq_before_unmap + 1u);
+    EXT_EQ(audio.peak_sfx_sample(), 0);
+
+    // 2d. HMA (0x101000, dma_page_ = 0x10) falls through EMS/XMS into guest_ram_.
+    std::memset(xm.guest_ram() + 0x001000u, 0x80, 256u);  // low-RAM alias silent
+    for (std::size_t i = 0; i < 256u; ++i) {
+      xm.guest_ram()[0x101000u + i] = (i & 1u) ? 0xE0u : 0x20u;
+    }
+    audio.port_out8(0x022Cu, 0xD3u);
+    audio.drain_consumer();
+    audio.reset_peak_samples();
+    const std::uint64_t irq_before_hma = audio.sb_irq_count();
+    play_dma(0x101000u, 255u);
+    audio.advance_seconds(0.030);
+    EXT_EQ(audio.sb_irq_count(), irq_before_hma + 1u);
+    pull_min_max_pcm(audio, min_s, max_s);
+    EXT_TRUE(max_s > 10000 && max_s <= 14400);
+    EXT_TRUE(min_s < -10000 && min_s >= -14400);
+
+    // 2e. Unmapped high physical address (0xF00000) reads 0x80 silence & fires IRQ.
+    audio.port_out8(0x022Cu, 0xD3u);
+    audio.reset_peak_samples();
+    const std::uint64_t irq_before_2e = audio.sb_irq_count();
+    play_dma(0x00F00000u, 127u);
+    audio.advance_seconds(0.020);
+    EXT_EQ(audio.sb_irq_count(), irq_before_2e + 1u);
+    EXT_EQ(audio.peak_sfx_sample(), 0);
+
+    // 2f. guest_ram_ == nullptr with XMS attached still plays XMS DMA cleanly
+    //     and returns 0x80 silence for conventional RAM addresses.
+    {
+      for (std::size_t i = 0; i < 256u; ++i) {
+        emb[0x0100u + i] = (i & 1u) ? 0xE0u : 0x20u;
+      }
+      MixedAudio no_ram_audio;
+      no_ram_audio.attach_memory_managers(nullptr, &xms);
+      auto play_on = [&](std::uint32_t phys, std::uint16_t cnt) {
+        no_ram_audio.port_out8(0x022Cu, 0xD1u);
+        no_ram_audio.port_out8(0x000Au, 0x05u);
+        no_ram_audio.port_out8(0x000Cu, 0x00u);
+        no_ram_audio.port_out8(0x000Bu, 0x49u);
+        no_ram_audio.port_out8(0x0083u, static_cast<std::uint8_t>((phys >> 16) & 0xFFu));
+        no_ram_audio.port_out8(0x0002u, static_cast<std::uint8_t>(phys & 0xFFu));
+        no_ram_audio.port_out8(0x0002u, static_cast<std::uint8_t>((phys >> 8) & 0xFFu));
+        no_ram_audio.port_out8(0x0003u, static_cast<std::uint8_t>(cnt & 0xFFu));
+        no_ram_audio.port_out8(0x0003u, static_cast<std::uint8_t>((cnt >> 8) & 0xFFu));
+        no_ram_audio.port_out8(0x000Au, 0x01u);
+        no_ram_audio.port_out8(0x022Cu, 0x40u);
+        no_ram_audio.port_out8(0x022Cu, 0xA6u);
+        no_ram_audio.port_out8(0x022Cu, 0x14u);
+        no_ram_audio.port_out8(0x022Cu, static_cast<std::uint8_t>(cnt & 0xFFu));
+        no_ram_audio.port_out8(0x022Cu, static_cast<std::uint8_t>((cnt >> 8) & 0xFFu));
+      };
+      play_on(voc_phys + 0x0100u, 255u);
+      no_ram_audio.advance_seconds(0.030);
+      EXT_EQ(no_ram_audio.sb_irq_count(), 1u);
+      pull_min_max_pcm(no_ram_audio, min_s, max_s);
+      EXT_TRUE(max_s > 10000 && max_s <= 14400);
+      EXT_TRUE(min_s < -10000 && min_s >= -14400);
+
+      no_ram_audio.port_out8(0x022Cu, 0xD3u);
+      no_ram_audio.reset_peak_samples();
+      play_on(0x000100u, 63u);
+      no_ram_audio.advance_seconds(0.015);
+      EXT_EQ(no_ram_audio.sb_irq_count(), 2u);
+      EXT_EQ(no_ram_audio.peak_sfx_sample(), 0);
+    }
+  }
+
+  // 3. DSP commands (0xE2, 0xD1 off->on / paused-DMA / redundant, 0xD3 reset,
+  //    0x80 silence completion), prefill_silence() / request_prefill_silence()
+  //    across 8192-frame wrap, and exact soft_limit_s16 (general + OPL2 fast path).
+  {
+    std::vector<std::uint8_t> ram(65536u, 0x00u);  // 0x00 bytes like BDA at boot
+    std::memset(ram.data() + 0x2000u, 0x80, 256u);
+    MixedAudio a;
+    a.attach_guest_ram(ram.data(), ram.size());
+    a.port_out8(0x0226u, 1u);
+    a.port_out8(0x0226u, 0u);
+    EXT_EQ(a.port_in8(0x022Au), 0xAAu);
+
+    // 3a. 0xE2 DMA ID consumes 1 parameter without desyncing subsequent commands.
+    a.port_out8(0x022Cu, 0xE2u);
+    a.port_out8(0x022Cu, 0xD1u);  // parameter byte, NOT Speaker On!
+    a.port_out8(0x022Cu, 0xD8u);
+    EXT_EQ(a.port_in8(0x022Au), 0x00u);  // speaker still OFF
+    a.port_out8(0x022Cu, 0xE1u);
+    EXT_EQ(a.port_in8(0x022Au), 0x02u);
+    EXT_EQ(a.port_in8(0x022Au), 0x01u);
+
+    // 3b. 1-byte Auto-IRQ probe reads 0x00 while speaker is OFF; verify IRQ 7
+    //     actually fired (latching 0x00), then 0xD1 must NOT emit a -19200 pop!
+    a.port_out8(0x000Cu, 0u);
+    a.port_out8(0x0083u, 0u);
+    a.port_out8(0x0002u, 0x00u);
+    a.port_out8(0x0002u, 0x10u);
+    a.port_out8(0x0003u, 0x00u);
+    a.port_out8(0x0003u, 0x00u);
+    a.port_out8(0x000Au, 0x01u);
+    a.port_out8(0x022Cu, 0x14u);
+    a.port_out8(0x022Cu, 0x00u);
+    a.port_out8(0x022Cu, 0x00u);
+    a.advance_seconds(0.010);
+    EXT_EQ(a.sb_irq_count(), 1u);
+    a.port_out8(0x022Cu, 0xD1u);
+    a.reset_peak_samples();
+    a.advance_seconds(0.015);
+    EXT_EQ(a.peak_sfx_sample(), 0);
+
+    // 3c. 0xD1 off->on during paused DMA (0xD0) discards muted 0x00 sample.
+    a.port_out8(0x022Cu, 0xD3u);  // speaker off
+    a.port_out8(0x000Cu, 0u);
+    a.port_out8(0x0083u, 0u);
+    a.port_out8(0x0002u, 0x00u);
+    a.port_out8(0x0002u, 0x10u);
+    a.port_out8(0x0003u, 0x7Fu);  // 128 bytes of 0x00
+    a.port_out8(0x0003u, 0x00u);
+    a.port_out8(0x000Au, 0x01u);
+    a.port_out8(0x022Cu, 0x14u);
+    a.port_out8(0x022Cu, 0x7Fu);
+    a.port_out8(0x022Cu, 0x00u);
+    a.advance_seconds(0.002);     // latches 0x00 while DMA still active
+    a.port_out8(0x022Cu, 0xD0u);  // pause DMA
+    a.port_out8(0x022Cu, 0xD1u);  // off->on while paused -> clears 0x00
+    a.reset_peak_samples();
+    a.advance_seconds(0.005);
+    EXT_EQ(a.peak_sfx_sample(), 0);
+    a.port_out8(0x022Cu, 0xD3u);
+    a.port_out8(0x022Cu, 0xD4u);  // resume and drain DMA while muted
+    a.advance_seconds(0.020);
+    EXT_EQ(a.sb_irq_count(), 2u);
+
+    // 3d. Redundant 0xD1 while speaker already ON must NOT clobber Direct DAC!
+    a.port_out8(0x022Cu, 0xD1u);  // off -> on
+    a.port_out8(0x022Cu, 0x10u);
+    a.port_out8(0x022Cu, 0xE0u);  // Direct DAC = +96 * 150 = +14400
+    a.port_out8(0x022Cu, 0xD1u);  // redundant Speaker On
+    a.reset_peak_samples();
+    a.advance_seconds(0.005);
+    EXT_EQ(a.peak_sfx_sample(), 14400);
+
+    // 3e. Standalone 0xD3 resets sb_cur_sample_/sb_prev_sample_ even when
+    //     subsequent 0xD1 arrives during active (unpaused) DMA on 0x80 RAM.
+    a.port_out8(0x022Cu, 0x10u);
+    a.port_out8(0x022Cu, 0xE0u);
+    a.port_out8(0x022Cu, 0xD3u);  // clears 0xE0 -> 0x80
+    a.port_out8(0x000Cu, 0u);
+    a.port_out8(0x0083u, 0u);
+    a.port_out8(0x0002u, 0x00u);
+    a.port_out8(0x0002u, 0x20u);  // 0x2000 = 0x80 silence RAM
+    a.port_out8(0x0003u, 0x0Fu);
+    a.port_out8(0x0003u, 0x00u);
+    a.port_out8(0x000Au, 0x01u);
+    a.port_out8(0x022Cu, 0x14u);
+    a.port_out8(0x022Cu, 0x0Fu);
+    a.port_out8(0x022Cu, 0x00u);
+    a.port_out8(0x022Cu, 0xD1u);  // DMA active & unpaused -> does NOT reset sample
+    a.reset_peak_samples();
+    a.advance_seconds(0.005);
+    EXT_EQ(a.peak_sfx_sample(), 0);
+    EXT_EQ(a.sb_irq_count(), 3u);
+
+    // 3f. 0x80 silence DMA completion leaves no 1-frame residual spike.
+    a.port_out8(0x022Cu, 0x10u);
+    a.port_out8(0x022Cu, 0xE0u);  // non-0x80 prior sample
+    a.port_out8(0x022Cu, 0x80u);  // 1-sample silence DMA
+    a.port_out8(0x022Cu, 0x00u);
+    a.port_out8(0x022Cu, 0x00u);
+    a.reset_peak_samples();
+    a.advance_seconds(0.010);
+    EXT_EQ(a.peak_sfx_sample(), 0);
+    EXT_EQ(a.sb_irq_count(), 4u);
+
+    // 3g. prefill_silence() over dirty ring across 8192-frame wrap boundary,
+    //     partial-headroom clamping, full-buffer early return, and thread-safe
+    //     request_prefill_silence() (hotplug + drain_consumer() cancellation).
+    {
+      struct ConstSink final : MidiEventSink {
+        void note_on(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void note_off(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void poly_pressure(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void control_change(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void program_change(std::uint8_t, std::uint8_t) override {}
+        void channel_pressure(std::uint8_t, std::uint8_t) override {}
+        void pitch_bend(std::uint8_t, std::uint16_t) override {}
+        void gm_reset() override {}
+        void all_sound_off() override {}
+        void set_volume_percent(int) noexcept override {}
+        void set_realtime_output_enabled(bool) noexcept override {}
+        std::string_view backend_name() const noexcept override { return "Const"; }
+        bool renders_to_mixer() const noexcept override { return true; }
+        void render_stereo_f32(float* dst, std::uint32_t frames) override {
+          for (std::uint32_t i = 0u; i < frames; ++i) {
+            dst[static_cast<std::size_t>(i) * 2u + 0u] = 0.50f;
+            dst[static_cast<std::size_t>(i) * 2u + 1u] = -0.50f;
+          }
+        }
+      };
+
+      MixedAudio p;
+      p.attach_midi_synth(std::make_shared<ConstSink>());
+      // Dirty ALL 8192 ring slots with non-zero +/-16383 samples and position
+      // write_pos_ within 512 frames of the 8192 wrap boundary.
+      std::vector<std::int16_t> scratch(4096u * 2u, 0);
+      std::uint64_t total_pushed = 0u;
+      while (total_pushed < MixedAudio::kRingFrames + 7680u) {
+        const std::uint32_t before = p.buffered_frames();
+        p.advance_seconds(0.050);  // 2205 frames
+        const std::uint32_t after = p.buffered_frames();
+        total_pushed += (after - before);
+        p.pull_stereo_s16(scratch.data(), after);
+      }
+      // Fine-step until write_pos_ & kRingMask is in [7400, 7900] so a 2048-frame
+      // prefill MUST wrap across index 8192 -> 0 on dirty non-zero ring slots!
+      while ((p.total_rendered_frames() & MixedAudio::kRingMask) < 7400u ||
+             (p.total_rendered_frames() & MixedAudio::kRingMask) > 7900u) {
+        p.advance_seconds(256.0 / static_cast<double>(MixedAudio::kSampleRate));
+        p.drain_consumer();
+      }
+      p.drain_consumer();
+      EXT_EQ(p.buffered_frames(), 0u);
+      p.prefill_silence(0u);
+      EXT_EQ(p.buffered_frames(), 0u);
+      p.set_output_enabled(false);
+      p.prefill_silence(1024u);
+      EXT_EQ(p.buffered_frames(), 0u);
+      p.set_output_enabled(true);
+      p.prefill_silence(2048u);
+      EXT_EQ(p.buffered_frames(), 2048u);
+      std::vector<std::int16_t> sil(2048u * 2u, 77);
+      EXT_EQ(p.pull_stereo_s16(sil.data(), 2048u), 2048u);
+      std::size_t non_zero = 0u;
+      for (std::int16_t s : sil) {
+        if (s != 0) ++non_zero;
+      }
+      EXT_EQ(non_zero, 0u);
+
+      // Partial headroom preserves existing non-zero frames and clamps at
+      // kMaxBufferedFrames; calling prefill_silence() when already full is a no-op.
+      p.advance_seconds(100.0 / static_cast<double>(MixedAudio::kSampleRate));
+      const std::uint32_t head_frames = p.buffered_frames();
+      EXT_TRUE(head_frames >= 99u && head_frames <= 101u);
+      p.prefill_silence(99999u);
+      EXT_EQ(p.buffered_frames(), MixedAudio::kMaxBufferedFrames);
+      p.prefill_silence(512u);  // early return when writable == 0
+      EXT_EQ(p.buffered_frames(), MixedAudio::kMaxBufferedFrames);
+      std::vector<std::int16_t> mix_out(MixedAudio::kMaxBufferedFrames * 2u, 77);
+      EXT_EQ(p.pull_stereo_s16(mix_out.data(), MixedAudio::kMaxBufferedFrames),
+             MixedAudio::kMaxBufferedFrames);
+      EXT_EQ(mix_out[0], 16383);
+      EXT_EQ(mix_out[1], -16383);
+      std::size_t tail_non_zero = 0u;
+      for (std::uint32_t i = head_frames; i < MixedAudio::kMaxBufferedFrames; ++i) {
+        if (mix_out[static_cast<std::size_t>(i) * 2u + 0u] != 0 ||
+            mix_out[static_cast<std::size_t>(i) * 2u + 1u] != 0) {
+          ++tail_non_zero;
+        }
+      }
+      EXT_EQ(tail_non_zero, 0u);
+
+      // Thread-safe request_prefill_silence(): drain_consumer() cancels pending,
+      // disabled output defers it, re-enabled render_frames() emits silence BEFORE
+      // the live audio chunk (matching SdlHost::handle_audio_device_added()).
+      p.drain_consumer();
+      p.request_prefill_silence(2048u);
+      p.drain_consumer();  // must clear pending_prefill_frames_
+      p.advance_seconds(200.0 / static_cast<double>(MixedAudio::kSampleRate));
+      EXT_EQ(p.buffered_frames(), 200u);
+      p.drain_consumer();
+
+      p.set_output_enabled(false);
+      p.request_prefill_silence(2048u);
+      p.advance_seconds(200.0 / static_cast<double>(MixedAudio::kSampleRate));
+      EXT_EQ(p.buffered_frames(), 0u);  // output disabled -> pending preserved
+      p.set_output_enabled(true);
+      p.advance_seconds(200.0 / static_cast<double>(MixedAudio::kSampleRate));
+      EXT_EQ(p.buffered_frames(), 2048u + 200u);
+      std::vector<std::int16_t> hotplug_out((2048u + 200u) * 2u, 77);
+      EXT_EQ(p.pull_stereo_s16(hotplug_out.data(), 2048u + 200u), 2048u + 200u);
+      std::size_t prefill_non_zero = 0u;
+      for (std::uint32_t i = 0u; i < 2048u; ++i) {
+        if (hotplug_out[static_cast<std::size_t>(i) * 2u + 0u] != 0 ||
+            hotplug_out[static_cast<std::size_t>(i) * 2u + 1u] != 0) {
+          ++prefill_non_zero;
+        }
+      }
+      EXT_EQ(prefill_non_zero, 0u);
+      EXT_EQ(hotplug_out[2048u * 2u + 0u], 16383);
+      EXT_EQ(hotplug_out[2048u * 2u + 1u], -16383);
+      p.drain_consumer();
+    }
+
+    // 3h. Exact soft_limit_s16 verification (linear boundary +/-26214,
+    //     compressed knee +/-0.90f -> +/-29081, above-rail +/-1.05f -> +/-31846,
+    //     near-ceiling +/-1.19f -> 32763/-32764, exact rails +/-32767/-32768,
+    //     asymmetric L/R) + OPL2-only fast path soft-limiting (ring + overflow tail).
+    struct SoftKneeSink final : MidiEventSink {
+      void note_on(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+      void note_off(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+      void poly_pressure(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+      void control_change(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+      void program_change(std::uint8_t, std::uint8_t) override {}
+      void channel_pressure(std::uint8_t, std::uint8_t) override {}
+      void pitch_bend(std::uint8_t, std::uint16_t) override {}
+      void gm_reset() override {}
+      void all_sound_off() override {}
+      void set_volume_percent(int) noexcept override {}
+      void set_realtime_output_enabled(bool) noexcept override {}
+      std::string_view backend_name() const noexcept override { return "Knee"; }
+      bool renders_to_mixer() const noexcept override { return true; }
+      void render_stereo_f32(float* dst, std::uint32_t frames) override {
+        constexpr float kKneeF = 26214.5f / 32767.0f;
+        for (std::uint32_t i = 0u; i < frames; ++i) {
+          const std::size_t o = static_cast<std::size_t>(i) * 2u;
+          switch (i % 6u) {
+            case 0u: dst[o] =  kKneeF; dst[o + 1u] = -kKneeF; break;
+            case 1u: dst[o] =  0.90f;  dst[o + 1u] = -0.90f;  break;
+            case 2u: dst[o] =  1.05f;  dst[o + 1u] = -1.05f;  break;
+            case 3u: dst[o] =  1.19f;  dst[o + 1u] = -1.19f;  break;
+            case 4u: dst[o] =  2.00f;  dst[o + 1u] = -2.00f;  break;
+            default: dst[o] = -0.50f;  dst[o + 1u] =  0.50f;  break;
+          }
+        }
+      }
+    };
+    MixedAudio lim;
+    lim.attach_midi_synth(std::make_shared<SoftKneeSink>());
+    lim.advance_seconds(0.005);
+    std::vector<std::int16_t> out(12u * 2u, 0);
+    EXT_EQ(lim.pull_stereo_s16(out.data(), 12u), 12u);
+    EXT_EQ(out[0], 26214);   // +linear knee boundary exact
+    EXT_EQ(out[1], -26214);  // -linear knee boundary exact
+    EXT_EQ(out[2], 29081);   // +0.90f (29490) compressed below raw input
+    EXT_EQ(out[3], -29081);  // -0.90f (-29490) compressed above raw input
+    EXT_EQ(out[4], 31846);   // +1.05f (34405) soft-limited below +32767 rail
+    EXT_EQ(out[5], -31846);  // -1.05f (-34405) soft-limited above -32768 rail
+    EXT_EQ(out[6], 32763);   // +1.19f (38992) near positive ceiling
+    EXT_EQ(out[7], -32764);  // -1.19f (-38992) near negative ceiling
+    EXT_EQ(out[8], 32767);   // +2.00f exact positive rail
+    EXT_EQ(out[9], -32768);  // -2.00f exact negative rail
+    EXT_EQ(out[10], -16383); // -0.50f linear pass-through
+    EXT_EQ(out[11], 16383);  // +0.50f linear pass-through
+
+    // OPL2-only fast path (run_opl && !has_sfx && !opl3_active && !has_midi):
+    // key on all 9 channels at full additive volume so pre-limiter OPL2 peak
+    // exceeds 26214 and exercises soft_limit_s16 in both ring-write and tail loops.
+    {
+      MixedAudio opl_fast;
+      auto opl_w = [&](std::uint8_t reg, std::uint8_t val) {
+        opl_fast.port_out8(0x0388u, reg);
+        opl_fast.port_out8(0x0389u, val);
+      };
+      constexpr std::uint8_t kModOff[9] = {0x00, 0x01, 0x02, 0x08, 0x09,
+                                           0x0A, 0x10, 0x11, 0x12};
+      constexpr std::uint8_t kCarOff[9] = {0x03, 0x04, 0x05, 0x0B, 0x0C,
+                                           0x0D, 0x13, 0x14, 0x15};
+      for (int ch = 0; ch < 9; ++ch) {
+        opl_w(static_cast<std::uint8_t>(0x20u + kModOff[ch]), 0x21u);  // sustained MULT=1
+        opl_w(static_cast<std::uint8_t>(0x40u + kModOff[ch]), 0x00u);  // max volume
+        opl_w(static_cast<std::uint8_t>(0x60u + kModOff[ch]), 0xF0u);  // instant attack
+        opl_w(static_cast<std::uint8_t>(0x80u + kModOff[ch]), 0x00u);  // max sustain
+        opl_w(static_cast<std::uint8_t>(0x20u + kCarOff[ch]), 0x21u);
+        opl_w(static_cast<std::uint8_t>(0x40u + kCarOff[ch]), 0x00u);
+        opl_w(static_cast<std::uint8_t>(0x60u + kCarOff[ch]), 0xF0u);
+        opl_w(static_cast<std::uint8_t>(0x80u + kCarOff[ch]), 0x00u);
+        opl_w(static_cast<std::uint8_t>(0xC0u + ch), 0x01u);  // additive
+        opl_w(static_cast<std::uint8_t>(0xA0u + ch), 0x98u);
+        opl_w(static_cast<std::uint8_t>(0xB0u + ch), 0x31u);  // key on
+      }
+      opl_fast.advance_seconds(0.020);
+      EXT_TRUE(opl_fast.peak_music_sample() > 26214);
+      EXT_TRUE(opl_fast.peak_abs_sample() < opl_fast.peak_music_sample());
+      EXT_TRUE(opl_fast.peak_abs_sample() <= 32768);
+      std::vector<std::int16_t> opl_pcm(64u * 2u, 0);
+      EXT_EQ(opl_fast.pull_stereo_s16(opl_pcm.data(), 64u), 64u);
+      for (std::size_t i = 0u; i < 64u; ++i) {
+        EXT_EQ(opl_pcm[i * 2u + 0u], opl_pcm[i * 2u + 1u]);  // mono L == R
+      }
+      // Exercise ring-full / headless overflow tail in OPL2 fast path.
+      opl_fast.set_output_enabled(false);
+      opl_fast.reset_peak_samples();
+      opl_fast.advance_seconds(0.020);
+      EXT_TRUE(opl_fast.peak_music_sample() > 26214);
+      EXT_TRUE(opl_fast.peak_abs_sample() < opl_fast.peak_music_sample());
+    }
+  }
+
+  // 4. Sample-accurate PIT-to-audio phase synchronization: 100 Hz PIT IRQ 0
+  //    running inside 60 Hz host frames must space audio ticks by 441 +/- 2
+  //    samples (10.0 ms) instead of oscillating +/-6.67 ms (+/-294 samples).
+  {
+    ExtTempDir td("pal_pit_audio_sync");
+    const auto gdir = td.path / "game";
+    const auto sdir = td.path / "save";
+    std::filesystem::create_directories(gdir);
+    std::filesystem::create_directories(sdir);
+
+    std::vector<std::uint8_t> com(0x61u, 0x90u);
+    const std::uint8_t main_code[] = {
+        0xFAu,                                // cli
+        0xBAu, 0x2Cu, 0x02u,                  // mov dx, 0x022C
+        0xB0u, 0xD1u,                         // mov al, 0xD1 (SB speaker on)
+        0xEEu,                                // out dx, al
+        0x31u, 0xC0u,                         // xor ax, ax
+        0x8Eu, 0xC0u,                         // mov es, ax
+        0x26u, 0xC7u, 0x06u, 0x20u, 0x00u, 0x40u, 0x01u,  // es:[0020] = 0140h
+        0x26u, 0x8Cu, 0x0Eu, 0x22u, 0x00u,    // es:[0022] = cs
+        0xB0u, 0x36u, 0xE6u, 0x43u,           // PIT ch0 mode 3
+        0xB0u, 0x9Cu, 0xE6u, 0x40u,           // div lo = 0x9C (11932 = 100 Hz)
+        0xB0u, 0x2Eu, 0xE6u, 0x40u,           // div hi = 0x2E
+        0xFBu,                                // sti
+        0xEBu, 0xFEu,                         // jmp $
+    };
+    const std::uint8_t isr_code[] = {
+        0x50u, 0x52u,                         // push ax; push dx
+        0xBAu, 0x2Cu, 0x02u,                  // mov dx, 0x022C
+        0xB0u, 0x10u, 0xEEu,                  // Direct DAC command 0x10
+        0x2Eu, 0x80u, 0x36u, 0x60u, 0x01u, 0xC0u,  // xor byte cs:[0160h], 0xC0
+        0x2Eu, 0xA0u, 0x60u, 0x01u,           // mov al, cs:[0160h]
+        0xEEu,                                // out dx, al (0xE0 / 0x20 spike)
+        0xB0u, 0x20u, 0xE6u, 0x20u,           // PIC EOI
+        0x5Au, 0x58u, 0xCFu,                  // pop dx; pop ax; iret
+    };
+    std::memcpy(com.data() + 0x00u, main_code, sizeof(main_code));
+    std::memcpy(com.data() + 0x40u, isr_code, sizeof(isr_code));
+    com[0x60u] = 0x20u;
+    ext_write_bytes(gdir / "PITSYNC.COM", com);
+
+    MachineConfig cfg;
+    cfg.game_dir = gdir;
+    cfg.save_dir = sdir;
+    cfg.exe_name = "PITSYNC.COM";
+    cfg.deterministic = true;
+    X86Machine m(cfg);
+    EXT_TRUE(m.boot("PITSYNC.COM"));
+
+    std::vector<std::int16_t> pcm;
+    std::vector<std::int16_t> tmp(MixedAudio::kMaxBufferedFrames * 2u);
+    for (int f = 0; f < 12; ++f) {
+      m.run_frame(1.0 / 60.0, 0.005);
+      const std::uint32_t avail = m.audio().buffered_frames();
+      EXT_TRUE(avail <= MixedAudio::kMaxBufferedFrames);
+      if (avail > 0u) {
+        m.audio().pull_stereo_s16(tmp.data(), avail);
+        for (std::uint32_t i = 0u; i < avail; ++i) {
+          pcm.push_back(tmp[static_cast<std::size_t>(i) * 2u]);
+        }
+      }
+    }
+
+    // Locate each Direct DAC spike onset (0 -> |s| >= 10000), verify count,
+    // exact alternating +/-14400 polarity, and 441 +/- 2 sample spacing.
+    std::vector<std::size_t> ticks;
+    for (std::size_t i = 1u; i < pcm.size(); ++i) {
+      if (std::abs(pcm[i]) >= 10000 && std::abs(pcm[i - 1u]) < 1000) {
+        ticks.push_back(i);
+      }
+    }
+    EXT_TRUE(ticks.size() >= 18u);
+    for (std::size_t i = 0u; i < ticks.size(); ++i) {
+      const std::int16_t expected_spike =
+          ((i & 1u) == 0u) ? static_cast<std::int16_t>(14400)
+                           : static_cast<std::int16_t>(-14400);
+      EXT_EQ(pcm[ticks[i]], expected_spike);
+      if (i > 0u) {
+        const int gap = static_cast<int>(ticks[i] - ticks[i - 1u]);
+        EXT_TRUE(std::abs(gap - 441) <= 2);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void run_extended_coverage_tests(int& passed, int& failures) {
@@ -7034,5 +7989,6 @@ void run_extended_coverage_tests(int& passed, int& failures) {
   test_idle_yielding_and_smooth_fade();
   test_general_midi_and_mpu401();
   test_branching_endings();
+  test_audio_xms_dma_and_timing();
   pal::SdlHostTestPeer::run_all();
 }

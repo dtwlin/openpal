@@ -13,26 +13,34 @@
 
 namespace pal {
 
+class EmsManager;
+class XmsManager;
+
 // Mixed 44.1 kHz stereo audio synthesizer combining:
 //   1. DBOPL YM3812 OPL2 FM music (`0x388`/`0x389`, `0x220..0x223`, `0x228..0x229`)
 //      with 80 us / 320 us hardware timers & ISA bus cycle timing
 //   2. Optional Roland MPU-401 (`0x330`/`0x331`) General MIDI synthesis
 //      (TinySoundFont `.sf2` + Schroeder reverb, or Windows WinMM fallback)
 //   3. Sound Blaster 2.0/Pro DSP (`0x224..0x227`, `0x22A..0x22F`) + 8237 DMA
-//      Channel 1 (`0x00..0x0F`, `0x83`) with live `IN 0x03` count readback and
-//      IRQ 7 (`INT 0Fh`) completion callbacks (required by PAL!.EXE Auto-IRQ)
+//      Channel 1 (`0x00..0x0F`, `0x83`) with full 24-bit conventional/EMS/XMS
+//      reads, live `IN 0x03` count readback, and IRQ 7 (`INT 0Fh`) completion
+//      callbacks (required by PAL!.EXE Auto-IRQ)
 //   4. PC Speaker (`0x42`, `0x61`) with soft anti-pop envelope
-//   5. Lock-free 4096-frame SPSC stereo ring buffer for SDL2 audio playback.
+//   5. Lock-free 8192-frame SPSC stereo ring buffer for SDL2 audio playback.
 class MixedAudio {
  public:
   static constexpr int kSampleRate = 44100;
-  static constexpr std::uint32_t kRingFrames = 4096;  // ~92.8 ms
+  static constexpr std::uint32_t kRingFrames = 8192;         // ~185.8 ms
   static constexpr std::uint32_t kRingMask = kRingFrames - 1;
-  static constexpr std::uint32_t kMaxBufferedFrames = 3200;  // ~72.5 ms clamp
+  static constexpr std::uint32_t kMaxBufferedFrames = 4096;  // ~92.9 ms clamp
 
   MixedAudio();
 
   void attach_guest_ram(const std::uint8_t* guest_ram, std::size_t ram_size);
+  // Non-owning pointers to EMS/XMS managers for 24-bit ISA DMA reads. Must
+  // outlive MixedAudio and are accessed exclusively on the emulation thread.
+  void attach_memory_managers(const EmsManager* ems,
+                              const XmsManager* xms) noexcept;
   void set_sb_irq_callback(std::function<void()> cb) {
     sb_irq_cb_ = std::move(cb);
   }
@@ -78,6 +86,14 @@ class MixedAudio {
   // Consumer-side only: discards unread ring frames and resets underrun decay
   // state. Must only be called when no SDL audio callback thread is running.
   void drain_consumer() noexcept;
+  // Startup-only (must be called before producer and consumer audio threads
+  // start): pushes silent stereo frames into the ring buffer to prevent
+  // initial audio backend priming underruns.
+  void prefill_silence(std::uint32_t frames) noexcept;
+  // Thread-safe: schedules silent stereo frames for the producer thread to
+  // emit on its next render pass (used on live audio-device hotplug when
+  // the emulation thread is already running).
+  void request_prefill_silence(std::uint32_t frames) noexcept;
 
   bool handles_port(std::uint16_t port) const noexcept {
     return port == 0x0388u || port == 0x0389u ||
@@ -143,18 +159,22 @@ class MixedAudio {
 
  private:
   void step_adlib_timers(double dt_us);
+  void write_ring_silence(std::uint32_t& w, std::uint32_t count) noexcept;
   void render_frames(std::uint32_t frames);
   void handle_dsp_write(std::uint8_t val);
   void push_dsp_read(std::uint8_t val) noexcept;
   void trigger_sb_irq();
+  std::uint8_t read_dma_byte(std::uint32_t phys) const noexcept;
   std::uint8_t consume_one_sb_dma_byte();
   void update_sb_step() noexcept;
   void update_spk_inc() noexcept;
   void start_sb_dma(std::uint32_t len, bool autoinit, bool silence);
 
-  // Guest RAM pointer for 8237 DMA Channel 1 reads
+  // Guest RAM & EMS/XMS pointers for 24-bit 8237 DMA Channel 1 reads
   const std::uint8_t* guest_ram_ = nullptr;
   std::size_t ram_size_ = 0u;
+  const EmsManager* ems_ = nullptr;
+  const XmsManager* xms_ = nullptr;
   std::function<void()> sb_irq_cb_;
 
   // OPL2 FM synthesizer
@@ -233,6 +253,7 @@ class MixedAudio {
   std::atomic<int> music_vol_pct_{100};
   std::atomic<int> sfx_vol_pct_{100};
   std::atomic<bool> output_enabled_{true};
+  std::atomic<std::uint32_t> pending_prefill_frames_{0};
 
   // Lock-free SPSC stereo ring buffer
   alignas(64) std::array<std::int16_t, kRingFrames * 2> ring_{};

@@ -131,6 +131,7 @@ X86Machine::X86Machine(const MachineConfig& cfg)
   xms_.attach(emu_, guest_ram_.data(), guest_ram_.size());
   dos_.attach(emu_, guest_ram_.data(), guest_ram_.size());
   audio_.attach_guest_ram(guest_ram_.data(), guest_ram_.size());
+  audio_.attach_memory_managers(&ems_, &xms_);
   audio_.set_sb_irq_callback([this]() { irq7_pending_ = true; });
   dos_.set_file_io_callback([this](std::string_view name, bool is_write,
                                    std::uint32_t file_off,
@@ -298,6 +299,7 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   intro_skip_countdown_ = skip_intro_ ? 450 : 0;
   intro_skip_accum_sec_ = 0.0;
   xms_.reset();
+  ems_.reset_above_tsr();
   configure_overrides_for_target(target);
   audio_.reset_for_boot();
   glyph_layer_.reset();
@@ -465,8 +467,8 @@ bool X86Machine::try_dispatch_pending_irq(double pit_period) {
         (pic_imr_ & 0x01u) == 0u) {
       pit_accum_sec_ -= pit_period;
       pit_tsc_anchor_ = emu_->x86.R_TSC;
-      if (audio_accum_sec_ > 0.0) {
-        const double step = std::min(audio_accum_sec_, pit_period);
+      if (audio_accum_sec_ > pit_accum_sec_) {
+        const double step = audio_accum_sec_ - pit_accum_sec_;
         audio_.advance_seconds(step);
         audio_accum_sec_ -= step;
       }
@@ -485,11 +487,13 @@ bool X86Machine::try_dispatch_pending_irq(double pit_period) {
       return true;
     }
     if (pit_accum_sec_ > pit_period * 8.0) {
-      // Guest held CLI for an extended stretch: keep OPL2+SB audio flowing.
+      // Guest held CLI for an extended stretch: bound PIT backlog (end-of-frame
+      // audio advance keeps audio flowing at standard PIT rates, while high
+      // PIT rates with `pit_period < dt_sec / 7` also step audio here).
       pit_accum_sec_ -= pit_period;
       pit_tsc_anchor_ = emu_->x86.R_TSC;
-      if (audio_accum_sec_ > 0.0) {
-        const double step = std::min(audio_accum_sec_, pit_period);
+      if (audio_accum_sec_ > pit_accum_sec_) {
+        const double step = audio_accum_sec_ - pit_accum_sec_;
         audio_.advance_seconds(step);
         audio_accum_sec_ -= step;
       }

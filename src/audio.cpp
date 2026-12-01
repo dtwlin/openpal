@@ -5,8 +5,41 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "dos/ems.h"
+#include "dos/xms.h"
+
 namespace pal {
 namespace {
+
+// Linear pass-through up to ~80% full scale (-1.9 dBFS); C1-continuous
+// parabolic soft-knee between 26214 and ~39320; exact S16 rail clamp beyond.
+inline std::int16_t soft_limit_s16(std::int32_t x) noexcept {
+  constexpr std::int32_t kKnee = 26214;
+  if (x >= -kKnee && x <= kKnee) {
+    return static_cast<std::int16_t>(x);
+  }
+  if (x > 0) {
+    constexpr std::int32_t kMax = 32767;
+    constexpr std::int32_t kHead = kMax - kKnee;
+    constexpr std::int32_t kCeil = kMax + kHead;
+    if (x >= kCeil) {
+      return static_cast<std::int16_t>(kMax);
+    }
+    const std::int64_t d = static_cast<std::int64_t>(kCeil - x);
+    return static_cast<std::int16_t>(
+        kMax - static_cast<std::int32_t>((d * d) / (4 * kHead)));
+  }
+  constexpr std::int32_t kMinAbs = 32768;
+  constexpr std::int32_t kHead = kMinAbs - kKnee;
+  constexpr std::int32_t kCeil = kMinAbs + kHead;
+  const std::int64_t ax = -static_cast<std::int64_t>(x);
+  if (ax >= kCeil) {
+    return static_cast<std::int16_t>(-32768);
+  }
+  const std::int64_t d = static_cast<std::int64_t>(kCeil) - ax;
+  return static_cast<std::int16_t>(
+      -(kMinAbs - static_cast<std::int32_t>((d * d) / (4 * kHead))));
+}
 
 inline std::uint8_t read_dma_flipflop_byte(std::uint16_t reg,
                                            bool& flipflop) noexcept {
@@ -62,6 +95,12 @@ void MixedAudio::attach_guest_ram(const std::uint8_t* guest_ram,
                                   std::size_t ram_size) {
   guest_ram_ = guest_ram;
   ram_size_ = ram_size;
+}
+
+void MixedAudio::attach_memory_managers(const EmsManager* ems,
+                                        const XmsManager* xms) noexcept {
+  ems_ = ems;
+  xms_ = xms;
 }
 
 void MixedAudio::attach_midi_synth(std::shared_ptr<MidiEventSink> synth) {
@@ -177,10 +216,47 @@ void MixedAudio::set_output_enabled(bool enabled) noexcept {
 }
 
 void MixedAudio::drain_consumer() noexcept {
+  pending_prefill_frames_.store(0u, std::memory_order_release);
   const std::uint32_t w = write_pos_.load(std::memory_order_acquire);
   read_pos_.store(w, std::memory_order_release);
   last_sample_l_ = 0;
   last_sample_r_ = 0;
+}
+
+void MixedAudio::write_ring_silence(std::uint32_t& w,
+                                    std::uint32_t count) noexcept {
+  std::uint32_t i = 0u;
+  while (i < count) {
+    const std::uint32_t start = w & kRingMask;
+    const std::uint32_t batch = std::min(count - i, kRingFrames - start);
+    std::fill_n(ring_.data() + static_cast<std::size_t>(start) * 2u,
+                static_cast<std::size_t>(batch) * 2u,
+                static_cast<std::int16_t>(0));
+    w += batch;
+    i += batch;
+  }
+}
+
+void MixedAudio::prefill_silence(std::uint32_t frames) noexcept {
+  if (frames == 0u || !output_enabled_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::uint32_t w = write_pos_.load(std::memory_order_relaxed);
+  const std::uint32_t r = read_pos_.load(std::memory_order_acquire);
+  const std::uint32_t buffered = w - r;
+  const std::uint32_t writable =
+      (buffered < kMaxBufferedFrames)
+          ? std::min(frames, kMaxBufferedFrames - buffered)
+          : 0u;
+  if (writable == 0u) {
+    return;
+  }
+  write_ring_silence(w, writable);
+  write_pos_.store(w, std::memory_order_release);
+}
+
+void MixedAudio::request_prefill_silence(std::uint32_t frames) noexcept {
+  pending_prefill_frames_.store(frames, std::memory_order_release);
 }
 
 void MixedAudio::on_pit_control(std::uint8_t ctrl) {
@@ -254,6 +330,39 @@ void MixedAudio::start_sb_dma(std::uint32_t len, bool autoinit, bool silence) {
   sb_dma_paused_ = false;
   sb_dma_silence_ = silence;
   sb_phase_accum_ = 0.0;
+  if (silence) {
+    sb_cur_sample_ = 0x80u;
+    sb_prev_sample_ = 0x80u;
+  }
+}
+
+std::uint8_t MixedAudio::read_dma_byte(std::uint32_t phys) const noexcept {
+  constexpr std::uint32_t kEmsFrameBase =
+      static_cast<std::uint32_t>(EmsManager::kPageFrameSeg) << 4;
+  constexpr std::uint32_t kEmsPageBytes =
+      static_cast<std::uint32_t>(EmsManager::kEmsPageBytes);
+  constexpr std::uint32_t kEmsFrameEnd =
+      kEmsFrameBase +
+      static_cast<std::uint32_t>(EmsManager::kPhysSlots) * kEmsPageBytes;
+  if (ems_ != nullptr && phys >= kEmsFrameBase && phys < kEmsFrameEnd) {
+    const std::uint32_t rel = phys - kEmsFrameBase;
+    const unsigned slot = static_cast<unsigned>(rel / kEmsPageBytes);
+    const std::uint32_t off = rel % kEmsPageBytes;
+    if (const std::uint8_t* ptr = ems_->phys_slot_ptr(slot)) {
+      return ptr[off];
+    }
+  }
+  if (xms_ != nullptr && phys >= XmsManager::kPhysBase) {
+    std::uint8_t b = 0x80u;
+    if (xms_->read_physical_byte(phys, b)) {
+      return b;
+    }
+    return 0x80u;
+  }
+  if (guest_ram_ != nullptr && phys < ram_size_) {
+    return guest_ram_[phys];
+  }
+  return 0x80u;
 }
 
 std::uint8_t MixedAudio::consume_one_sb_dma_byte() {
@@ -262,13 +371,11 @@ std::uint8_t MixedAudio::consume_one_sb_dma_byte() {
   }
 
   std::uint8_t sample = 0x80u;
-  if (!sb_dma_silence_ && !dma_masked_ && guest_ram_ != nullptr) {
+  if (!sb_dma_silence_ && !dma_masked_) {
     const std::uint32_t phys =
-        ((static_cast<std::uint32_t>(dma_page_) & 0x0Fu) << 16) |
+        (static_cast<std::uint32_t>(dma_page_) << 16) |
         static_cast<std::uint32_t>(dma_cur_addr_);
-    if (phys < ram_size_) {
-      sample = guest_ram_[phys];
-    }
+    sample = read_dma_byte(phys);
     dma_cur_addr_ = static_cast<std::uint16_t>(dma_cur_addr_ + 1u);
     if (dma_cur_count_ == 0u) {
       dma_status_ |= 0x02u;  // Channel 1 TC reached
@@ -382,6 +489,7 @@ void MixedAudio::handle_dsp_write(std::uint8_t val) {
     case 0x10u:  // Direct DAC (1 param)
     case 0x40u:  // Time constant (1 param)
     case 0xE0u:  // DSP ID (1 param)
+    case 0xE2u:  // DMA identification (1 param; param-only stub, no DMA writeback)
     case 0xE4u:  // Write test register (1 param)
       dsp_params_needed_ = 1;
       break;
@@ -411,12 +519,21 @@ void MixedAudio::handle_dsp_write(std::uint8_t val) {
       sb_dma_paused_ = true;
       break;
 
-    case 0xD1u:  // Turn Speaker On
+    case 0xD1u: {  // Turn Speaker On
+      const bool was_off = !sb_speaker_on_;
       sb_speaker_on_ = true;
+      if (was_off && (!sb_dma_active_ || sb_dma_paused_)) {
+        // Discard any muted probe sample latched while speaker was off.
+        sb_cur_sample_ = 0x80u;
+        sb_prev_sample_ = 0x80u;
+      }
       break;
+    }
 
     case 0xD3u:  // Turn Speaker Off
       sb_speaker_on_ = false;
+      sb_cur_sample_ = 0x80u;
+      sb_prev_sample_ = 0x80u;
       break;
 
     case 0xD4u:  // Continue 8-bit DMA
@@ -728,7 +845,9 @@ void MixedAudio::render_frames(std::uint32_t frames) {
 
   const int mvol = music_vol_pct_.load(std::memory_order_relaxed);
   const int svol = sfx_vol_pct_.load(std::memory_order_relaxed);
-  const int mscale = 2 * mvol;
+  // 1.20x DBOPL gain keeps full-ensemble OPL2 battle tracks cleanly below S16
+  // clipping while matching General MIDI loudness.
+  const int mscale = 6 * mvol;
   const float midi_scale = (32767.0f * static_cast<float>(mvol)) / 100.0f;
   const bool has_midi =
       (midi_synth_ != nullptr && midi_synth_->renders_to_mixer());
@@ -760,6 +879,19 @@ void MixedAudio::render_frames(std::uint32_t frames) {
     std::uint32_t w = write_pos_.load(std::memory_order_relaxed);
     const std::uint32_t r =
         emit_ring ? read_pos_.load(std::memory_order_acquire) : 0u;
+    if (emit_ring &&
+        pending_prefill_frames_.load(std::memory_order_relaxed) != 0u) {
+      const std::uint32_t pending =
+          pending_prefill_frames_.exchange(0u, std::memory_order_acquire);
+      const std::uint32_t cur_buffered = w - r;
+      const std::uint32_t prefill_n =
+          (cur_buffered < kMaxBufferedFrames)
+              ? std::min(pending, kMaxBufferedFrames - cur_buffered)
+              : 0u;
+      if (prefill_n > 0u) {
+        write_ring_silence(w, prefill_n);
+      }
+    }
     const std::uint32_t buffered = emit_ring ? (w - r) : kMaxBufferedFrames;
     const std::uint32_t writable =
         (buffered < kMaxBufferedFrames)
@@ -773,17 +905,7 @@ void MixedAudio::render_frames(std::uint32_t frames) {
     if (!run_opl && !has_midi && !has_sfx) {
       // Pure silent fast path (before any OPL2 write or when an external
       // non-mixer MIDI backend is active with no SFX/speaker output).
-      std::uint32_t i = 0u;
-      while (i < writable) {
-        const std::uint32_t start = w & kRingMask;
-        const std::uint32_t batch =
-            std::min(writable - i, kRingFrames - start);
-        std::fill_n(ring_.data() + start * 2u,
-                    static_cast<std::size_t>(batch) * 2u,
-                    static_cast<std::int16_t>(0));
-        w += batch;
-        i += batch;
-      }
+      write_ring_silence(w, writable);
     } else if (run_opl && !has_sfx && !opl3_active && !has_midi) {
       // Fast mono OPL2-only path (common gameplay case): no SFX/speaker work.
       std::uint32_t i = 0u;
@@ -793,11 +915,10 @@ void MixedAudio::render_frames(std::uint32_t frames) {
             std::min(writable - i, kRingFrames - start);
         std::int16_t* dst = ring_.data() + start * 2u;
         for (std::uint32_t k = 0u; k < batch; ++k) {
-          const std::int32_t m = (opl_buf[i + k] * mscale) / 100;
+          const std::int32_t m = (opl_buf[i + k] * mscale) / 500;
           const std::int32_t abs_m = std::abs(m);
           if (abs_m > local_music_peak) local_music_peak = abs_m;
-          const auto c =
-              static_cast<std::int16_t>(std::clamp(m, -32768, 32767));
+          const std::int16_t c = soft_limit_s16(m);
           const std::int32_t abs_c = std::abs(static_cast<std::int32_t>(c));
           if (abs_c > local_peak) local_peak = abs_c;
           dst[k * 2u + 0u] = c;
@@ -807,10 +928,11 @@ void MixedAudio::render_frames(std::uint32_t frames) {
         i += batch;
       }
       for (; i < n; ++i) {
-        const std::int32_t m = (opl_buf[i] * mscale) / 100;
+        const std::int32_t m = (opl_buf[i] * mscale) / 500;
         const std::int32_t abs_m = std::abs(m);
         if (abs_m > local_music_peak) local_music_peak = abs_m;
-        const std::int32_t abs_c = std::abs(std::clamp(m, -32768, 32767));
+        const std::int32_t abs_c =
+            std::abs(static_cast<std::int32_t>(soft_limit_s16(m)));
         if (abs_c > local_peak) local_peak = abs_c;
       }
     } else {
@@ -819,10 +941,10 @@ void MixedAudio::render_frames(std::uint32_t frames) {
         std::int32_t mr = 0;
         if (run_opl) {
           if (opl3_active) {
-            ml = (opl_buf[i * 2u + 0u] * mscale) / 100;
-            mr = (opl_buf[i * 2u + 1u] * mscale) / 100;
+            ml = (opl_buf[i * 2u + 0u] * mscale) / 500;
+            mr = (opl_buf[i * 2u + 1u] * mscale) / 500;
           } else {
-            ml = (opl_buf[i] * mscale) / 100;
+            ml = (opl_buf[i] * mscale) / 500;
             mr = ml;
           }
         }
@@ -842,22 +964,23 @@ void MixedAudio::render_frames(std::uint32_t frames) {
         // Sound Blaster 8-bit DMA PCM (linearly interpolated to 44.1 kHz)
         std::int32_t sfx = 0;
         if (sb_dma_active_ && !sb_dma_paused_) {
+          const bool was_silence = sb_dma_silence_;
           sb_phase_accum_ += sb_step;
           while (sb_phase_accum_ >= 1.0 && sb_dma_active_ && !sb_dma_paused_) {
             sb_phase_accum_ -= 1.0;
             sb_prev_sample_ = sb_cur_sample_;
             sb_cur_sample_ = consume_one_sb_dma_byte();
           }
-          if (sb_speaker_on_ && !sb_dma_silence_) {
+          if (sb_speaker_on_ && !was_silence && !sb_dma_silence_) {
             const double frac = std::clamp(sb_phase_accum_, 0.0, 1.0);
             const double interp =
                 static_cast<double>(sb_prev_sample_) * (1.0 - frac) +
                 static_cast<double>(sb_cur_sample_) * frac;
-            sfx = static_cast<std::int32_t>((interp - 128.0) * 180.0);
+            sfx = static_cast<std::int32_t>((interp - 128.0) * 150.0);
           }
         } else if (sb_speaker_on_ && sb_cur_sample_ != 0x80u) {
           // Direct DAC mode (`0x10`) or gentle decay back to DC center (0x80).
-          sfx = (static_cast<std::int32_t>(sb_cur_sample_) - 128) * 180;
+          sfx = (static_cast<std::int32_t>(sb_cur_sample_) - 128) * 150;
           if (sb_cur_sample_ > 0x80u) {
             --sb_cur_sample_;
           } else {
@@ -883,10 +1006,8 @@ void MixedAudio::render_frames(std::uint32_t frames) {
         sfx = (sfx * svol) / 100;
         local_sfx_peak = std::max(local_sfx_peak, std::abs(sfx));
 
-        const auto cl =
-            static_cast<std::int16_t>(std::clamp(ml + sfx, -32768, 32767));
-        const auto cr =
-            static_cast<std::int16_t>(std::clamp(mr + sfx, -32768, 32767));
+        const std::int16_t cl = soft_limit_s16(ml + sfx);
+        const std::int16_t cr = soft_limit_s16(mr + sfx);
         const std::int32_t stereo_abs =
             std::max(std::abs(static_cast<std::int32_t>(cl)),
                      std::abs(static_cast<std::int32_t>(cr)));

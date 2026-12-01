@@ -102,6 +102,7 @@ void SdlHost::handle_audio_device_added() {
     open_audio_device(false, /*start_paused=*/true);
     if (audio_dev_ != 0) {
       machine_.audio().drain_consumer();
+      machine_.audio().request_prefill_silence(2048u);
       machine_.audio().set_output_enabled(true);
       SDL_PauseAudioDevice(audio_dev_, 0);
     }
