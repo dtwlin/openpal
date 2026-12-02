@@ -7,6 +7,7 @@
 #include <string>
 #include <type_traits>
 
+#include "gpu/gl_renderer.h"
 #include "util/string_util.h"
 
 namespace pal {
@@ -184,26 +185,135 @@ void SdlHost::drain_host_events() {
   }
 }
 
+void SdlHost::toggle_travel_overlay() {
+  if (travel_overlay_.visible()) {
+    close_travel_overlay(/*unpause=*/true);
+    return;
+  }
+  if (!emu_thread_.running()) {
+    view_status_ = session_.status();
+  }
+  pressed_xt_scancodes_.fill(0u);
+  gamepad_axis_dirs_.fill(false);
+  gamepad_dpad_dirs_.fill(false);
+  gamepad_dirs_.fill(false);
+  gamepad_held_scancodes_.fill(false);
+  send(HostCmd::set_turbo(false));
+  send(HostCmd::simple(HostCmdType::ReleaseAllKeys));
+  for (int btn = 0; btn < 3; ++btn) {
+    send(HostCmd::mouse_button(btn, false));
+  }
+  send(HostCmd::set_paused(true));
+  travel_overlay_.open(view_status_);
+  present_.request_redraw();
+  update_window_title_inline();
+}
+
+void SdlHost::close_travel_overlay(bool unpause) {
+  travel_overlay_.close();
+  if (gl_renderer_) {
+    gl_renderer_->set_overlay_visible(false);
+  }
+  if (unpause) {
+    send(HostCmd::set_paused(false));
+  }
+  present_.request_redraw();
+  update_window_title_inline();
+}
+
+void SdlHost::handle_travel_overlay_keydown(const SDL_KeyboardEvent& ev) {
+  const SDL_Keycode sym = ev.keysym.sym;
+  const Uint16 mod = ev.keysym.mod;
+  const bool ctrl = (mod & KMOD_CTRL) != 0;
+  const bool shift = (mod & KMOD_SHIFT) != 0;
+  const bool alt = (mod & KMOD_ALT) != 0;
+  const bool gui = (mod & KMOD_GUI) != 0;
+
+  TravelOverlayKey key = TravelOverlayKey::None;
+  char ch = '\0';
+  if (sym == SDLK_ESCAPE && !ev.repeat) {
+    key = TravelOverlayKey::Escape;
+  } else if ((sym == SDLK_RETURN || sym == SDLK_KP_ENTER) && !alt &&
+             !ev.repeat) {
+    key = TravelOverlayKey::Enter;
+  } else if (sym == SDLK_UP) {
+    key = TravelOverlayKey::Up;
+  } else if (sym == SDLK_DOWN) {
+    key = TravelOverlayKey::Down;
+  } else if (sym == SDLK_LEFT) {
+    key = TravelOverlayKey::Left;
+  } else if (sym == SDLK_RIGHT) {
+    key = TravelOverlayKey::Right;
+  } else if (sym == SDLK_PAGEUP) {
+    key = TravelOverlayKey::PageUp;
+  } else if (sym == SDLK_PAGEDOWN) {
+    key = TravelOverlayKey::PageDown;
+  } else if (sym == SDLK_HOME) {
+    key = TravelOverlayKey::Home;
+  } else if (sym == SDLK_END) {
+    key = TravelOverlayKey::End;
+  } else if (sym == SDLK_TAB && !alt && !ctrl && !gui && !ev.repeat) {
+    key = shift ? TravelOverlayKey::ShiftTab : TravelOverlayKey::Tab;
+  } else if (sym == SDLK_BACKSPACE) {
+    key = TravelOverlayKey::Backspace;
+  } else if (ctrl && !alt && !gui && sym == SDLK_u && !ev.repeat) {
+    key = TravelOverlayKey::ClearFilter;
+  } else if ((sym == SDLK_F2 || (ctrl && !alt && !gui && sym == SDLK_e)) &&
+             !ev.repeat) {
+    key = TravelOverlayKey::ToggleMode;
+  } else if (!ctrl && !alt && !gui) {
+    static_assert(SDLK_KP_9 - SDLK_KP_1 == 8,
+                  "SDLK_KP_1..SDLK_KP_9 must be contiguous");
+    if (sym >= SDLK_a && sym <= SDLK_z) {
+      key = TravelOverlayKey::Char;
+      ch = static_cast<char>('a' + (sym - SDLK_a));
+    } else if (sym >= SDLK_0 && sym <= SDLK_9 && !shift) {
+      key = TravelOverlayKey::Char;
+      ch = static_cast<char>('0' + (sym - SDLK_0));
+    } else if (sym == SDLK_KP_0) {
+      key = TravelOverlayKey::Char;
+      ch = '0';
+    } else if (sym >= SDLK_KP_1 && sym <= SDLK_KP_9) {
+      key = TravelOverlayKey::Char;
+      ch = static_cast<char>('1' + (sym - SDLK_KP_1));
+    } else if (sym == SDLK_MINUS) {
+      key = TravelOverlayKey::Char;
+      ch = shift ? '_' : '-';
+    } else if (sym == SDLK_UNDERSCORE) {
+      key = TravelOverlayKey::Char;
+      ch = '_';
+    } else if (sym == SDLK_COLON || (sym == SDLK_SEMICOLON && shift)) {
+      key = TravelOverlayKey::Char;
+      ch = ':';
+    } else if (sym == SDLK_COMMA && !shift) {
+      key = TravelOverlayKey::Char;
+      ch = ',';
+    } else if (sym == SDLK_SPACE) {
+      key = TravelOverlayKey::Char;
+      ch = ' ';
+    }
+  }
+  if (key == TravelOverlayKey::None) {
+    return;
+  }
+  const TravelOverlayResult res = travel_overlay_.handle_key(key, ch);
+  if (res.action == TravelOverlayAction::Close) {
+    close_travel_overlay(/*unpause=*/true);
+  } else if (res.action == TravelOverlayAction::Warp) {
+    send(HostCmd::request_warp(res.warp));
+    close_travel_overlay(/*unpause=*/true);
+  } else if (res.action == TravelOverlayAction::Redraw) {
+    present_.request_redraw();
+  }
+}
+
 void SdlHost::handle_keydown(const SDL_KeyboardEvent& ev) {
   const SDL_Keycode sym = ev.keysym.sym;
   const Uint16 mod = ev.keysym.mod;
 
-  // Engine QoL hotkeys ONLY (strictly no cheat hotkeys or overlay UI).
-  if (sym == SDLK_TAB) {
-    if (!ev.repeat) {
-      send(HostCmd::set_turbo(true));
-      update_window_title_inline();
-    }
-    return;
-  }
-  if (sym == SDLK_F4 && !ev.repeat) {
-    send(HostCmd::simple(HostCmdType::CycleSpeed));
-    update_window_title_inline();
-    return;
-  }
-  if (sym == SDLK_F5 && !ev.repeat) {
-    send(HostCmd::simple(HostCmdType::CycleScale));
-    update_window_title_inline();
+  // Opt-in Fast-Travel overlay hotkey (`F8`, active only with --cheat-travel).
+  if (opts_.cheats.travel_enabled() && sym == SDLK_F8 && !ev.repeat) {
+    toggle_travel_overlay();
     return;
   }
   if (sym == SDLK_F7 && !ev.repeat) {
@@ -225,6 +335,29 @@ void SdlHost::handle_keydown(const SDL_KeyboardEvent& ev) {
     present_.request_redraw();
     return;
   }
+  if (travel_overlay_.visible()) {
+    handle_travel_overlay_keydown(ev);
+    return;
+  }
+
+  // Engine QoL hotkeys.
+  if (sym == SDLK_TAB) {
+    if (!ev.repeat) {
+      send(HostCmd::set_turbo(true));
+      update_window_title_inline();
+    }
+    return;
+  }
+  if (sym == SDLK_F4 && !ev.repeat) {
+    send(HostCmd::simple(HostCmdType::CycleSpeed));
+    update_window_title_inline();
+    return;
+  }
+  if (sym == SDLK_F5 && !ev.repeat) {
+    send(HostCmd::simple(HostCmdType::CycleScale));
+    update_window_title_inline();
+    return;
+  }
 
   if (ev.repeat) {
     return;  // PAL's INT 09h tracks continuous hold from make/break state
@@ -244,6 +377,16 @@ void SdlHost::handle_keydown(const SDL_KeyboardEvent& ev) {
 
 void SdlHost::handle_keyup(const SDL_KeyboardEvent& ev) {
   const SDL_Keycode sym = ev.keysym.sym;
+  if (travel_overlay_.visible()) {
+    const SDL_Scancode sdl_sc = (ev.keysym.scancode != SDL_SCANCODE_UNKNOWN)
+                                    ? ev.keysym.scancode
+                                    : SDL_GetScancodeFromKey(sym);
+    const auto idx = static_cast<std::size_t>(sdl_sc);
+    if (sdl_sc > SDL_SCANCODE_UNKNOWN && idx < pressed_xt_scancodes_.size()) {
+      pressed_xt_scancodes_[idx] = 0u;
+    }
+    return;
+  }
   if (sym == SDLK_TAB) {
     send(HostCmd::set_turbo(false));
     update_window_title_inline();
@@ -279,6 +422,9 @@ void SdlHost::set_gamepad_dir(int dir_idx, bool down) {
 }
 
 void SdlHost::handle_gamepad_axis(std::uint8_t axis, std::int16_t value) {
+  if (travel_overlay_.visible()) {
+    return;
+  }
   constexpr int kDeadzone = 12000;
   if (axis == SDL_CONTROLLER_AXIS_LEFTX) {
     gamepad_axis_dirs_[2] = (value < -kDeadzone);
@@ -294,6 +440,43 @@ void SdlHost::handle_gamepad_axis(std::uint8_t axis, std::int16_t value) {
 }
 
 void SdlHost::handle_gamepad_button(std::uint8_t button, bool pressed) {
+  if (travel_overlay_.visible()) {
+    if (!pressed) {
+      return;
+    }
+    TravelOverlayKey key = TravelOverlayKey::None;
+    switch (button) {
+      case SDL_CONTROLLER_BUTTON_DPAD_UP: key = TravelOverlayKey::Up; break;
+      case SDL_CONTROLLER_BUTTON_DPAD_DOWN: key = TravelOverlayKey::Down; break;
+      case SDL_CONTROLLER_BUTTON_DPAD_LEFT: key = TravelOverlayKey::Left; break;
+      case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+        key = TravelOverlayKey::Right;
+        break;
+      case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+        key = TravelOverlayKey::ShiftTab;
+        break;
+      case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+        key = TravelOverlayKey::Tab;
+        break;
+      case SDL_CONTROLLER_BUTTON_A:
+      case SDL_CONTROLLER_BUTTON_START: key = TravelOverlayKey::Enter; break;
+      case SDL_CONTROLLER_BUTTON_B: key = TravelOverlayKey::Escape; break;
+      case SDL_CONTROLLER_BUTTON_Y: key = TravelOverlayKey::ToggleMode; break;
+      default: break;
+    }
+    if (key != TravelOverlayKey::None) {
+      const TravelOverlayResult res = travel_overlay_.handle_key(key);
+      if (res.action == TravelOverlayAction::Close) {
+        close_travel_overlay(/*unpause=*/true);
+      } else if (res.action == TravelOverlayAction::Warp) {
+        send(HostCmd::request_warp(res.warp));
+        close_travel_overlay(/*unpause=*/true);
+      } else if (res.action == TravelOverlayAction::Redraw) {
+        present_.request_redraw();
+      }
+    }
+    return;
+  }
   auto send_button_key = [&](std::uint8_t sc) {
     if (sc < gamepad_held_scancodes_.size()) {
       gamepad_held_scancodes_[sc] = pressed;
@@ -447,6 +630,9 @@ void SdlHost::process_sdl_events(bool& running) {
         break;
 
       case SDL_MOUSEMOTION: {
+        if (travel_overlay_.visible()) {
+          break;
+        }
         int sx = 0, sy = 0;
         window_to_screen_coords(ev.motion.x, ev.motion.y, sx, sy);
         send(HostCmd::mouse_pos(sx, sy));
@@ -455,6 +641,9 @@ void SdlHost::process_sdl_events(bool& running) {
 
       case SDL_MOUSEBUTTONDOWN:
       case SDL_MOUSEBUTTONUP: {
+        if (travel_overlay_.visible()) {
+          break;
+        }
         const bool pressed = (ev.type == SDL_MOUSEBUTTONDOWN);
         int sx = 0, sy = 0;
         window_to_screen_coords(ev.button.x, ev.button.y, sx, sy);

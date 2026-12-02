@@ -42,6 +42,20 @@ inline std::string ascii_lower(std::string_view sv) {
   return out;
 }
 
+inline std::string_view trim_ascii(std::string_view sv) noexcept {
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' ||
+          sv.front() == '\n')) {
+    sv.remove_prefix(1u);
+  }
+  while (!sv.empty() &&
+         (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' ||
+          sv.back() == '\n')) {
+    sv.remove_suffix(1u);
+  }
+  return sv;
+}
+
 inline bool is_ascii_digit(char ch) {
   return ch >= '0' && ch <= '9';
 }

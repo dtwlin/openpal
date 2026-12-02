@@ -1,6 +1,7 @@
 #include "machine.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <iostream>
 
@@ -89,9 +90,7 @@ constexpr std::uint8_t kPalBattleExpTail[20] = {
 };
 constexpr std::uint16_t kPalBattleExpPrologueCx = 0x0038u;
 
-// PAL!.EXE QuickBASIC DGROUP offsets used by `handle_pal_battle_exp_trap()`
-// when `base_exp * xp_mult > 32767` needs overflow pre-addition into 32-bit
-// `AllExperience[stat][hero].dwExp` before `PAL_AwardBattleExp` runs.
+// PAL!.EXE QuickBASIC DGROUP offsets used by `handle_pal_battle_exp_trap()`.
 constexpr std::uint16_t kDgroupPartyDescOff = 0x049Cu;
 constexpr std::uint16_t kDgroupExpDescOff = 0x0862u;
 constexpr std::uint16_t kDgroupRolesDescOff = 0x0976u;
@@ -99,6 +98,58 @@ constexpr std::uint16_t kDgroupMaxPartyIdxOff = 0x0E2Cu;
 constexpr std::uint16_t kQbDescSegOff = 0x02u;
 constexpr std::uint16_t kQbDescAdjOff = 0x0Au;
 constexpr std::uint16_t kQbDescDim0StrideOff = 0x12u;
+
+// Per-EXE QuickBASIC DGROUP layout & unique 22-byte overworld main-loop tail
+// signature (zero relocated bytes):
+//   mov ax, [wFrameToggle]; xor ax, 1; mov [wFrameToggle], ax;
+//   cmpw [wReloadFlags], 0; jne +3; jmp frame_loop; jmp PAL_LoadResources
+// The 5-byte `cmpw [wReloadFlags], 0` at +9 is patched to `int 0xFB; nop*3`.
+struct PalDgroupLayout {
+  std::array<std::uint8_t, 22> overworld_sig;
+  std::uint16_t party_desc_off;
+  std::uint16_t trail_desc_off;
+  std::uint16_t palette_desc_off;
+  std::uint16_t screen_faded_out_off;
+  std::uint16_t viewport_x_off;
+  std::uint16_t viewport_y_off;
+  std::uint16_t num_scene_off;
+  std::uint16_t next_scene_off;
+  std::uint16_t palette_offset_off;
+  std::uint16_t party_x_off;
+  std::uint16_t party_y_off;
+  std::uint16_t party_screen_x_off;
+  std::uint16_t party_screen_y_off;
+  std::uint16_t num_music_off;
+  std::uint16_t party_world_x_off;
+  std::uint16_t party_world_y_off;
+  std::uint16_t layer_off;
+  std::uint16_t in_battle_off;
+  std::uint16_t reload_flags_off;
+};
+
+constexpr std::array<PalDgroupLayout, 2> kPalDgroupLayouts = {{
+    // Layout 0: PAL!.EXE / PAL.EXE
+    {
+        {0xA1u, 0xAEu, 0x0Du, 0x35u, 0x01u, 0x00u, 0xA3u, 0xAEu,
+         0x0Du, 0x83u, 0x3Eu, 0x4Eu, 0x0Eu, 0x00u, 0x75u, 0x03u,
+         0xE9u, 0x58u, 0xFFu, 0xE9u, 0x50u, 0xFFu},
+        0x049Cu, 0x04F8u, 0x0CB2u,
+        0x0DB0u, 0x0DC0u, 0x0DC2u, 0x0DC6u, 0x0DC8u, 0x0DCAu,
+        0x0DD2u, 0x0DD4u, 0x0DD6u, 0x0DD8u, 0x0DDAu, 0x0DE4u,
+        0x0DE6u, 0x0DE8u, 0x0E4Cu, 0x0E4Eu,
+    },
+    // Layout 1: PALS!.EXE / PALS.EXE (QB descriptors +0x50, DGROUP vars +0x4C)
+    {
+        {0xA1u, 0xFAu, 0x0Du, 0x35u, 0x01u, 0x00u, 0xA3u, 0xFAu,
+         0x0Du, 0x83u, 0x3Eu, 0x9Au, 0x0Eu, 0x00u, 0x75u, 0x03u,
+         0xE9u, 0x58u, 0xFFu, 0xE9u, 0x50u, 0xFFu},
+        0x04ECu, 0x0548u, 0x0D02u,
+        0x0DFCu, 0x0E0Cu, 0x0E0Eu, 0x0E12u, 0x0E14u, 0x0E16u,
+        0x0E1Eu, 0x0E20u, 0x0E22u, 0x0E24u, 0x0E26u, 0x0E30u,
+        0x0E32u, 0x0E34u, 0x0E98u, 0x0E9Au,
+    },
+}};
+constexpr std::size_t kPalOverworldPatchOff = 9u;
 
 // `--skip-intro` synthetic Space tap countdowns (XT Set 1 scancode 0x39).
 constexpr std::uint8_t kXtScancodeSpace = 0x39u;
@@ -481,6 +532,38 @@ void X86Machine::scan_and_install_pal_hooks() {
         break;
       }
       scan = hit + 1;
+    }
+  }
+
+  // 6. Hook PAL!.EXE / PALS!.EXE overworld frame-end `cmpw [wReloadFlags], 0`
+  //    check when fast-travel is enabled (`--cheat-travel` / `--cheat-warp` /
+  //    headless `warp:`), giving a guaranteed safe point outside title/battle/
+  //    menus. Guarded by one-shot `pal_overworld_scanned_` so non-matching EXEs
+  //    never rescan conventional RAM on subsequent frames.
+  if (!pal_overworld_hooked_ && !pal_overworld_scanned_ && pal_ticks_found_ &&
+      travel_hook_needed()) {
+    pal_overworld_scanned_ = true;
+    const std::uint8_t* const img_begin = guest_ram_.data() + start_lin;
+    const std::uint8_t* const img_end = guest_ram_.data() + kConvMemEndLin;
+    for (std::size_t idx = 0u; idx < kPalDgroupLayouts.size(); ++idx) {
+      const auto& sig = kPalDgroupLayouts[idx].overworld_sig;
+      if (const auto* hit = util::find_bytes(img_begin, img_end, sig);
+          hit != img_end) {
+        const auto patch_lin = static_cast<std::uint32_t>(
+            (hit - guest_ram_.data()) + kPalOverworldPatchOff);
+        guest_ram_[patch_lin + 0u] = 0xCDu;
+        guest_ram_[patch_lin + 1u] = kTrapPalOverworldFrame;
+        guest_ram_[patch_lin + 2u] = 0x90u;
+        guest_ram_[patch_lin + 3u] = 0x90u;
+        guest_ram_[patch_lin + 4u] = 0x90u;
+        pal_overworld_layout_idx_ = static_cast<std::uint8_t>(idx);
+        pal_overworld_hooked_ = true;
+        if (hook_trace_enabled()) {
+          std::cerr << "[pal-hook] hooked overworld safe-point at 0x" << std::hex
+                    << patch_lin << std::dec << " (layout=" << idx << ")\n";
+        }
+        break;
+      }
     }
   }
 }
@@ -959,6 +1042,242 @@ void X86Machine::handle_pal_midi_pitch_bend_trap() {
   }
   emu_->x86.R_SP = static_cast<std::uint16_t>(sp + 2u);
   emu_->x86.R_EIP = ret_ip;
+}
+
+std::shared_ptr<const FastTravelCatalog> X86Machine::build_travel_catalog() {
+  std::vector<std::uint8_t> sss_bytes;
+  if (vfs_.read_all_bytes("SSS.MKF", sss_bytes)) {
+    travel_catalog_ = FastTravelCatalog::build_from_sss(sss_bytes);
+  } else {
+    travel_catalog_ = std::make_shared<FastTravelCatalog>();
+  }
+
+  has_default_day_palette_ = false;
+  default_day_palette_bytes_ = 0u;
+  std::vector<std::uint8_t> pat_bytes;
+  if (vfs_.read_all_bytes("PAT.MKF", pat_bytes) && pat_bytes.size() >= 8u) {
+    const std::uint32_t p0 = util::read_le32(pat_bytes.data() + 0u);
+    const std::uint32_t p1 = util::read_le32(pat_bytes.data() + 4u);
+    if (p0 >= 8u && p0 < p1 && p1 <= pat_bytes.size()) {
+      const std::uint32_t chunk_len = p1 - p0;
+      if (chunk_len >= 1536u) {
+        std::copy_n(pat_bytes.data() + p0, 1536u, default_day_palette_.data());
+        default_day_palette_bytes_ = 1536u;
+        has_default_day_palette_ = true;
+      } else if (chunk_len >= 768u) {
+        std::copy_n(pat_bytes.data() + p0, 768u, default_day_palette_.data());
+        default_day_palette_bytes_ = 768u;
+        has_default_day_palette_ = true;
+      }
+    }
+  }
+  return travel_catalog_;
+}
+
+bool X86Machine::request_warp(const WarpRequest& req) {
+  if (!req.valid()) {
+    return false;
+  }
+  travel_hook_requested_ = true;
+  if (!travel_catalog_) {
+    build_travel_catalog();
+  }
+  if (!travel_catalog_->is_valid_scene(req.scene_id)) {
+    return false;
+  }
+  pending_warp_ = req;
+  return true;
+}
+
+void X86Machine::handle_pal_overworld_frame_trap() {
+  if (emu_ == nullptr) {
+    return;
+  }
+  const PalDgroupLayout& layout =
+      kPalDgroupLayouts[(pal_overworld_layout_idx_ < kPalDgroupLayouts.size())
+                            ? pal_overworld_layout_idx_
+                            : 0u];
+  const std::uint32_t ds_base =
+      util::real_mode_linear(emu_->x86.R_DS, 0u);
+  if (ds_base + layout.reload_flags_off + 2u > guest_ram_.size()) {
+    return;
+  }
+
+  auto read_ds16 = [&](std::uint16_t off) noexcept -> std::uint16_t {
+    return util::read_le16(guest_ram_.data() + ds_base + off);
+  };
+  auto write_ds16 = [&](std::uint16_t off, std::uint16_t val) noexcept {
+    util::write_le16(guest_ram_.data() + ds_base + off, val);
+  };
+
+  // Update live overworld telemetry every frame.
+  const std::uint16_t cur_scene = read_ds16(layout.num_scene_off);
+  const std::uint16_t cur_px = read_ds16(layout.party_world_x_off);
+  const std::uint16_t cur_py = read_ds16(layout.party_world_y_off);
+  std::uint8_t cur_h = 0u;
+  FastTravelCatalog::world_pixels_to_tile(cur_px, cur_py, current_tile_x_,
+                                          current_tile_y_, cur_h);
+  current_scene_ = cur_scene;
+
+  const bool in_battle = (read_ds16(layout.in_battle_off) != 0u);
+  if (!in_battle) {
+    overworld_age_sec_ = 0.0;
+  }
+
+  // Consume any queued warp strictly outside battle (`fInBattle == 0`) and
+  // when no reload (`wReloadFlags`) is already in flight so Load Game, reset,
+  // or search-trigger reloads complete cleanly first.
+  if (pending_warp_.has_value() && !in_battle &&
+      read_ds16(layout.reload_flags_off) == 0u) {
+    const WarpRequest req = *pending_warp_;
+    pending_warp_.reset();
+    if (!travel_catalog_) {
+      build_travel_catalog();
+    }
+    if (travel_catalog_ && travel_catalog_->is_valid_scene(req.scene_id)) {
+      const ResolvedSceneSpawn sp = travel_catalog_->resolve_scene(req.scene_id);
+      const std::uint8_t tx = req.has_explicit_pos ? req.tile_x : sp.tile_x;
+      const std::uint8_t ty = req.has_explicit_pos ? req.tile_y : sp.tile_y;
+      const std::uint8_t th = req.has_explicit_pos ? req.half_h : sp.half_h;
+
+      std::uint16_t px = 0u;
+      std::uint16_t py = 0u;
+      FastTravelCatalog::tile_to_safe_world_pixels(tx, ty, th, px, py);
+      const auto vx = static_cast<std::uint16_t>(px - 160u);
+      const auto vy = static_cast<std::uint16_t>(py - 112u);
+
+      write_ds16(layout.next_scene_off, req.scene_id);
+      write_ds16(
+          layout.layer_off,
+          static_cast<std::uint16_t>(static_cast<std::uint16_t>(req.layer) * 8u));
+      write_ds16(layout.viewport_x_off, vx);
+      write_ds16(layout.viewport_y_off, vy);
+      write_ds16(layout.party_x_off, px);
+      write_ds16(layout.party_y_off, py);
+      write_ds16(layout.party_screen_x_off, 160u);
+      write_ds16(layout.party_screen_y_off, 112u);
+      write_ds16(layout.party_world_x_off, px);
+      write_ds16(layout.party_world_y_off, py);
+
+      // Update rgParty[0..4] (stride 10: +2=screenX, +4=screenY) and
+      // rgTrail[0..4] (stride 6: +0=worldX, +2=worldY, +4=dir).
+      const std::uint16_t party_seg =
+          read_ds16(static_cast<std::uint16_t>(layout.party_desc_off + kQbDescSegOff));
+      const std::uint16_t party_adj =
+          read_ds16(static_cast<std::uint16_t>(layout.party_desc_off + kQbDescAdjOff));
+      if (party_seg != 0u) {
+        const std::uint32_t party_lin =
+            util::real_mode_linear(party_seg, party_adj);
+        if (party_lin + 5u * 10u <= kConvMemEndLin) {
+          for (std::uint32_t i = 0u; i < 5u; ++i) {
+            util::write_le16(guest_ram_.data() + party_lin + i * 10u + 2u,
+                             160u);
+            util::write_le16(guest_ram_.data() + party_lin + i * 10u + 4u,
+                             112u);
+          }
+        }
+      }
+
+      const std::uint16_t trail_seg =
+          read_ds16(static_cast<std::uint16_t>(layout.trail_desc_off + kQbDescSegOff));
+      const std::uint16_t trail_adj =
+          read_ds16(static_cast<std::uint16_t>(layout.trail_desc_off + kQbDescAdjOff));
+      if (trail_seg != 0u) {
+        const std::uint32_t trail_lin =
+            util::real_mode_linear(trail_seg, trail_adj);
+        if (trail_lin + 5u * 6u <= kConvMemEndLin) {
+          for (std::uint32_t i = 0u; i < 5u; ++i) {
+            util::write_le16(guest_ram_.data() + trail_lin + i * 6u + 0u, px);
+            util::write_le16(guest_ram_.data() + trail_lin + i * 6u + 2u, py);
+            util::write_le16(guest_ram_.data() + trail_lin + i * 6u + 4u, 0u);
+          }
+        }
+      }
+
+      const bool same_scene = (req.scene_id == cur_scene);
+      std::uint16_t reload_flags = 0u;
+      if (req.run_enter_script) {
+        // Omit Bit 2 (0x04) on same-scene relocations so PAL_LoadResources
+        // does not overwrite unsaved scene event objects from XMS.
+        reload_flags = same_scene ? 0x0009u : 0x000Du;
+      } else {
+        reload_flags = same_scene ? 0x0001u : 0x0005u;
+      }
+
+      if (!same_scene) {
+        // Restore daylight PAT[0] (full 1536B day+night into guest RAM when
+        // available, 768B daylight into VGA DAC) and clear palette offset /
+        // screen fade on ALL cross-scene warps; scenes whose EnterScript calls
+        // 0x008B SetPalette will override it cleanly inside PAL_LoadResources.
+        const std::uint16_t prev_pal_off = read_ds16(layout.palette_offset_off);
+        write_ds16(layout.palette_offset_off, 0u);
+        if (read_ds16(layout.screen_faded_out_off) != 0u) {
+          write_ds16(layout.screen_faded_out_off, 0u);
+        }
+
+        const std::uint16_t pal_seg = read_ds16(
+            static_cast<std::uint16_t>(layout.palette_desc_off + kQbDescSegOff));
+        const std::uint16_t pal_adj = read_ds16(
+            static_cast<std::uint16_t>(layout.palette_desc_off + kQbDescAdjOff));
+        const std::uint32_t pal_lin =
+            (pal_seg != 0u) ? util::real_mode_linear(pal_seg, pal_adj) : 0u;
+
+        if (has_default_day_palette_ && default_day_palette_bytes_ >= 768u) {
+          if (pal_lin != 0u) {
+            if (pal_lin + default_day_palette_bytes_ <= kConvMemEndLin) {
+              std::copy_n(default_day_palette_.data(),
+                          default_day_palette_bytes_,
+                          guest_ram_.data() + pal_lin);
+            } else if (pal_lin + 768u <= kConvMemEndLin) {
+              std::copy_n(default_day_palette_.data(), 768u,
+                          guest_ram_.data() + pal_lin);
+            }
+          }
+          video_.port_out8(0x03C8u, 0u);
+          for (std::size_t i = 0u; i < 768u; ++i) {
+            video_.port_out8(0x03C9u, default_day_palette_[i]);
+          }
+        } else if (prev_pal_off != 0u && pal_lin != 0u &&
+                   pal_lin + 768u <= kConvMemEndLin) {
+          video_.port_out8(0x03C8u, 0u);
+          for (std::uint32_t i = 0u; i < 768u; ++i) {
+            video_.port_out8(0x03C9u, guest_ram_[pal_lin + i]);
+          }
+        }
+
+        if (!req.run_enter_script && sp.music_id != 0u &&
+            sp.music_id != read_ds16(layout.num_music_off)) {
+          write_ds16(layout.num_music_off, sp.music_id);
+          reload_flags |= 0x0002u;
+        }
+      }
+
+      write_ds16(layout.reload_flags_off, reload_flags);
+      current_scene_ = req.scene_id;
+      FastTravelCatalog::world_pixels_to_tile(px, py, current_tile_x_,
+                                              current_tile_y_, cur_h);
+      ++warp_completed_gen_;
+    }
+  }
+
+  // Emulate the replaced 5-byte `cmpw $0x0000, DS:[wReloadFlags]`.
+  const std::uint16_t flags_val = read_ds16(layout.reload_flags_off);
+  unsigned eflg = emu_->x86.R_EFLG;
+  eflg &= ~static_cast<unsigned>(FB_CF | FB_OF | FB_AF | FB_ZF | FB_SF | FB_PF);
+  if (flags_val == 0u) {
+    eflg |= FB_ZF;
+  }
+  if ((flags_val & 0x8000u) != 0u) {
+    eflg |= FB_SF;
+  }
+  std::uint8_t lo = static_cast<std::uint8_t>(flags_val & 0xFFu);
+  lo ^= static_cast<std::uint8_t>(lo >> 4);
+  lo ^= static_cast<std::uint8_t>(lo >> 2);
+  lo ^= static_cast<std::uint8_t>(lo >> 1);
+  if ((lo & 1u) == 0u) {
+    eflg |= FB_PF;
+  }
+  emu_->x86.R_EFLG = eflg;
 }
 
 }  // namespace pal

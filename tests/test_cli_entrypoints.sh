@@ -72,6 +72,9 @@ expect_exit 0 "canonical (default) | branching | golden | linger | yueru | anu" 
 expect_exit 0 "PAL_SOUNDFONT" "pal-linux --help PAL_SOUNDFONT" "${RUNTIME_BIN}" --help
 expect_exit 0 "PAL_GAME_DIR" "pal-linux --help PAL_GAME_DIR" "${RUNTIME_BIN}" --help
 expect_exit 0 "--cheat-preset" "pal-linux -h" "${RUNTIME_BIN}" -h
+expect_exit 0 "--cheat-travel" "pal-linux --help cheat-travel" "${RUNTIME_BIN}" --help
+expect_exit 0 "--cheat-warp" "pal-linux --help cheat-warp" "${RUNTIME_BIN}" --help
+expect_exit 0 "--cheat-warp-enter" "pal-linux --help cheat-warp-enter" "${RUNTIME_BIN}" --help
 expect_exit 2 "Unknown option" "pal-linux unknown flag" "${RUNTIME_BIN}" --not-a-real-flag
 expect_exit 2 "Missing argument for --scale" "pal-linux missing value" "${RUNTIME_BIN}" --scale
 expect_exit 2 "Missing argument for --scale" "pal-linux empty =value" "${RUNTIME_BIN}" --scale=
@@ -105,8 +108,23 @@ expect_exit 2 "Invalid --sfx-vol" "pal-linux invalid sfx vol" "${RUNTIME_BIN}" -
 expect_exit 2 "Invalid --cheat-cash" "pal-linux invalid cheat cash" "${RUNTIME_BIN}" --cheat-cash=-1
 expect_exit 2 "Invalid --cheat-xp-mult" "pal-linux invalid xp mult" "${RUNTIME_BIN}" --cheat-xp-mult=0
 expect_exit 2 "Invalid --cheat-gold-mult" "pal-linux invalid gold mult" "${RUNTIME_BIN}" --cheat-gold-mult=101
+expect_exit 2 "Missing argument for --cheat-warp" "pal-linux missing cheat-warp" "${RUNTIME_BIN}" --cheat-warp
+expect_exit 2 "Missing argument for --cheat-warp" "pal-linux empty =cheat-warp" "${RUNTIME_BIN}" --cheat-warp=
+expect_exit 2 "Missing argument for --cheat-warp" "pal-linux empty separate cheat-warp" "${RUNTIME_BIN}" --cheat-warp ""
+expect_exit 2 "Invalid --cheat-warp" "pal-linux invalid cheat-warp scene" "${RUNTIME_BIN}" --cheat-warp=999
+expect_exit 2 "Invalid --cheat-warp" "pal-linux invalid cheat-warp slug" "${RUNTIME_BIN}" --cheat-warp=no-such-place
+expect_exit 2 "Invalid --cheat-warp" "pal-linux invalid cheat-warp coords" "${RUNTIME_BIN}" --cheat-warp=suzhou:99,99
+expect_exit 2 "Invalid --cheat-warp" "pal-linux invalid cheat-warp trailing comma" "${RUNTIME_BIN}" --cheat-warp=suzhou:10,20,
+expect_exit 2 "--cheat-warp-enter requires --cheat-warp" "pal-linux standalone cheat-warp-enter" "${RUNTIME_BIN}" --cheat-warp-enter
+expect_exit 2 "--cheat-warp-enter requires --cheat-warp" "pal-linux cheat-warp-enter without cheat-warp" "${RUNTIME_BIN}" --cheat-travel --cheat-warp-enter
 expect_exit 2 "--deterministic requires --headless-script" "pal-linux deterministic guard" \
   "${RUNTIME_BIN}" --deterministic
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --cheat-travel CLI accepted" \
+  "${RUNTIME_BIN}" --cheat-travel --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --cheat-warp CLI accepted" \
+  "${RUNTIME_BIN}" --cheat-warp suzhou --cheat-warp-enter --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
+expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --cheat-warp=id:coords CLI accepted" \
+  "${RUNTIME_BIN}" --cheat-warp=173:20,30,1 --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux BYOG empty dir rejection" \
   "${RUNTIME_BIN}" --game-dir "${WORK_DIR}/empty_game" --headless-script "quit"
 expect_exit 1 "Bring-Your-Own-Game required" "pal-linux --music=midi CLI accepted" \

@@ -297,8 +297,14 @@ bool SdlHost::recreate_renderer_after_reset() {
     if (gl_renderer_) {
       gl_renderer_->reset_tracking();
     }
+    travel_overlay_.mark_dirty();
     return gl_renderer_ != nullptr;
   }
+  if (overlay_texture_ != nullptr) {
+    SDL_DestroyTexture(overlay_texture_);
+    overlay_texture_ = nullptr;
+  }
+  travel_overlay_.mark_dirty();
   if (texture_ != nullptr) {
     SDL_DestroyTexture(texture_);
     texture_ = nullptr;
@@ -473,11 +479,17 @@ void SdlHost::handle_render_reset(bool device_reset) {
     if (gl_renderer_) {
       gl_renderer_->reset_tracking();
     }
+    travel_overlay_.mark_dirty();
     gpu_palette_smoother_.reset();
     gpu_last_slot_gen_ = 0u;
     present_.texture_replaced();
     return;
   }
+  if (overlay_texture_ != nullptr) {
+    SDL_DestroyTexture(overlay_texture_);
+    overlay_texture_ = nullptr;
+  }
+  travel_overlay_.mark_dirty();
   int target_w = tex_w_;
   int target_h = tex_h_;
   UpscaleMode target_mode = tex_mode_;
@@ -535,13 +547,69 @@ std::uint64_t SdlHost::upload_rects(const std::uint32_t* argb,
   return covered;
 }
 
+void SdlHost::sync_travel_overlay_texture() {
+  if (render_backend_ == RenderBackendKind::OpenGL33) {
+    if (!gl_renderer_) {
+      return;
+    }
+    if (!travel_overlay_.visible()) {
+      gl_renderer_->set_overlay_visible(false);
+      return;
+    }
+    const bool was_dirty = travel_overlay_.dirty();
+    const auto& px = travel_overlay_.pixels();
+    if (was_dirty || !gl_renderer_->overlay_visible()) {
+      if (gl_renderer_->upload_overlay(px.data(), FastTravelOverlay::kWidth,
+                                       FastTravelOverlay::kHeight)) {
+        gl_renderer_->set_overlay_visible(true);
+      } else {
+        travel_overlay_.mark_dirty();
+      }
+    }
+    return;
+  }
+  if (!travel_overlay_.visible() || renderer_ == nullptr) {
+    return;
+  }
+  bool recreated = false;
+  if (overlay_texture_ == nullptr) {
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    overlay_texture_ = SDL_CreateTexture(
+        renderer_, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+        FastTravelOverlay::kWidth, FastTravelOverlay::kHeight);
+    if (overlay_texture_ == nullptr) {
+      return;
+    }
+    SDL_SetTextureBlendMode(overlay_texture_, SDL_BLENDMODE_BLEND);
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+    SDL_SetTextureScaleMode(overlay_texture_, SDL_ScaleModeLinear);
+#endif
+    recreated = true;
+  }
+  if (recreated || travel_overlay_.dirty()) {
+    const auto& px = travel_overlay_.pixels();
+    if (SDL_UpdateTexture(overlay_texture_, nullptr, px.data(),
+                          FastTravelOverlay::kWidth *
+                              static_cast<int>(sizeof(std::uint32_t))) != 0) {
+      travel_overlay_.mark_dirty();
+    }
+  }
+}
+
 void SdlHost::present_texture() {
+  if (renderer_ == nullptr) {
+    return;
+  }
+  sync_travel_overlay_texture();
   const ViewportRect rvp = compute_renderer_viewport();
   SDL_Rect dst{rvp.x, rvp.y, rvp.w, rvp.h};
   SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
   SDL_RenderClear(renderer_);
   if (texture_) {
     SDL_RenderCopy(renderer_, texture_, nullptr, &dst);
+  }
+  if (travel_overlay_.visible() && overlay_texture_ != nullptr) {
+    SDL_RenderCopy(renderer_, overlay_texture_, nullptr, &dst);
   }
   SDL_RenderPresent(renderer_);
 }
@@ -550,6 +618,7 @@ void SdlHost::present_gpu_texture() {
   if (!gl_renderer_ || !window_) {
     return;
   }
+  sync_travel_overlay_texture();
   int dw = VgaMode13Video::kWidth;
   int dh = VgaMode13Video::kHeight;
   if (!get_drawable_size(dw, dh)) {

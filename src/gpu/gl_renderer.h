@@ -50,6 +50,14 @@ class GlRenderer {
   bool recompose_with_palette(
       const std::array<std::uint32_t, 256>& palette_argb);
 
+  // Uploads an optional RGBA/ARGB8888 host UI overlay (e.g., Fast-Travel
+  // destination picker) composited during Pass 2 (`present`).
+  bool upload_overlay(const std::uint32_t* argb, int w, int h);
+  void set_overlay_visible(bool visible) noexcept {
+    overlay_visible_ = visible;
+  }
+  bool overlay_visible() const noexcept { return overlay_visible_; }
+
   void present(int drawable_w, int drawable_h, int vp_x, int vp_y, int vp_w,
                int vp_h);
 
@@ -87,12 +95,18 @@ class GlRenderer {
 
   GLint loc_pres_flip_y_ = -1;
   GLint loc_pres_frame_ = -1;
+  GLint loc_pres_overlay_ = -1;
+  GLint loc_pres_overlay_active_ = -1;
 
   GLuint tex_vram_ = 0;
   GLuint tex_palette_ = 0;  // 256x1 GL_RGBA8UI
   GLuint tex_glyph_ = 0;
   GLuint tex_text_4x_ = 0;
   GLuint tex_dummy_rgba8ui_ = 0;
+  GLuint tex_overlay_ = 0;
+  int overlay_w_ = 0;
+  int overlay_h_ = 0;
+  bool overlay_visible_ = false;
 
   GLuint tex_composed_ = 0;
   GLuint fbo_composed_ = 0;

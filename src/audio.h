@@ -49,6 +49,11 @@ class MixedAudio {
   // start): attaches or replaces the MIDI synthesizer backend.
   void attach_midi_synth(std::shared_ptr<MidiEventSink> synth);
   void reset_midi();
+  // Emulation-thread-only (must not be called concurrently with MIDI rendering
+  // or port I/O): silences sounding MIDI voices and clears CC 64 sustain (e.g.,
+  // on host pause) without resetting channel programs, other controllers, or
+  // MPU-401 state.
+  void silence_midi();
   // Resets guest-facing OPL2, Sound Blaster DSP/DMA, PC speaker, and MIDI
   // hardware state for a clean guest boot while preserving host attachments.
   void reset_for_boot();

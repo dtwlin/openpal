@@ -95,6 +95,7 @@ bool CheatConfig::apply_preset(std::string_view name) {
     all_spells = true;
     no_encounters = true;
     noclip = true;
+    travel = true;
     xp_mult = std::max(xp_mult, 5);
     gold_mult = std::max(gold_mult, 5);
     return true;

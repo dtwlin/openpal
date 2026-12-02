@@ -1639,8 +1639,29 @@ void test_cheats() {
   EXPECT_TRUE(c_rich.apply_preset("rich"));
   EXPECT_TRUE(c_rich.inf_cash && c_rich.all_items && c_rich.inf_items);
   EXPECT_TRUE(c_all.apply_preset("all"));
-  EXPECT_TRUE(c_all.noclip && c_all.xp_mult >= 5 && c_all.gold_mult >= 5);
+  EXPECT_TRUE(c_all.noclip && c_all.travel && c_all.travel_enabled() &&
+              c_all.xp_mult >= 5 && c_all.gold_mult >= 5);
+  EXPECT_TRUE(!c_story.travel && !c_story.travel_enabled());
+  EXPECT_TRUE(!c_god.travel && !c_god.travel_enabled());
+  EXPECT_TRUE(!c_rich.travel && !c_rich.travel_enabled());
   EXPECT_TRUE(!c_bad.apply_preset("unknown"));
+
+  // Travel-only and initial_warp-only CheatConfigs must not require data anchors.
+  {
+    CheatConfig c_travel_only;
+    c_travel_only.travel = true;
+    EXPECT_TRUE(c_travel_only.travel_enabled());
+    EXPECT_TRUE(c_travel_only.any_enabled());
+    EXPECT_TRUE(!c_travel_only.needs_data_anchors());
+
+    CheatConfig c_warp_only;
+    WarpRequest wr{};
+    wr.scene_id = 23u;
+    c_warp_only.initial_warp = wr;
+    EXPECT_TRUE(c_warp_only.travel_enabled());
+    EXPECT_TRUE(c_warp_only.any_enabled());
+    EXPECT_TRUE(!c_warp_only.needs_data_anchors());
+  }
 
   // Build synthetic guest RAM with contiguous SAVEDGAME + PAL obstacle routine
   std::vector<std::uint8_t> ram(0xA0000u, 0u);
@@ -2462,6 +2483,9 @@ void test_cli_session_and_host() {
         "--cheat-all-spells",
         "--cheat-no-encounters",
         "--cheat-noclip",
+        "--cheat-travel",
+        "--cheat-warp", "suzhou:12,34,1",
+        "--cheat-warp-enter",
         "--cheat-xp-mult", "4",
         "--cheat-gold-mult=8",
     };
@@ -2477,8 +2501,67 @@ void test_cli_session_and_host() {
     EXPECT_EQ(p.opts.renderer, RendererPreference::Cpu);
     EXPECT_EQ(p.opts.threads, 2u);
     EXPECT_EQ(p.opts.cheats.start_cash.value_or(0), 50000u);
+    EXPECT_TRUE(p.opts.cheats.travel && p.opts.cheats.travel_enabled());
+    EXPECT_TRUE(p.opts.cheats.initial_warp.has_value());
+    EXPECT_EQ(p.opts.cheats.initial_warp->scene_id, 23u);
+    EXPECT_TRUE(p.opts.cheats.initial_warp->has_explicit_pos);
+    EXPECT_EQ(p.opts.cheats.initial_warp->tile_x, 12u);
+    EXPECT_EQ(p.opts.cheats.initial_warp->tile_y, 34u);
+    EXPECT_EQ(p.opts.cheats.initial_warp->half_h, 1u);
+    EXPECT_TRUE(p.opts.cheats.warp_run_enter_script);
+    EXPECT_TRUE(p.opts.cheats.initial_warp->run_enter_script);
     EXPECT_EQ(p.opts.cheats.xp_mult, 4);
     EXPECT_EQ(p.opts.cheats.gold_mult, 8);
+  }
+
+  // --cheat-warp alone implies --cheat-travel; --cheat-warp-enter propagates
+  // to initial_warp regardless of flag order and errors cleanly without --cheat-warp.
+  {
+    std::ostringstream out, err;
+    ParsedRuntimeCli p;
+    EXPECT_EQ(parse_runtime_cli({"pal-linux", "--cheat-warp", "suzhou"},
+                                "pal-linux", p, out, err),
+              0);
+    EXPECT_TRUE(p.opts.cheats.travel);
+    EXPECT_TRUE(p.opts.cheats.travel_enabled());
+    EXPECT_TRUE(p.opts.cheats.initial_warp.has_value());
+    EXPECT_EQ(p.opts.cheats.initial_warp->scene_id, 23u);
+    EXPECT_TRUE(!p.opts.cheats.initial_warp->has_explicit_pos);
+    EXPECT_TRUE(!p.opts.cheats.initial_warp->run_enter_script);
+    EXPECT_TRUE(!p.opts.cheats.warp_run_enter_script);
+
+    ParsedRuntimeCli p2;
+    EXPECT_EQ(parse_runtime_cli(
+                  {"pal-linux", "--cheat-warp-enter", "--cheat-warp=181:10,20,1"},
+                  "pal-linux", p2, out, err),
+              0);
+    EXPECT_TRUE(p2.opts.cheats.travel);
+    EXPECT_TRUE(p2.opts.cheats.travel_enabled());
+    EXPECT_TRUE(p2.opts.cheats.warp_run_enter_script);
+    EXPECT_TRUE(p2.opts.cheats.initial_warp.has_value());
+    EXPECT_EQ(p2.opts.cheats.initial_warp->scene_id, 181u);
+    EXPECT_TRUE(p2.opts.cheats.initial_warp->has_explicit_pos);
+    EXPECT_EQ(p2.opts.cheats.initial_warp->tile_x, 10u);
+    EXPECT_EQ(p2.opts.cheats.initial_warp->tile_y, 20u);
+    EXPECT_EQ(p2.opts.cheats.initial_warp->half_h, 1u);
+    EXPECT_TRUE(p2.opts.cheats.initial_warp->run_enter_script);
+
+    std::ostringstream out3, err3;
+    ParsedRuntimeCli p3;
+    EXPECT_EQ(parse_runtime_cli({"pal-linux", "--cheat-warp-enter"}, "pal-linux",
+                                p3, out3, err3),
+              2);
+    EXPECT_TRUE(err3.str().find("--cheat-warp-enter requires --cheat-warp") !=
+                std::string::npos);
+
+    std::ostringstream out4, err4;
+    ParsedRuntimeCli p4;
+    EXPECT_EQ(parse_runtime_cli(
+                  {"pal-linux", "--cheat-travel", "--cheat-warp-enter"},
+                  "pal-linux", p4, out4, err4),
+              2);
+    EXPECT_TRUE(err4.str().find("--cheat-warp-enter requires --cheat-warp") !=
+                std::string::npos);
   }
 
   // Default scale & font scaling CLI options
@@ -2534,6 +2617,14 @@ void test_cli_session_and_host() {
            {"pal", "--cheat-cash", "-1"},
            {"pal", "--cheat-xp-mult", "0"},
            {"pal", "--cheat-gold-mult", "101"},
+           {"pal", "--cheat-warp"},
+           {"pal", "--cheat-warp="},
+           {"pal", "--cheat-warp", ""},
+           {"pal", "--cheat-warp", "999"},
+           {"pal", "--cheat-warp", "not-a-place"},
+           {"pal", "--cheat-warp", "suzhou:bad"},
+           {"pal", "--cheat-warp", "suzhou:10,20,"},
+           {"pal", "--cheat-warp-enter"},
            {"pal", "--deterministic"},
        }) {
     std::ostringstream out, err;

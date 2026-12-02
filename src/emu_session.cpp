@@ -76,6 +76,22 @@ void EmuSession::apply(const HostCmd& cmd) {
       drain_audio_ = (cmd.a != 0);
       machine_.audio().set_output_enabled(!drain_audio_);
       return;
+    case HostCmdType::SetPaused: {
+      const bool next_paused = (cmd.a != 0);
+      if (next_paused && !paused_) {
+        paused_ = true;
+        machine_.audio().silence_midi();
+      } else if (!next_paused && paused_) {
+        paused_ = false;
+        if (!drain_audio_) {
+          machine_.audio().request_prefill_silence(2048u);
+        }
+      }
+      return;
+    }
+    case HostCmdType::RequestWarp:
+      machine_.request_warp(cmd.warp);
+      return;
     case HostCmdType::Quit:
       quit_ = true;
       return;
@@ -193,6 +209,12 @@ HostStatus EmuSession::status() const {
       .exited = machine_.exited(),
       .active_w = VgaMode13Video::kWidth,
       .active_h = VgaMode13Video::kHeight,
+      .current_scene = machine_.current_scene(),
+      .current_tile_x = machine_.current_tile_x(),
+      .current_tile_y = machine_.current_tile_y(),
+      .in_overworld = machine_.in_overworld(),
+      .warp_pending = machine_.warp_pending(),
+      .warp_completed_gen = machine_.warp_completed_gen(),
   };
 }
 
@@ -232,6 +254,12 @@ void EmuSession::run_loop_impl(
       machine_.cheats().restore_noclip(machine_.guest_ram(),
                                        X86Machine::kGuestRamBytes);
       return;
+    }
+    if (paused_) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(8));
+      prev = Clock::now();
+      next_tick = prev + tick;
+      continue;
     }
 
     FrameProfileRow row{};

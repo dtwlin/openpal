@@ -30,6 +30,21 @@ void split_sv(std::string_view s, char delim,
   }
 }
 
+void split_sv_keep_empty(std::string_view s, char delim,
+                         std::vector<std::string_view>& out) {
+  out.clear();
+  std::size_t pos = 0;
+  while (true) {
+    const std::size_t next = s.find(delim, pos);
+    if (next == std::string_view::npos) {
+      out.push_back(s.substr(pos));
+      break;
+    }
+    out.push_back(s.substr(pos, next - pos));
+    pos = next + 1u;
+  }
+}
+
 std::string join_tail_with_colon(std::span<const std::string_view> parts,
                                  std::size_t start_idx) {
   std::string out(parts[start_idx]);
@@ -51,7 +66,8 @@ void SdlHost::step_headless_frames(int count, bool& running, bool& force_full) {
   }
 }
 
-bool SdlHost::execute_headless_command(std::span<const std::string_view> parts,
+bool SdlHost::execute_headless_command(std::string_view raw_cmd,
+                                       std::span<const std::string_view> parts,
                                        bool& running, bool& force_full) {
   const std::string_view op = parts[0];
   if (op == "frames") {
@@ -207,6 +223,51 @@ bool SdlHost::execute_headless_command(std::span<const std::string_view> parts,
                                  upscaler_.output_height(),
                                  upscaler_.output_argb().data());
   }
+  if (op == "warp") {
+    std::vector<std::string_view> warp_parts;
+    split_sv_keep_empty(raw_cmd, ':', warp_parts);
+    if (warp_parts.size() < 2u || warp_parts[0] != "warp") {
+      return false;
+    }
+    for (std::size_t i = 1u; i < warp_parts.size(); ++i) {
+      if (util::trim_ascii(warp_parts[i]).empty()) {
+        return false;
+      }
+    }
+    if (!opts_.cheats.travel_enabled()) {
+      std::cerr << "[pal] Headless 'warp' command requires --cheat-travel or "
+                   "--cheat-warp\n";
+      return false;
+    }
+    bool run_enter = false;
+    std::size_t end_idx = warp_parts.size();
+    if (end_idx > 2u && util::ascii_lower(warp_parts.back()) == "enter") {
+      run_enter = true;
+      --end_idx;
+    }
+    std::string spec(warp_parts[1]);
+    for (std::size_t i = 2u; i < end_idx; ++i) {
+      spec.push_back(':');
+      spec.append(warp_parts[i]);
+    }
+    WarpRequest req{};
+    if (!FastTravelCatalog::parse_warp_spec(spec, req)) {
+      return false;
+    }
+    req.run_enter_script = run_enter;
+    if (!machine_.request_warp(req)) {
+      return false;
+    }
+    const std::uint32_t before_gen = machine_.warp_completed_gen();
+    for (int i = 0; i < 120 && running && !machine_.exited(); ++i) {
+      step_headless_frames(1, running, force_full);
+      if (machine_.warp_completed_gen() != before_gen) {
+        step_headless_frames(15, running, force_full);
+        break;
+      }
+    }
+    return true;
+  }
   if (op == "reset_audio_peak") {
     if (parts.size() != 1u) {
       return false;
@@ -245,6 +306,12 @@ bool SdlHost::execute_headless_command(std::span<const std::string_view> parts,
                 << " midi_notes=" << machine_.audio().midi_note_on_count()
                 << " midi_pb=" << machine_.audio().midi_pitch_bend_count();
     }
+    if (machine_.pal_overworld_hooked()) {
+      std::cout << " scene=" << machine_.current_scene()
+                << " tile=" << static_cast<int>(machine_.current_tile_x())
+                << "," << static_cast<int>(machine_.current_tile_y())
+                << " warps=" << machine_.warp_completed_gen();
+    }
     std::cout << "\n";
     return true;
   }
@@ -272,7 +339,7 @@ int SdlHost::run_headless_script() {
     if (parts.empty()) {
       continue;
     }
-    if (!execute_headless_command(parts, running, force_full)) {
+    if (!execute_headless_command(raw_cmd, parts, running, force_full)) {
       std::cerr << "[pal] Invalid headless command: " << raw_cmd << "\n";
       return 2;
     }

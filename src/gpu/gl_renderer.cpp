@@ -187,9 +187,18 @@ bool GlRenderer::init(const GlProcs& procs, std::string* out_error) {
 
   loc_pres_flip_y_ = gl_.GetUniformLocation(prog_present_, "u_flip_y");
   loc_pres_frame_ = gl_.GetUniformLocation(prog_present_, "u_frame");
+  loc_pres_overlay_ = gl_.GetUniformLocation(prog_present_, "u_overlay");
+  loc_pres_overlay_active_ =
+      gl_.GetUniformLocation(prog_present_, "u_overlay_active");
   gl_.UseProgram(prog_present_);
   gl_.Uniform1i(loc_pres_flip_y_, 1);
   gl_.Uniform1i(loc_pres_frame_, 0);
+  if (loc_pres_overlay_ >= 0) {
+    gl_.Uniform1i(loc_pres_overlay_, 1);
+  }
+  if (loc_pres_overlay_active_ >= 0) {
+    gl_.Uniform1i(loc_pres_overlay_active_, 0);
+  }
   gl_.UseProgram(0u);
 
   reset_tracking();
@@ -217,8 +226,8 @@ void GlRenderer::reset_tracking() noexcept {
 
 void GlRenderer::shutdown() noexcept {
   if (gl_.DeleteTextures != nullptr) {
-    const GLuint texs[] = {tex_vram_,         tex_palette_, tex_glyph_,
-                           tex_text_4x_,      tex_composed_,
+    const GLuint texs[] = {tex_vram_,     tex_palette_,      tex_glyph_,
+                           tex_text_4x_,  tex_composed_,     tex_overlay_,
                            tex_dummy_rgba8ui_};
     for (GLuint t : texs) {
       if (t != 0u) {
@@ -231,7 +240,13 @@ void GlRenderer::shutdown() noexcept {
   tex_glyph_ = 0;
   tex_text_4x_ = 0;
   tex_composed_ = 0;
+  tex_overlay_ = 0;
   tex_dummy_rgba8ui_ = 0;
+  overlay_w_ = 0;
+  overlay_h_ = 0;
+  overlay_visible_ = false;
+  loc_pres_overlay_ = -1;
+  loc_pres_overlay_active_ = -1;
 
   if (fbo_composed_ != 0u && gl_.DeleteFramebuffers != nullptr) {
     gl_.DeleteFramebuffers(1, &fbo_composed_);
@@ -621,6 +636,60 @@ bool GlRenderer::recompose_with_palette(
   return true;
 }
 
+bool GlRenderer::upload_overlay(const std::uint32_t* argb, int w, int h) {
+  if (!initialized_ || argb == nullptr || w <= 0 || h <= 0 ||
+      w > max_tex_size_ || h > max_tex_size_) {
+    return false;
+  }
+  while (gl_.GetError() != kGlNoError) {
+  }
+  const bool need_alloc =
+      (tex_overlay_ == 0u || overlay_w_ != w || overlay_h_ != h);
+  if (tex_overlay_ == 0u) {
+    gl_.GenTextures(1, &tex_overlay_);
+    if (tex_overlay_ == 0u) {
+      overlay_visible_ = false;
+      return false;
+    }
+  }
+  gl_.ActiveTexture(kGlTexture0);
+  gl_.BindTexture(kGlTexture2D, tex_overlay_);
+  gl_.PixelStorei(kGlUnpackAlignment, 4);
+  gl_.PixelStorei(kGlUnpackRowLength, 0);
+  gl_.PixelStorei(kGlUnpackSkipPixels, 0);
+  gl_.PixelStorei(kGlUnpackSkipRows, 0);
+  if (need_alloc) {
+    gl_.TexParameteri(kGlTexture2D, kGlTextureMinFilter,
+                      static_cast<GLint>(kGlLinear));
+    gl_.TexParameteri(kGlTexture2D, kGlTextureMagFilter,
+                      static_cast<GLint>(kGlLinear));
+    gl_.TexParameteri(kGlTexture2D, kGlTextureWrapS,
+                      static_cast<GLint>(kGlClampToEdge));
+    gl_.TexParameteri(kGlTexture2D, kGlTextureWrapT,
+                      static_cast<GLint>(kGlClampToEdge));
+    gl_.TexImage2D(kGlTexture2D, 0, static_cast<GLint>(kGlRgba8), w, h, 0,
+                   kGlBgra, kGlUnsignedByte, argb);
+  } else {
+    gl_.TexSubImage2D(kGlTexture2D, 0, 0, 0, w, h, kGlBgra, kGlUnsignedByte,
+                      argb);
+  }
+  if (gl_.GetError() != kGlNoError) {
+    while (gl_.GetError() != kGlNoError) {
+    }
+    if (need_alloc && tex_overlay_ != 0u) {
+      gl_.DeleteTextures(1, &tex_overlay_);
+      tex_overlay_ = 0u;
+      overlay_w_ = 0;
+      overlay_h_ = 0;
+      overlay_visible_ = false;
+    }
+    return false;
+  }
+  overlay_w_ = w;
+  overlay_h_ = h;
+  return true;
+}
+
 void GlRenderer::present(int drawable_w, int drawable_h, int vp_x, int vp_y,
                          int vp_w, int vp_h) {
   if (!initialized_ || drawable_w <= 0 || drawable_h <= 0) {
@@ -632,12 +701,24 @@ void GlRenderer::present(int drawable_w, int drawable_h, int vp_x, int vp_y,
   gl_.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
   gl_.Clear(kGlColorBufferBit);
 
-  if (tex_composed_ != 0u && vp_w > 0 && vp_h > 0) {
+  const bool draw_overlay = overlay_visible_ && tex_overlay_ != 0u &&
+                            overlay_w_ > 0 && overlay_h_ > 0;
+  if ((tex_composed_ != 0u || draw_overlay) && vp_w > 0 && vp_h > 0) {
     const int gl_y = drawable_h - (vp_y + vp_h);
     gl_.Viewport(vp_x, gl_y, vp_w, vp_h);
     gl_.UseProgram(prog_present_);
     gl_.ActiveTexture(kGlTexture0);
-    gl_.BindTexture(kGlTexture2D, tex_composed_);
+    gl_.BindTexture(kGlTexture2D,
+                    tex_composed_ != 0u ? tex_composed_ : tex_overlay_);
+    // Always bind a valid GL_RGBA8 texture to unit 1 so floating-point
+    // `sampler2D u_overlay` never sees Pass 1's integer `tex_palette_`.
+    gl_.ActiveTexture(kGlTexture0 + 1u);
+    gl_.BindTexture(kGlTexture2D, draw_overlay ? tex_overlay_ : tex_composed_);
+    gl_.ActiveTexture(kGlTexture0);
+    if (loc_pres_overlay_active_ >= 0) {
+      const GLint ov_mode = draw_overlay ? (tex_composed_ != 0u ? 1 : 2) : 0;
+      gl_.Uniform1i(loc_pres_overlay_active_, ov_mode);
+    }
     gl_.BindVertexArray(vao_);
     gl_.DrawArrays(kGlTriangles, 0, 3);
     gl_.BindVertexArray(0u);

@@ -20,6 +20,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #ifdef _WIN32
@@ -39,6 +40,8 @@
 #include "dos/xms.h"
 #include "emu_session.h"
 #include "endings.h"
+#include "fast_travel.h"
+#include "fast_travel_overlay.h"
 #include "frame_mailbox.h"
 #include "frame_profiler.h"
 #include "game_manifest.h"
@@ -57,6 +60,7 @@
 #include "runtime_cli.h"
 #include "sdl_host.h"
 #include "upscaler.h"
+#include "util/byte_util.h"
 #include "util/png_io.h"
 #include "util/string_util.h"
 #include "util/thread_pool.h"
@@ -2032,13 +2036,24 @@ struct ExtMockGlState {
   int link_ok = 1;
   int fail_create_shader = 0;
   int fail_create_prog = 0;
+  int fail_gen_tex = 0;
   pal::gpu::GLenum gl_err = 0;
   pal::gpu::GLenum fail_tex_err = 0;
+  pal::gpu::GLenum fail_tex_sub_err = 0;
   pal::gpu::GLenum fbo_status = pal::gpu::kGlFramebufferComplete;
   pal::gpu::GLuint next_id = 1;
   int draw_calls = 0;
   int scissor_calls = 0;
+  int tex_image_calls = 0;
   int tex_sub_calls = 0;
+  pal::gpu::GLenum active_tex_unit = pal::gpu::kGlTexture0;
+  std::array<pal::gpu::GLuint, 8> bound_tex{};
+  std::unordered_map<pal::gpu::GLuint, pal::gpu::GLint> tex_internal_fmt;
+  pal::gpu::GLint last_overlay_active = -1;
+  pal::gpu::GLuint last_draw_tex0 = 0;
+  pal::gpu::GLuint last_draw_tex1 = 0;
+  pal::gpu::GLenum last_draw_active_unit = 0;
+  pal::gpu::GLint last_draw_overlay_active = -1;
   std::unordered_set<pal::gpu::GLuint> live_objects;
 };
 ExtMockGlState* g_emg = nullptr;
@@ -2056,6 +2071,9 @@ pal::gpu::GLenum PAL_GL_APIENTRY emg_get_error() {
   return e;
 }
 void PAL_GL_APIENTRY emg_noop_e(pal::gpu::GLenum) {}
+void PAL_GL_APIENTRY emg_active_tex(pal::gpu::GLenum unit) {
+  if (g_emg) g_emg->active_tex_unit = unit;
+}
 void PAL_GL_APIENTRY emg_vp(pal::gpu::GLint, pal::gpu::GLint, pal::gpu::GLsizei, pal::gpu::GLsizei) {}
 void PAL_GL_APIENTRY emg_scissor(pal::gpu::GLint, pal::gpu::GLint, pal::gpu::GLsizei, pal::gpu::GLsizei) {
   if (g_emg) ++g_emg->scissor_calls;
@@ -2070,25 +2088,64 @@ void PAL_GL_APIENTRY emg_gen(pal::gpu::GLsizei n, pal::gpu::GLuint* ids) {
     if (g_emg) g_emg->live_objects.insert(id);
   }
 }
+void PAL_GL_APIENTRY emg_gen_tex(pal::gpu::GLsizei n, pal::gpu::GLuint* ids) {
+  for (pal::gpu::GLsizei i = 0; i < n; ++i) {
+    if (g_emg && g_emg->fail_gen_tex != 0) {
+      ids[i] = 0u;
+      continue;
+    }
+    const pal::gpu::GLuint id = g_emg ? g_emg->next_id++ : 1u;
+    ids[i] = id;
+    if (g_emg) g_emg->live_objects.insert(id);
+  }
+}
 void PAL_GL_APIENTRY emg_del(pal::gpu::GLsizei n, const pal::gpu::GLuint* ids) {
   if (!g_emg || !ids) return;
   for (pal::gpu::GLsizei i = 0; i < n; ++i) {
-    if (ids[i] != 0u) g_emg->live_objects.erase(ids[i]);
+    if (ids[i] != 0u) {
+      g_emg->live_objects.erase(ids[i]);
+      g_emg->tex_internal_fmt.erase(ids[i]);
+    }
   }
 }
 void PAL_GL_APIENTRY emg_b2(pal::gpu::GLenum, pal::gpu::GLuint) {}
+void PAL_GL_APIENTRY emg_bind_tex(pal::gpu::GLenum target, pal::gpu::GLuint id) {
+  if (!g_emg || target != pal::gpu::kGlTexture2D) return;
+  const std::size_t idx =
+      (g_emg->active_tex_unit >= pal::gpu::kGlTexture0)
+          ? static_cast<std::size_t>(g_emg->active_tex_unit - pal::gpu::kGlTexture0)
+          : 0u;
+  if (idx < g_emg->bound_tex.size()) {
+    g_emg->bound_tex[idx] = id;
+  }
+}
 void PAL_GL_APIENTRY emg_tp(pal::gpu::GLenum, pal::gpu::GLenum, pal::gpu::GLint) {}
-void PAL_GL_APIENTRY emg_ti(pal::gpu::GLenum, pal::gpu::GLint, pal::gpu::GLint,
+void PAL_GL_APIENTRY emg_ti(pal::gpu::GLenum, pal::gpu::GLint, pal::gpu::GLint internal_fmt,
                             pal::gpu::GLsizei, pal::gpu::GLsizei, pal::gpu::GLint,
                             pal::gpu::GLenum, pal::gpu::GLenum, const void*) {
-  if (g_emg && g_emg->fail_tex_err != 0u) {
-    g_emg->gl_err = g_emg->fail_tex_err;
+  if (g_emg) {
+    ++g_emg->tex_image_calls;
+    const std::size_t idx =
+        (g_emg->active_tex_unit >= pal::gpu::kGlTexture0)
+            ? static_cast<std::size_t>(g_emg->active_tex_unit - pal::gpu::kGlTexture0)
+            : 0u;
+    if (idx < g_emg->bound_tex.size() && g_emg->bound_tex[idx] != 0u) {
+      g_emg->tex_internal_fmt[g_emg->bound_tex[idx]] = internal_fmt;
+    }
+    if (g_emg->fail_tex_err != 0u) {
+      g_emg->gl_err = g_emg->fail_tex_err;
+    }
   }
 }
 void PAL_GL_APIENTRY emg_ts(pal::gpu::GLenum, pal::gpu::GLint, pal::gpu::GLint,
                             pal::gpu::GLint, pal::gpu::GLsizei, pal::gpu::GLsizei,
                             pal::gpu::GLenum, pal::gpu::GLenum, const void*) {
-  if (g_emg) ++g_emg->tex_sub_calls;
+  if (g_emg) {
+    ++g_emg->tex_sub_calls;
+    if (g_emg->fail_tex_sub_err != 0u) {
+      g_emg->gl_err = g_emg->fail_tex_sub_err;
+    }
+  }
 }
 void PAL_GL_APIENTRY emg_fbt(pal::gpu::GLenum, pal::gpu::GLenum, pal::gpu::GLenum,
                              pal::gpu::GLuint, pal::gpu::GLint) {}
@@ -2104,7 +2161,13 @@ void PAL_GL_APIENTRY emg_del1(pal::gpu::GLuint id) {
   if (g_emg && id != 0u) g_emg->live_objects.erase(id);
 }
 void PAL_GL_APIENTRY emg_draw(pal::gpu::GLenum, pal::gpu::GLint, pal::gpu::GLsizei) {
-  if (g_emg) ++g_emg->draw_calls;
+  if (g_emg) {
+    ++g_emg->draw_calls;
+    g_emg->last_draw_tex0 = g_emg->bound_tex[0];
+    g_emg->last_draw_tex1 = g_emg->bound_tex[1];
+    g_emg->last_draw_active_unit = g_emg->active_tex_unit;
+    g_emg->last_draw_overlay_active = g_emg->last_overlay_active;
+  }
 }
 pal::gpu::GLuint PAL_GL_APIENTRY emg_cs(pal::gpu::GLenum) {
   if (g_emg && g_emg->fail_create_shader) return 0u;
@@ -2132,8 +2195,20 @@ void PAL_GL_APIENTRY emg_at(pal::gpu::GLuint, pal::gpu::GLuint) {}
 void PAL_GL_APIENTRY emg_gpiv(pal::gpu::GLuint, pal::gpu::GLenum p, pal::gpu::GLint* out) {
   *out = (p == pal::gpu::kGlLinkStatus && g_emg) ? g_emg->link_ok : 8;
 }
-pal::gpu::GLint PAL_GL_APIENTRY emg_gu(pal::gpu::GLuint, const pal::gpu::GLchar*) { return 1; }
-void PAL_GL_APIENTRY emg_u1(pal::gpu::GLint, pal::gpu::GLint) {}
+pal::gpu::GLint PAL_GL_APIENTRY emg_gu(pal::gpu::GLuint, const pal::gpu::GLchar* name) {
+  if (name != nullptr) {
+    const std::string_view sv(name);
+    if (sv == "u_overlay_active") return 13;
+    if (sv == "u_overlay") return 12;
+    if (sv == "u_frame") return 11;
+  }
+  return 1;
+}
+void PAL_GL_APIENTRY emg_u1(pal::gpu::GLint loc, pal::gpu::GLint val) {
+  if (g_emg && loc == 13) {
+    g_emg->last_overlay_active = val;
+  }
+}
 void PAL_GL_APIENTRY emg_u2(pal::gpu::GLint, pal::gpu::GLint, pal::gpu::GLint) {}
 
 void* ext_mock_gl_proc(const char* name) {
@@ -2141,15 +2216,18 @@ void* ext_mock_gl_proc(const char* name) {
   if (sv == "glGetString") return reinterpret_cast<void*>(&emg_get_string);
   if (sv == "glGetIntegerv") return reinterpret_cast<void*>(&emg_get_iv);
   if (sv == "glGetError") return reinterpret_cast<void*>(&emg_get_error);
-  if (sv == "glEnable" || sv == "glDisable" || sv == "glActiveTexture") return reinterpret_cast<void*>(&emg_noop_e);
+  if (sv == "glEnable" || sv == "glDisable") return reinterpret_cast<void*>(&emg_noop_e);
+  if (sv == "glActiveTexture") return reinterpret_cast<void*>(&emg_active_tex);
   if (sv == "glViewport") return reinterpret_cast<void*>(&emg_vp);
   if (sv == "glScissor") return reinterpret_cast<void*>(&emg_scissor);
   if (sv == "glClearColor") return reinterpret_cast<void*>(&emg_cc);
   if (sv == "glClear") return reinterpret_cast<void*>(&emg_clr);
   if (sv == "glPixelStorei") return reinterpret_cast<void*>(&emg_ps);
-  if (sv == "glGenTextures" || sv == "glGenFramebuffers" || sv == "glGenVertexArrays") return reinterpret_cast<void*>(&emg_gen);
+  if (sv == "glGenTextures") return reinterpret_cast<void*>(&emg_gen_tex);
+  if (sv == "glGenFramebuffers" || sv == "glGenVertexArrays") return reinterpret_cast<void*>(&emg_gen);
   if (sv == "glDeleteTextures" || sv == "glDeleteFramebuffers" || sv == "glDeleteVertexArrays") return reinterpret_cast<void*>(&emg_del);
-  if (sv == "glBindTexture" || sv == "glBindFramebuffer") return reinterpret_cast<void*>(&emg_b2);
+  if (sv == "glBindTexture") return reinterpret_cast<void*>(&emg_bind_tex);
+  if (sv == "glBindFramebuffer") return reinterpret_cast<void*>(&emg_b2);
   if (sv == "glTexParameteri") return reinterpret_cast<void*>(&emg_tp);
   if (sv == "glTexImage2D") return reinterpret_cast<void*>(&emg_ti);
   if (sv == "glTexSubImage2D") return reinterpret_cast<void*>(&emg_ts);
@@ -2561,6 +2639,188 @@ void test_vfs_manifest_cheats_gpu_upscaler_cli() {
                            &bad_view),
            1);
   }
+}
+
+std::vector<std::uint8_t> ext_make_mkf(
+    const std::vector<std::vector<std::uint8_t>>& chunks) {
+  const std::size_t n = chunks.size();
+  const std::size_t table_bytes = (n + 1u) * 4u;
+  std::vector<std::uint8_t> out(table_bytes, 0u);
+  std::uint32_t cur = static_cast<std::uint32_t>(table_bytes);
+  for (std::size_t i = 0u; i < n; ++i) {
+    pal::util::write_le32(out.data() + i * 4u, cur);
+    out.insert(out.end(), chunks[i].begin(), chunks[i].end());
+    cur += static_cast<std::uint32_t>(chunks[i].size());
+  }
+  pal::util::write_le32(out.data() + n * 4u, cur);
+  return out;
+}
+
+// Synthetic SSS.MKF covering Tier 1 (curated), Tier 2a/2b/2c (forward/backward/
+// EnterScript + safe-tile clamping), Tier 3a/3b (skipping invalid events, safe
+// tile clamping, empty slice, all-invalid slice), unplayable scene 20, and
+// curated scene 23 (Suzhou).
+std::vector<std::uint8_t> ext_build_synth_sss_mkf() {
+  // 6 event objects (32 bytes each):
+  //   0 (scene 15): (2032, 2040) -> tile (63,127,1) -> clamped to (57,121,1)
+  //   1 (scene 17): (16, 8)      -> tile (0,0,1)    -> clamped to (5,7,1)
+  //   2 (scene 18): (0, 0)       -> invalid, skipped
+  //   3 (scene 18): (2048, 500)  -> out of <2048 bounds, skipped
+  //   4 (scene 18): (640, 480)   -> valid tile (20,30,0)
+  //   5 (scene 19): (0, 100)     -> invalid, skipped -> center fallback (32,64,0)
+  std::vector<std::uint8_t> chunk0_events(6u * 32u, 0u);
+  auto set_ev = [&](std::size_t idx, std::uint16_t ex, std::uint16_t ey) {
+    pal::util::write_le16(chunk0_events.data() + idx * 32u + 2u, ex);
+    pal::util::write_le16(chunk0_events.data() + idx * 32u + 4u, ey);
+  };
+  set_ev(0u, 2032u, 2040u);
+  set_ev(1u, 16u, 8u);
+  set_ev(2u, 0u, 0u);
+  set_ev(3u, 2048u, 500u);
+  set_ev(4u, 640u, 480u);
+  set_ev(5u, 0u, 100u);
+
+  // 25 entries: scenes 1..24 + sentinel scene 25 (23 playable; scene 20 map=0).
+  constexpr std::size_t kNumSynthScenes = 25u;
+  std::vector<std::uint8_t> chunk1_scenes(kNumSynthScenes * 8u, 0u);
+  auto set_scene = [&](std::uint16_t sc, std::uint16_t map_id,
+                       std::uint16_t enter_script, std::uint16_t ev_idx) {
+    const std::size_t off = static_cast<std::size_t>(sc - 1u) * 8u;
+    pal::util::write_le16(chunk1_scenes.data() + off + 0u, map_id);
+    pal::util::write_le16(chunk1_scenes.data() + off + 2u, enter_script);
+    pal::util::write_le16(chunk1_scenes.data() + off + 4u, 0u);
+    pal::util::write_le16(chunk1_scenes.data() + off + 6u, ev_idx);
+  };
+  for (std::uint16_t sc = 1u; sc <= 15u; ++sc) {
+    set_scene(sc, static_cast<std::uint16_t>(100u + sc), 0u, 0u);
+  }
+  set_scene(1u, 12u, 1u, 0u);     // Curated Yuhang Inn with EnterScript
+  set_scene(8u, 108u, 0u, 0u);    // Tier 3b empty event slice [0,0) -> (32,64,0)
+  set_scene(9u, 109u, 0u, 0u);    // Tier 2 min clamp (0,0,0) -> (5,7,0)
+  set_scene(10u, 110u, 0u, 0u);   // Tier 2a forward 0x0059 -> 0x0046 + 0x0043
+  set_scene(12u, 112u, 0u, 0u);   // Tier 2b backward 0x0046 -> 0x0059
+  set_scene(13u, 113u, 0u, 0u);   // Tier 2 max clamp (63,127,1) -> (57,121,1)
+  set_scene(14u, 114u, 10u, 0u);  // Tier 2c EnterScript 0x0046 + 0x0043
+  set_scene(15u, 115u, 0u, 0u);   // Tier 3 max clamp slice [0,1)
+  set_scene(16u, 116u, 0u, 1u);   // Curated Fairy Island
+  set_scene(17u, 117u, 0u, 1u);   // Tier 3 min clamp slice [1,2)
+  set_scene(18u, 118u, 0u, 2u);   // Tier 3a skip invalid 2,3 -> valid 4 (20,30,0)
+  set_scene(19u, 119u, 0u, 5u);   // Tier 3b all-invalid slice [5,6) -> (32,64,0)
+  set_scene(20u, 0u, 0u, 6u);     // Unplayable (map_id == 0)
+  for (std::uint16_t sc = 21u; sc <= 24u; ++sc) {
+    set_scene(sc, static_cast<std::uint16_t>(100u + sc), 0u, 6u);
+  }
+  set_scene(23u, 123u, 1u, 6u);   // Curated Suzhou City
+  set_scene(25u, 0u, 0u, 6u);     // Sentinel
+
+  // Chunk 4 scripts (8 bytes each: op, p1, p2, p3).
+  std::vector<std::uint8_t> chunk4_scripts(24u * 8u, 0u);
+  auto set_scr = [&](std::size_t idx, std::uint16_t op, std::uint16_t p1,
+                     std::uint16_t p2, std::uint16_t p3) {
+    std::uint8_t* p = chunk4_scripts.data() + idx * 8u;
+    pal::util::write_le16(p + 0u, op);
+    pal::util::write_le16(p + 2u, p1);
+    pal::util::write_le16(p + 4u, p2);
+    pal::util::write_le16(p + 6u, p3);
+  };
+  // Script 2..4: ChangeScene(10) -> SetPartyPos(25, 44, 1) -> PlayMusic(42)
+  set_scr(2u, 0x0059u, 10u, 0u, 0u);
+  set_scr(3u, 0x0046u, 25u, 44u, 1u);
+  set_scr(4u, 0x0043u, 42u, 0u, 0u);
+  // Script 6..8: SetPartyPos(28, 56, 0) -> PlayMusic(45) -> ChangeScene(12)
+  set_scr(6u, 0x0046u, 28u, 56u, 0u);
+  set_scr(7u, 0x0043u, 45u, 0u, 0u);
+  set_scr(8u, 0x0059u, 12u, 0u, 0u);
+  // Script 10..12: EnterScript for scene 14: SetPartyPos(30, 60, 1) + PlayMusic(49) + End
+  set_scr(10u, 0x0046u, 30u, 60u, 1u);
+  set_scr(11u, 0x0043u, 49u, 0u, 0u);
+  set_scr(12u, 0x0000u, 0u, 0u, 0u);
+  // Script 14..15: ChangeScene(9) -> SetPartyPos(0, 0, 0) (min safe clamp)
+  set_scr(14u, 0x0059u, 9u, 0u, 0u);
+  set_scr(15u, 0x0046u, 0u, 0u, 0u);
+  // Script 17..18: ChangeScene(13) -> SetPartyPos(63, 127, 1) (max safe clamp)
+  set_scr(17u, 0x0059u, 13u, 0u, 0u);
+  set_scr(18u, 0x0046u, 63u, 127u, 1u);
+
+  return ext_make_mkf({chunk0_events, chunk1_scenes, {}, {}, chunk4_scripts});
+}
+
+// Synthetic DOS .COM containing PAL!.EXE (pals_layout=false) or PALS!.EXE
+// (pals_layout=true, +0x4C/+0x50 DGROUP shift) overworld loop & mock reload stub.
+std::vector<std::uint8_t> ext_build_synth_overworld_com(bool pals_layout,
+                                                        bool include_sig = true) {
+  const std::uint16_t num_scene_off = pals_layout ? 0x0E12u : 0x0DC6u;
+  const std::uint16_t next_scene_off = pals_layout ? 0x0E14u : 0x0DC8u;
+  const std::uint16_t reload_flags_off = pals_layout ? 0x0E9Au : 0x0E4Eu;
+
+  std::vector<std::uint8_t> com(0x1600u, 0x90u);
+  const std::uint8_t entry[] = {
+      0xB8u, 0x13u, 0x00u,                    // mov ax, 0x0013
+      0xCDu, 0x10u,                           // int 0x10 (enter VGA Mode 13h)
+      0xFAu,                                  // cli
+      0x31u, 0xC0u,                           // xor ax, ax
+      0x8Eu, 0xC0u,                           // mov es, ax
+      0x26u, 0xC7u, 0x06u, 0x20u, 0x00u, 0x00u, 0x01u,  // es:[0020] = 0100h
+      0x8Cu, 0xC8u,                           // mov ax, cs
+      0x05u, 0x10u, 0x00u,                    // add ax, 0x0010 (load_seg)
+      0x26u, 0xA3u, 0x22u, 0x00u,             // mov es:[0022], ax
+      0xFBu,                                  // sti
+      0xB8u, 0x00u, 0x30u,                    // mov ax, 0x3000
+      0x8Eu, 0xD8u,                           // mov ds, ax
+      0xE9u, 0x86u, 0x0Cu,                    // jmp +0x0C86 (0x0123 + 0x0C86 = 0x0DA9)
+  };
+  std::memcpy(com.data() + 0x0000u, entry, sizeof(entry));
+  // CS:0x0200 (file off 0x0100): PIC EOI + iret, followed by kPalTickSig.
+  const std::uint8_t int08_isr[] = {
+      0x50u, 0xB0u, 0x20u, 0xE6u, 0x20u, 0x58u, 0xCFu,
+      0x2Eu, 0xFFu, 0x06u, 0x99u, 0x15u, 0x2Eu, 0xA1u,
+      0x9Bu, 0x15u, 0x40u, 0x2Eu, 0xA3u, 0x9Bu, 0x15u,
+  };
+  std::memcpy(com.data() + 0x0100u, int08_isr, sizeof(int08_isr));
+
+  // At CS:0x0DA4 (file off 0x0CA4): jump to reload stub at CS:0x0D00 (off 0x0C00).
+  com[0x0CA4u] = 0xE9u;
+  com[0x0CA5u] = 0x59u;
+  com[0x0CA6u] = 0xFFu;
+
+  // Reload mock at CS:0x0D00 (file off 0x0C00):
+  const std::uint8_t reload_stub[] = {
+      0xFFu, 0x06u, 0x00u, 0x0Fu,        // inc word ds:[0x0F00]
+      0xA1u, static_cast<std::uint8_t>(reload_flags_off & 0xFFu),
+      static_cast<std::uint8_t>(reload_flags_off >> 8),
+      0xA3u, 0x02u, 0x0Fu,               // mov ds:[0x0F02], ax
+      0xA1u, static_cast<std::uint8_t>(next_scene_off & 0xFFu),
+      static_cast<std::uint8_t>(next_scene_off >> 8),
+      0xA3u, static_cast<std::uint8_t>(num_scene_off & 0xFFu),
+      static_cast<std::uint8_t>(num_scene_off >> 8),
+      0xC7u, 0x06u, static_cast<std::uint8_t>(reload_flags_off & 0xFFu),
+      static_cast<std::uint8_t>(reload_flags_off >> 8), 0x00u, 0x00u,
+      0xE9u, 0x90u, 0x00u,               // jmp 0x0DA9 (0x0D19 + 0x90 = 0x0DA9)
+  };
+  std::memcpy(com.data() + 0x0C00u, reload_stub, sizeof(reload_stub));
+
+  // At CS:0x0DA9 (file off 0x0CA9): hlt then nop sled to CS:0x0E3E (off 0x0D3E).
+  com[0x0CA9u] = 0xF4u;  // hlt
+
+  if (include_sig) {
+    const std::uint8_t sig_pal[22] = {
+        0xA1u, 0xAEu, 0x0Du, 0x35u, 0x01u, 0x00u, 0xA3u, 0xAEu,
+        0x0Du, 0x83u, 0x3Eu, 0x4Eu, 0x0Eu, 0x00u, 0x75u, 0x03u,
+        0xE9u, 0x58u, 0xFFu, 0xE9u, 0x50u, 0xFFu,
+    };
+    const std::uint8_t sig_pals[22] = {
+        0xA1u, 0xFAu, 0x0Du, 0x35u, 0x01u, 0x00u, 0xA3u, 0xFAu,
+        0x0Du, 0x83u, 0x3Eu, 0x9Au, 0x0Eu, 0x00u, 0x75u, 0x03u,
+        0xE9u, 0x58u, 0xFFu, 0xE9u, 0x50u, 0xFFu,
+    };
+    std::memcpy(com.data() + 0x0D3Eu, pals_layout ? sig_pals : sig_pal, 22u);
+  } else {
+    // Loop back to CS:0x0DA9 (0x0E41 - 0x0098 = 0x0DA9) without any signature.
+    com[0x0D3Eu] = 0xE9u;
+    com[0x0D3Fu] = 0x68u;
+    com[0x0D40u] = 0xFFu;
+  }
+  return com;
 }
 
 }  // namespace
@@ -3097,6 +3357,524 @@ struct SdlHostTestPeer {
       opts.deterministic = true;
       SdlHost host(opts);
       EXT_EQ(host.run(), 2);
+    }
+
+    // 5. Fast-Travel F8 overlay UI, pause/unpause, input suppression,
+    //    OpenGL33 overlay sync, render-reset recovery, window-title no-churn,
+    //    vanilla opt-in guard, and headless `warp:` against OVERW.COM.
+    {
+      // Vanilla run (travel disabled): F8 passes through as XT scancode 0x42
+      // into guest keyboard state and never opens the overlay.
+      HostOptions opts;
+      opts.game_dir = gdir;
+      opts.save_dir = sdir;
+      opts.exe_name = "FINITE.COM";
+      opts.cheats.travel = false;
+      auto host = std::make_unique<SdlHost>(opts);
+      EXT_TRUE(host->init_sdl());
+      SDL_KeyboardEvent f8{};
+      f8.keysym.sym = SDLK_F8;
+      f8.keysym.scancode = SDL_SCANCODE_F8;
+      host->handle_keydown(f8);
+      EXT_TRUE(!host->travel_overlay_.visible());
+      EXT_TRUE(!host->session_.paused());
+      EXT_EQ(host->pressed_xt_scancodes_[SDL_SCANCODE_F8], 0x42u);
+      EXT_TRUE(host->machine_.keyboard().is_scancode_down(0x42u));
+      EXT_TRUE(host->machine_.keyboard().has_pending_scancode());
+      host->handle_keyup(f8);
+      EXT_EQ(host->pressed_xt_scancodes_[SDL_SCANCODE_F8], 0u);
+      EXT_TRUE(!host->machine_.keyboard().is_scancode_down(0x42u));
+      host->shutdown_sdl();
+    }
+    {
+      // Opt-in travel enabled: exercise F8 open/close, held-input release,
+      // strict keyboard/gamepad/mouse suppression, numpad/Alt+Tab/Super/Ctrl+U,
+      // key-repeat guards, CPU & OpenGL33 overlay sync/retry/reset, and
+      // window-title no-churn on tile steps.
+      HostOptions opts;
+      opts.game_dir = gdir;
+      opts.save_dir = sdir;
+      opts.exe_name = "FINITE.COM";
+      opts.cheats.travel = true;
+      auto host = std::make_unique<SdlHost>(opts);
+      EXT_TRUE(host->init_sdl());
+      EXT_TRUE(host->machine_.boot("FINITE.COM"));
+      host->travel_overlay_.set_catalog(host->machine_.build_travel_catalog());
+
+      auto send_key = [&](SDL_Keycode sym, Uint16 mod = 0, Uint8 repeat = 0) {
+        SDL_KeyboardEvent ev{};
+        ev.keysym.sym = sym;
+        ev.keysym.mod = mod;
+        ev.keysym.scancode = SDL_GetScancodeFromKey(sym);
+        ev.repeat = repeat;
+        host->handle_keydown(ev);
+        host->handle_keyup(ev);
+      };
+      auto drain_guest_kbd = [&]() {
+        std::uint8_t sc = 0u;
+        while (host->machine_.keyboard().pop_for_irq1(sc)) {
+        }
+      };
+
+      // Hold a guest key, gamepad direction, and mouse button before pressing F8:
+      // opening the overlay MUST release all held guest inputs cleanly.
+      SDL_KeyboardEvent up_dn{};
+      up_dn.keysym.sym = SDLK_UP;
+      up_dn.keysym.scancode = SDL_SCANCODE_UP;
+      host->handle_keydown(up_dn);
+      host->handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTX, 30000);
+      host->machine_.mouse().set_button(0, true);
+      EXT_TRUE(host->machine_.keyboard().any_key_down());
+      EXT_TRUE(host->gamepad_dirs_[3]);
+      EXT_TRUE(host->machine_.mouse().any_button_down());
+
+      // Open overlay with F8 -> pauses session, opens picker, releases inputs.
+      send_key(SDLK_F8);
+      EXT_TRUE(host->travel_overlay_.visible());
+      EXT_TRUE(host->session_.paused());
+      EXT_EQ(host->pressed_xt_scancodes_[SDL_SCANCODE_UP], 0u);
+      EXT_TRUE(!host->gamepad_dirs_[0] && !host->gamepad_dirs_[1] &&
+               !host->gamepad_dirs_[2] && !host->gamepad_dirs_[3]);
+      EXT_TRUE(!host->machine_.keyboard().any_key_down());
+      EXT_TRUE(!host->machine_.mouse().any_button_down());
+      drain_guest_kbd();
+
+      // Present overlay on CPU renderer (creates overlay_texture_), then
+      // trigger target reset and full device reset (`recreate_renderer_after_reset`).
+      host->present_texture();
+      EXT_TRUE(host->overlay_texture_ != nullptr);
+      EXT_TRUE(!host->travel_overlay_.dirty());
+      host->handle_render_reset(false);
+      EXT_TRUE(host->overlay_texture_ == nullptr);
+      EXT_TRUE(host->travel_overlay_.dirty());
+      host->present_texture();
+      EXT_TRUE(host->overlay_texture_ != nullptr);
+
+      host->handle_render_reset(true);
+      EXT_TRUE(host->overlay_texture_ == nullptr);
+      EXT_TRUE(host->travel_overlay_.dirty());
+      EXT_TRUE(host->recreate_renderer_after_reset());
+      EXT_TRUE(host->renderer_ != nullptr);
+      EXT_TRUE(host->overlay_texture_ == nullptr);
+      host->present_texture();
+      EXT_TRUE(host->overlay_texture_ != nullptr);
+
+      // Window-title no-churn: tile/scene steps with identical mode/speed/aspect
+      // must update view_status_ & overlay dirty flag WITHOUT calling SDL_SetWindowTitle.
+      HostStatus tstat = host->session_.status();
+      tstat.mode = UpscaleMode::Sharp4x;
+      tstat.speed_multiplier = 1;
+      tstat.in_overworld = true;
+      tstat.current_scene = 23u;
+      tstat.current_tile_x = 10u;
+      tstat.current_tile_y = 20u;
+      host->update_window_title(tstat);
+      host->present_texture();
+      EXT_TRUE(!host->travel_overlay_.dirty());
+      SDL_SetWindowTitle(host->window_, "PAL_NO_CHURN_SENTINEL");
+      tstat.current_tile_x = 11u;
+      tstat.current_tile_y = 21u;
+      host->update_window_title(tstat);
+      EXT_EQ(std::string_view(SDL_GetWindowTitle(host->window_)),
+             "PAL_NO_CHURN_SENTINEL");
+      EXT_EQ(host->view_status_.current_tile_x, 11u);
+      EXT_EQ(host->view_status_.current_tile_y, 21u);
+      EXT_TRUE(host->travel_overlay_.dirty());
+      // Changing speed_multiplier DOES update the window title.
+      tstat.speed_multiplier = 2;
+      host->update_window_title(tstat);
+      EXT_TRUE(std::string_view(SDL_GetWindowTitle(host->window_)).find("2x") !=
+               std::string_view::npos);
+
+      // Key repeats (`ev.repeat = 1`) on F8/Esc/Enter/Tab/F2/Ctrl+U/Ctrl+E are ignored.
+      send_key(SDLK_F8, 0, 1);
+      EXT_TRUE(host->travel_overlay_.visible());
+      send_key(SDLK_ESCAPE, 0, 1);
+      EXT_TRUE(host->travel_overlay_.visible());
+      send_key(SDLK_RETURN, 0, 1);
+      EXT_TRUE(host->travel_overlay_.visible());
+      EXT_TRUE(!host->machine_.warp_pending());
+      send_key(SDLK_TAB, 0, 1);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::All);
+      send_key(SDLK_F2, 0, 1);
+      EXT_TRUE(!host->travel_overlay_.run_enter_script());
+      send_key(SDLK_e, KMOD_CTRL, 1);
+      EXT_TRUE(!host->travel_overlay_.run_enter_script());
+
+      // Window QoL hotkeys while overlay open: F7 toggles aspect ratio.
+      const AspectMode aspect0 = host->aspect_mode_;
+      send_key(SDLK_F7);
+      EXT_TRUE(host->aspect_mode_ != aspect0);
+      send_key(SDLK_F7);
+      EXT_EQ(host->aspect_mode_, aspect0);
+      send_key(SDLK_F11);
+
+      // Overlay list navigation with real assertions.
+      EXT_EQ(host->travel_overlay_.selected_index(), 0);
+      send_key(SDLK_DOWN);
+      EXT_EQ(host->travel_overlay_.selected_index(), 1);
+      send_key(SDLK_UP);
+      EXT_EQ(host->travel_overlay_.selected_index(), 0);
+      send_key(SDLK_PAGEDOWN);
+      EXT_TRUE(host->travel_overlay_.selected_index() > 0);
+      send_key(SDLK_PAGEUP);
+      EXT_EQ(host->travel_overlay_.selected_index(), 0);
+      send_key(SDLK_END);
+      const int last_idx =
+          static_cast<int>(host->travel_overlay_.visible_entry_count()) - 1;
+      EXT_EQ(host->travel_overlay_.selected_index(), last_idx);
+      send_key(SDLK_HOME);
+      EXT_EQ(host->travel_overlay_.selected_index(), 0);
+
+      // Category cycling + Alt/Ctrl/Super+Tab suppression.
+      send_key(SDLK_RIGHT);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::Towns);
+      send_key(SDLK_LEFT);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::All);
+      send_key(SDLK_TAB);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::Towns);
+      send_key(SDLK_TAB, KMOD_ALT);
+      send_key(SDLK_TAB, KMOD_CTRL);
+      send_key(SDLK_TAB, KMOD_GUI);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::Towns);
+      send_key(SDLK_TAB, KMOD_SHIFT);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::All);
+
+      // Mode toggles: F2 and Ctrl+E.
+      EXT_TRUE(!host->travel_overlay_.run_enter_script());
+      send_key(SDLK_F2);
+      EXT_TRUE(host->travel_overlay_.run_enter_script());
+      send_key(SDLK_e, KMOD_CTRL);
+      EXT_TRUE(!host->travel_overlay_.run_enter_script());
+
+      // Printable typing + numpad digits + punctuation + modifier suppression + Ctrl+U.
+      send_key(SDLK_s);
+      send_key(SDLK_u);
+      send_key(SDLK_1);
+      send_key(SDLK_KP_0);
+      send_key(SDLK_KP_1);
+      send_key(SDLK_KP_9);
+      send_key(SDLK_MINUS);
+      send_key(SDLK_MINUS, KMOD_SHIFT);
+      send_key(SDLK_UNDERSCORE);
+      send_key(SDLK_COLON);
+      send_key(SDLK_SEMICOLON, KMOD_SHIFT);
+      send_key(SDLK_COMMA);
+      send_key(SDLK_SPACE);
+      // Ignored modifier/special combinations must NOT mutate filter_text().
+      send_key(SDLK_1, KMOD_SHIFT);   // Shift-digit suppressed
+      send_key(SDLK_a, KMOD_GUI);     // Super+a suppressed
+      send_key(SDLK_a, KMOD_ALT);     // Alt+a suppressed
+      send_key(SDLK_KP_5, KMOD_CTRL); // Ctrl+KP_5 suppressed
+      send_key(SDLK_KP_5, KMOD_ALT);  // Alt+KP_5 suppressed
+      send_key(SDLK_KP_5, KMOD_GUI);  // Super+KP_5 suppressed
+      send_key(SDLK_F1);              // Unmapped key ignored
+      EXT_EQ(host->travel_overlay_.filter_text(), "su1019-__::, ");
+      // Repeat Ctrl+U and Alt/Gui+Ctrl+U do not clear; clean Ctrl+U clears filter!
+      send_key(SDLK_u, KMOD_CTRL, 1);
+      send_key(SDLK_u, KMOD_CTRL | KMOD_ALT);
+      send_key(SDLK_u, KMOD_CTRL | KMOD_GUI);
+      EXT_EQ(host->travel_overlay_.filter_text(), "su1019-__::, ");
+      send_key(SDLK_BACKSPACE);
+      EXT_EQ(host->travel_overlay_.filter_text(), "su1019-__::,");
+      send_key(SDLK_u, KMOD_CTRL);
+      EXT_TRUE(host->travel_overlay_.filter_text().empty());
+
+      // Strict guest keyboard suppression: zero scancodes leaked while overlay open!
+      EXT_TRUE(!host->machine_.keyboard().has_pending_scancode());
+      EXT_TRUE(!host->machine_.keyboard().any_key_down());
+
+      // Gamepad axis suppression & overlay gamepad button routing with assertions.
+      host->handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTX, 30000);
+      host->handle_gamepad_axis(SDL_CONTROLLER_AXIS_LEFTY, -30000);
+      EXT_TRUE(!host->gamepad_dirs_[0] && !host->gamepad_dirs_[1] &&
+               !host->gamepad_dirs_[2] && !host->gamepad_dirs_[3]);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_DPAD_DOWN, false);
+      EXT_EQ(host->travel_overlay_.selected_index(), 0);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_DPAD_DOWN, true);
+      EXT_EQ(host->travel_overlay_.selected_index(), 1);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_DPAD_UP, true);
+      EXT_EQ(host->travel_overlay_.selected_index(), 0);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT, true);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::Towns);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_DPAD_LEFT, true);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::All);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, true);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::Towns);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, true);
+      EXT_EQ(host->travel_overlay_.category(), TravelCategory::All);
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_Y, true);
+      EXT_TRUE(host->travel_overlay_.run_enter_script());
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_Y, true);
+      EXT_TRUE(!host->travel_overlay_.run_enter_script());
+      EXT_TRUE(!host->machine_.keyboard().has_pending_scancode());
+
+      // Mouse motion + click suppression while overlay is open.
+      const int mx0 = host->machine_.mouse().x();
+      const int my0 = host->machine_.mouse().y();
+      SDL_Event mev{};
+      mev.type = SDL_MOUSEMOTION;
+      mev.motion.x = 120;
+      mev.motion.y = 80;
+      SDL_PushEvent(&mev);
+      SDL_Event bdn{};
+      bdn.type = SDL_MOUSEBUTTONDOWN;
+      bdn.button.button = SDL_BUTTON_LEFT;
+      bdn.button.x = 120;
+      bdn.button.y = 80;
+      SDL_PushEvent(&bdn);
+      bool running = true;
+      host->process_sdl_events(running);
+      EXT_EQ(host->machine_.mouse().x(), mx0);
+      EXT_EQ(host->machine_.mouse().y(), my0);
+      EXT_TRUE(!host->machine_.mouse().any_button_down());
+
+      // Gamepad B closes overlay and unpauses.
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_B, true);
+      EXT_TRUE(!host->travel_overlay_.visible());
+      EXT_TRUE(!host->session_.paused());
+
+      // Re-open with F8 and close via F8 toggle.
+      send_key(SDLK_F8);
+      EXT_TRUE(host->travel_overlay_.visible());
+      send_key(SDLK_F8);
+      EXT_TRUE(!host->travel_overlay_.visible());
+
+      // Re-open with F8 and confirm destination with SDLK_KP_ENTER -> queues warp.
+      send_key(SDLK_F8);
+      EXT_TRUE(host->travel_overlay_.visible());
+      send_key(SDLK_KP_ENTER);
+      EXT_TRUE(!host->travel_overlay_.visible());
+      EXT_TRUE(!host->session_.paused());
+      EXT_TRUE(host->machine_.warp_pending());
+
+      // Reboot to clear pending warp, then confirm via Gamepad A with real assertions.
+      EXT_TRUE(host->machine_.dos().mcb_free(host->machine_.dos().root_psp()));
+      EXT_TRUE(host->machine_.boot("FINITE.COM"));
+      EXT_TRUE(!host->machine_.warp_pending());
+      send_key(SDLK_F8);
+      EXT_TRUE(host->travel_overlay_.visible());
+      EXT_TRUE(host->session_.paused());
+      host->handle_gamepad_button(SDL_CONTROLLER_BUTTON_A, true);
+      EXT_TRUE(!host->travel_overlay_.visible());
+      EXT_TRUE(!host->session_.paused());
+      EXT_TRUE(host->machine_.warp_pending());
+
+      // Re-open and close via Escape.
+      send_key(SDLK_F8);
+      EXT_TRUE(host->travel_overlay_.visible());
+      send_key(SDLK_ESCAPE);
+      EXT_TRUE(!host->travel_overlay_.visible());
+      EXT_TRUE(!host->session_.paused());
+
+      // OpenGL33 overlay sync, failed-upload dirty retry, present_gpu_texture(),
+      // handle_render_reset(true), and close_travel_overlay() GL hide.
+      {
+        ExtMockGlState gst{};
+        g_emg = &gst;
+        gpu::GlProcs procs{};
+        EXT_TRUE(procs.load(&ext_mock_gl_proc));
+        host->gl_renderer_ = std::make_unique<gpu::GlRenderer>();
+        EXT_TRUE(host->gl_renderer_->init(procs));
+        host->render_backend_ = RenderBackendKind::OpenGL33;
+
+        // Closed overlay -> sync sets GL overlay_visible false.
+        host->gl_renderer_->set_overlay_visible(true);
+        host->sync_travel_overlay_texture();
+        EXT_TRUE(!host->gl_renderer_->overlay_visible());
+
+        // Open overlay + inject upload failure -> marks dirty for retry & stays hidden.
+        send_key(SDLK_F8);
+        EXT_TRUE(host->travel_overlay_.visible());
+        gst.fail_tex_err = 0x0505u;
+        host->sync_travel_overlay_texture();
+        EXT_TRUE(!host->gl_renderer_->overlay_visible());
+        EXT_TRUE(host->travel_overlay_.dirty());
+        gst.fail_tex_err = 0u;
+
+        // Retry succeeds -> GL overlay visible and clean.
+        host->sync_travel_overlay_texture();
+        EXT_TRUE(host->gl_renderer_->overlay_visible());
+        EXT_TRUE(!host->travel_overlay_.dirty());
+
+        // Device reset under OpenGL33 marks overlay dirty; present_gpu_texture()
+        // re-syncs and draws overlay.
+        host->handle_render_reset(true);
+        EXT_TRUE(host->travel_overlay_.dirty());
+        const char* vdrv = SDL_GetCurrentVideoDriver();
+        const bool safe_swap =
+            (vdrv != nullptr && std::string_view(vdrv) == "dummy");
+        if (safe_swap) {
+          const int draws0 = gst.draw_calls;
+          host->present_gpu_texture();
+          EXT_TRUE(!host->travel_overlay_.dirty());
+          EXT_TRUE(host->gl_renderer_->overlay_visible());
+          EXT_EQ(gst.draw_calls, draws0 + 1);
+          EXT_EQ(gst.last_draw_overlay_active, 2);
+        } else {
+          host->sync_travel_overlay_texture();
+          EXT_TRUE(!host->travel_overlay_.dirty());
+        }
+
+        // close_travel_overlay() immediately hides GL overlay.
+        host->close_travel_overlay(/*unpause=*/true);
+        EXT_TRUE(!host->travel_overlay_.visible());
+        EXT_TRUE(!host->gl_renderer_->overlay_visible());
+        EXT_TRUE(!host->session_.paused());
+
+        host->gl_renderer_->shutdown();
+        EXT_TRUE(gst.live_objects.empty());
+        host->gl_renderer_.reset();
+        host->render_backend_ = RenderBackendKind::SdlRenderer;
+        g_emg = nullptr;
+      }
+
+      host->shutdown_sdl();
+      EXT_TRUE(!host->title_initialized_);
+    }
+
+    // Interactive render-reset while paused with Fast-Travel overlay open MUST
+    // re-present `mailbox_.current_acquired()` first (preserving frozen game
+    // frame instead of leaving `uploaded_gen() == 0`).
+    const auto ow_gdir = td.path / "ow_game";
+    const auto ow_sdir = td.path / "ow_save";
+    std::filesystem::create_directories(ow_gdir);
+    std::filesystem::create_directories(ow_sdir);
+    ext_write_bytes(ow_gdir / "OVERW.COM",
+                    ext_build_synth_overworld_com(/*pals_layout=*/false));
+    ext_write_bytes(ow_gdir / "SSS.MKF", ext_build_synth_sss_mkf());
+    {
+      std::vector<std::uint8_t> day_night_pal(1536u, 0x32u);
+      std::fill(day_night_pal.begin() + 768, day_night_pal.end(), 0x14u);
+      ext_write_bytes(ow_gdir / "PAT.MKF", ext_make_mkf({day_night_pal}));
+    }
+    {
+      HostOptions opts;
+      opts.game_dir = ow_gdir;
+      opts.save_dir = ow_sdir;
+      opts.exe_name = "OVERW.COM";
+      opts.renderer = RendererPreference::Cpu;
+      opts.upscale_mode = UpscaleMode::Nearest;
+      opts.cheats.travel = true;
+      auto host = std::make_unique<SdlHost>(opts);
+      EXT_TRUE(host->init_sdl());
+      EXT_TRUE(host->machine_.boot("OVERW.COM"));
+      host->travel_overlay_.set_catalog(host->machine_.travel_catalog());
+
+      std::thread driver([&]() {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (host->machine_.audio().total_rendered_frames() < 3000u &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        SDL_Event f8_dn{};
+        f8_dn.type = SDL_KEYDOWN;
+        f8_dn.key.keysym.sym = SDLK_F8;
+        f8_dn.key.keysym.scancode = SDL_SCANCODE_F8;
+        SDL_PushEvent(&f8_dn);
+        SDL_Event f8_up = f8_dn;
+        f8_up.type = SDL_KEYUP;
+        SDL_PushEvent(&f8_up);
+
+        // Wait until audio frame counter stops advancing (EmuThread is paused).
+        std::uint64_t prev_af = host->machine_.audio().total_rendered_frames();
+        int stable = 0;
+        while (stable < 2 && std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+          const std::uint64_t cur_af =
+              host->machine_.audio().total_rendered_frames();
+          if (cur_af == prev_af) {
+            ++stable;
+          } else {
+            prev_af = cur_af;
+            stable = 0;
+          }
+        }
+
+        // Trigger render-target reset while paused + overlay open.
+        SDL_Event rst{};
+        rst.type = SDL_RENDER_TARGETS_RESET;
+        SDL_PushEvent(&rst);
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+        SDL_Event q{};
+        q.type = SDL_QUIT;
+        SDL_PushEvent(&q);
+      });
+
+      EXT_EQ(host->run_interactive(), 0);
+      driver.join();
+      EXT_TRUE(host->travel_overlay_.visible());
+      EXT_TRUE(host->session_.paused());
+      EXT_TRUE(host->mailbox_.current_acquired() != nullptr);
+      if (host->mailbox_.current_acquired() != nullptr) {
+        EXT_EQ(host->present_.uploaded_gen(),
+               host->mailbox_.current_acquired()->gen);
+        EXT_TRUE(host->present_.uploaded_gen() > 0u);
+      }
+      EXT_TRUE(host->overlay_texture_ != nullptr);
+      host->shutdown_sdl();
+    }
+
+    // Headless `warp:` end-to-end against OVERW.COM + synthetic SSS.MKF:
+    // verifies actual warp completion, `:enter` propagation, and `stats` telemetry.
+    {
+      std::ostringstream cap_out;
+      struct CoutGuard {
+        std::streambuf* prev;
+        ~CoutGuard() { std::cout.rdbuf(prev); }
+      } guard{std::cout.rdbuf(cap_out.rdbuf())};
+
+      HostOptions opts;
+      opts.game_dir = ow_gdir;
+      opts.save_dir = ow_sdir;
+      opts.exe_name = "OVERW.COM";
+      opts.cheats.travel = true;
+      opts.headless_script = "frames:4;warp:suzhou:20,30:enter;stats;quit";
+      opts.deterministic = true;
+      auto host = std::make_unique<SdlHost>(opts);
+      EXT_EQ(host->run(), 0);
+      EXT_TRUE(host->machine_.pal_overworld_hooked());
+      EXT_EQ(host->machine_.warp_completed_gen(), 1u);
+      EXT_EQ(host->machine_.current_scene(), 23u);
+      EXT_EQ(host->machine_.current_tile_x(), 20u);
+      EXT_EQ(host->machine_.current_tile_y(), 30u);
+      EXT_EQ(util::read_le16(host->machine_.guest_ram() + 0x30000u + 0x0F02u),
+             0x000Du);
+      const std::string stats_out = cap_out.str();
+      EXT_TRUE(stats_out.find("[pal-stats]") != std::string::npos);
+      EXT_TRUE(stats_out.find("scene=23") != std::string::npos);
+      EXT_TRUE(stats_out.find("tile=20,30") != std::string::npos);
+      EXT_TRUE(stats_out.find("warps=1") != std::string::npos);
+    }
+
+    // Headless `warp:` error paths (unplayable scene 20, malformed colon
+    // segments, trailing comma, disabled travel, out-of-range scene ID).
+    for (const auto& [travel_on, script, expected_rc] :
+         std::vector<std::tuple<bool, const char*, int>>{
+             {true, "warp", 2},
+             {true, "warp:", 2},
+             {false, "warp:suzhou", 2},
+             {true, "warp:999", 2},
+             {true, "warp:20", 2},
+             {true, "warp:suzhou:", 2},
+             {true, "warp:suzhou::30,50", 2},
+             {true, ":warp:suzhou", 2},
+             {true, "warp:suzhou:10,20,", 2},
+             {true, "warp:suzhou:10,20:enter:", 2},
+         }) {
+      HostOptions opts;
+      opts.game_dir = ow_gdir;
+      opts.save_dir = ow_sdir;
+      opts.exe_name = "OVERW.COM";
+      opts.cheats.travel = travel_on;
+      opts.headless_script = script;
+      opts.deterministic = true;
+      auto host = std::make_unique<SdlHost>(opts);
+      EXT_EQ(host->run(), expected_rc);
     }
   }
 };
@@ -7977,6 +8755,1273 @@ void test_audio_xms_dma_and_timing() {
   }
 }
 
+void test_fast_travel() {
+  using namespace pal;
+
+  // 1. Curated landmarks, slug normalization, warp spec parser, tile math,
+  //    MKF chunk validation, and synthetic SSS.MKF Tier 1/2/3 mining.
+  {
+    const auto lms = FastTravelCatalog::curated_landmarks();
+    EXT_EQ(lms.size(), 32u);
+    std::unordered_set<std::string> slugs;
+    for (const FastTravelLandmark& lm : lms) {
+      EXT_TRUE(!lm.slug.empty() && !lm.name.empty());
+      EXT_TRUE(lm.scene_id >= 1u && lm.scene_id <= FastTravelCatalog::kMaxSceneId);
+      EXT_TRUE(lm.tile_x <= 63u && lm.tile_y <= 127u && lm.half_h <= 1u);
+      EXT_TRUE(slugs.insert(std::string(lm.slug)).second);
+    }
+
+    EXT_EQ(travel_category_name(TravelCategory::All), "All");
+    EXT_EQ(travel_category_name(TravelCategory::Towns), "Towns");
+    EXT_EQ(travel_category_name(TravelCategory::Dungeons), "Dungeons");
+    EXT_EQ(travel_category_name(TravelCategory::Story), "Story");
+    EXT_EQ(travel_category_name(TravelCategory::AllScenes), "All Scenes");
+
+    const auto* lm_sz = FastTravelCatalog::find_landmark_by_slug("SUZHOU");
+    EXT_TRUE(lm_sz != nullptr && lm_sz->scene_id == 23u);
+    const auto* lm_ldt =
+        FastTravelCatalog::find_landmark_by_slug("lock_demon tower");
+    EXT_TRUE(lm_ldt != nullptr && lm_ldt->scene_id == 147u);
+    EXT_TRUE(FastTravelCatalog::find_landmark_by_slug("") == nullptr);
+    EXT_TRUE(FastTravelCatalog::find_landmark_by_slug("unknown-place") ==
+             nullptr);
+    EXT_TRUE(FastTravelCatalog::find_landmark_by_scene(23u) != nullptr);
+    EXT_TRUE(FastTravelCatalog::find_landmark_by_scene(299u) == nullptr);
+
+    WarpRequest req{};
+    std::string err;
+    EXT_TRUE(FastTravelCatalog::parse_warp_spec("  suzhou  ", req, &err));
+    EXT_EQ(req.scene_id, 23u);
+    EXT_TRUE(!req.has_explicit_pos && req.valid());
+
+    // Boundary valid specs: min/max scene IDs and min/max tile coords + half_h.
+    EXT_TRUE(FastTravelCatalog::parse_warp_spec("1", req, &err));
+    EXT_EQ(req.scene_id, 1u);
+    EXT_TRUE(!req.has_explicit_pos);
+    EXT_TRUE(FastTravelCatalog::parse_warp_spec("293", req, &err));
+    EXT_EQ(req.scene_id, 293u);
+    EXT_TRUE(FastTravelCatalog::parse_warp_spec("suzhou:0,0,0", req, &err));
+    EXT_EQ(req.scene_id, 23u);
+    EXT_TRUE(req.has_explicit_pos);
+    EXT_EQ(req.tile_x, 0u);
+    EXT_EQ(req.tile_y, 0u);
+    EXT_EQ(req.half_h, 0u);
+    EXT_TRUE(FastTravelCatalog::parse_warp_spec("suzhou:63,127,1", req, &err));
+    EXT_EQ(req.scene_id, 23u);
+    EXT_TRUE(req.has_explicit_pos);
+    EXT_EQ(req.tile_x, 63u);
+    EXT_EQ(req.tile_y, 127u);
+    EXT_EQ(req.half_h, 1u);
+
+    EXT_TRUE(FastTravelCatalog::parse_warp_spec("181:24,48", req, &err));
+    EXT_EQ(req.scene_id, 181u);
+    EXT_TRUE(req.has_explicit_pos);
+    EXT_EQ(req.tile_x, 24u);
+    EXT_EQ(req.tile_y, 48u);
+    EXT_EQ(req.half_h, 0u);
+
+    EXT_TRUE(
+        FastTravelCatalog::parse_warp_spec("lock_demon_tower:15,33,1", req, &err));
+    EXT_EQ(req.scene_id, 147u);
+    EXT_TRUE(req.has_explicit_pos);
+    EXT_EQ(req.tile_x, 15u);
+    EXT_EQ(req.tile_y, 33u);
+    EXT_EQ(req.half_h, 1u);
+
+    // Invalid specs (incl. trailing comma & empty dest) MUST leave `out` unmodified!
+    const WarpRequest saved_req = req;
+    for (const char* bad : {"", "   ", "0", "294", "999", "not-a-slug",
+                            "suzhou:", ":10,20", "suzhou:10", "suzhou:10,20,",
+                            "suzhou:10,20, ", "suzhou:64,10", "suzhou:10,128",
+                            "suzhou:10,20,2", "suzhou:10,20,0,1", "suzhou:a,b"}) {
+      err.clear();
+      EXT_TRUE(!FastTravelCatalog::parse_warp_spec(bad, req, &err));
+      EXT_TRUE(!err.empty());
+      EXT_TRUE(req == saved_req);
+    }
+
+    // Tile <-> safe world pixel clamping preserving isometric half-tile parity.
+    std::uint16_t px = 0u, py = 0u;
+    std::uint8_t tx = 0u, ty = 0u, th = 0u;
+    FastTravelCatalog::tile_to_safe_world_pixels(0u, 0u, 0u, px, py);
+    EXT_EQ(px, 160u);
+    EXT_EQ(py, 112u);
+    FastTravelCatalog::tile_to_safe_world_pixels(0u, 0u, 1u, px, py);
+    EXT_EQ(px, 176u);
+    EXT_EQ(py, 120u);
+    FastTravelCatalog::world_pixels_to_tile(px, py, tx, ty, th);
+    EXT_EQ(th, 1u);
+    FastTravelCatalog::tile_to_safe_world_pixels(63u, 127u, 0u, px, py);
+    EXT_EQ(px, 1856u);
+    EXT_EQ(py, 1952u);
+    FastTravelCatalog::world_pixels_to_tile(px, py, tx, ty, th);
+    EXT_EQ(th, 0u);
+    FastTravelCatalog::tile_to_safe_world_pixels(63u, 127u, 1u, px, py);
+    EXT_EQ(px, 1840u);
+    EXT_EQ(py, 1944u);
+    EXT_EQ((px / 16u) & 1u, 1u);
+    EXT_EQ((py / 8u) & 1u, 1u);
+    FastTravelCatalog::world_pixels_to_tile(px, py, tx, ty, th);
+    EXT_EQ(th, 1u);
+
+    FastTravelCatalog::tile_to_safe_world_pixels(36u, 52u, 1u, px, py);
+    EXT_EQ(px, static_cast<std::uint16_t>(36u * 32u + 16u));
+    EXT_EQ(py, static_cast<std::uint16_t>(52u * 16u + 8u));
+    FastTravelCatalog::world_pixels_to_tile(px, py, tx, ty, th);
+    EXT_EQ(tx, 36u);
+    EXT_EQ(ty, 52u);
+    EXT_EQ(th, 1u);
+    FastTravelCatalog::world_pixels_to_tile(36u * 32u, 52u * 16u, tx, ty, th);
+    EXT_EQ(tx, 36u);
+    EXT_EQ(ty, 52u);
+    EXT_EQ(th, 0u);
+  }
+
+  const std::vector<std::uint8_t> synth_sss = ext_build_synth_sss_mkf();
+
+  // Malformed SSS.MKF cases (truncated, bad table0, begin<table0, begin>end,
+  // end>size, sc_total<2, scr_total==0) gracefully fall back to curated landmarks.
+  {
+    auto make_raw_hdr = [](std::initializer_list<std::uint32_t> offs,
+                           std::size_t total_size) {
+      std::vector<std::uint8_t> buf(total_size, 0u);
+      std::size_t i = 0u;
+      for (std::uint32_t v : offs) {
+        if ((i + 1u) * 4u <= buf.size()) {
+          util::write_le32(buf.data() + i * 4u, v);
+        }
+        ++i;
+      }
+      return buf;
+    };
+    const std::vector<std::vector<std::uint8_t>> bad_mkfs = {
+        {1u, 2u, 3u},                                              // truncated
+        make_raw_hdr({4u, 8u, 12u, 16u, 20u, 24u}, 32u),           // table0 < hdr_need
+        make_raw_hdr({999u, 999u, 999u, 999u, 999u, 999u}, 32u),   // table0 > size
+        make_raw_hdr({24u, 16u, 32u, 32u, 32u, 40u}, 48u),         // begin < table0
+        make_raw_hdr({24u, 40u, 32u, 40u, 40u, 48u}, 48u),         // begin > end
+        make_raw_hdr({24u, 24u, 24u, 24u, 24u, 999u}, 48u),        // end > size
+        ext_make_mkf({{}, std::vector<std::uint8_t>(8u, 0u), {}, {},
+                      std::vector<std::uint8_t>(8u, 0u)}),         // sc_total < 2
+        ext_make_mkf({{}, std::vector<std::uint8_t>(16u, 0u), {}, {},
+                      {}}),                                        // scr_total == 0
+    };
+    for (const auto& bad_mkf : bad_mkfs) {
+      const auto fallback = FastTravelCatalog::build_from_sss(bad_mkf);
+      EXT_TRUE(fallback && !fallback->has_sss_data());
+      EXT_EQ(fallback->playable_scene_count(), 32u);
+      EXT_TRUE(fallback->is_valid_scene(23u));
+      EXT_TRUE(!fallback->is_valid_scene(0u));
+      EXT_TRUE(!fallback->is_valid_scene(294u));
+    }
+  }
+
+  const auto synth_cat = FastTravelCatalog::build_from_sss(synth_sss);
+  EXT_TRUE(synth_cat && synth_cat->has_sss_data());
+  EXT_EQ(synth_cat->playable_scene_count(), 23u);
+  EXT_TRUE(!synth_cat->is_valid_scene(20u));
+  EXT_TRUE(synth_cat->is_valid_scene(23u));
+  {
+    const auto sp1 = synth_cat->resolve_scene(1u);
+    EXT_TRUE(sp1.valid && sp1.map_id == 12u && sp1.has_enter_script);
+    EXT_EQ(sp1.tile_x, 41u);
+    EXT_EQ(sp1.tile_y, 18u);
+
+    const auto sp8 = synth_cat->resolve_scene(8u);  // empty event slice [0,0)
+    EXT_TRUE(sp8.valid);
+    EXT_EQ(sp8.tile_x, 32u);
+    EXT_EQ(sp8.tile_y, 64u);
+
+    const auto sp9 = synth_cat->resolve_scene(9u);  // Tier 2 min clamp
+    EXT_TRUE(sp9.valid);
+    EXT_EQ(sp9.tile_x, 5u);
+    EXT_EQ(sp9.tile_y, 7u);
+    EXT_EQ(sp9.half_h, 0u);
+
+    const auto sp10 = synth_cat->resolve_scene(10u);
+    EXT_TRUE(sp10.valid);
+    EXT_EQ(sp10.tile_x, 25u);
+    EXT_EQ(sp10.tile_y, 44u);
+    EXT_EQ(sp10.half_h, 1u);
+    EXT_EQ(sp10.music_id, 42u);
+
+    const auto sp12 = synth_cat->resolve_scene(12u);
+    EXT_TRUE(sp12.valid);
+    EXT_EQ(sp12.tile_x, 28u);
+    EXT_EQ(sp12.tile_y, 56u);
+    EXT_EQ(sp12.music_id, 0u);  // Backward PlayMusic before 0x0059 not mined
+
+    const auto sp13 = synth_cat->resolve_scene(13u);  // Tier 2 max clamp (h=1)
+    EXT_TRUE(sp13.valid);
+    EXT_EQ(sp13.tile_x, 57u);
+    EXT_EQ(sp13.tile_y, 121u);
+    EXT_EQ(sp13.half_h, 1u);
+
+    const auto sp14 = synth_cat->resolve_scene(14u);
+    EXT_TRUE(sp14.valid && sp14.has_enter_script);
+    EXT_EQ(sp14.tile_x, 30u);
+    EXT_EQ(sp14.tile_y, 60u);
+    EXT_EQ(sp14.half_h, 1u);
+    EXT_EQ(sp14.music_id, 49u);
+
+    const auto sp15 = synth_cat->resolve_scene(15u);  // Tier 3 max clamp (h=1)
+    EXT_TRUE(sp15.valid);
+    EXT_EQ(sp15.tile_x, 57u);
+    EXT_EQ(sp15.tile_y, 121u);
+    EXT_EQ(sp15.half_h, 1u);
+
+    const auto sp17 = synth_cat->resolve_scene(17u);  // Tier 3 min clamp (h=1)
+    EXT_TRUE(sp17.valid);
+    EXT_EQ(sp17.tile_x, 5u);
+    EXT_EQ(sp17.tile_y, 7u);
+    EXT_EQ(sp17.half_h, 1u);
+
+    const auto sp18 = synth_cat->resolve_scene(18u);  // skips invalid ev 2,3 -> ev 4
+    EXT_TRUE(sp18.valid);
+    EXT_EQ(sp18.tile_x, 20u);
+    EXT_EQ(sp18.tile_y, 30u);
+    EXT_EQ(sp18.half_h, 0u);
+
+    const auto sp19 = synth_cat->resolve_scene(19u);  // all-invalid ev -> center fallback
+    EXT_TRUE(sp19.valid);
+    EXT_EQ(sp19.tile_x, 32u);
+    EXT_EQ(sp19.tile_y, 64u);
+
+    const auto sp_inv = synth_cat->resolve_scene(299u);
+    EXT_TRUE(!sp_inv.valid);
+  }
+
+  // 2. FastTravelOverlay pure-CPU UI state machine & 640x400 ARGB renderer:
+  //    exact-match sort, user_navigated_ direct-jump alignment, ClearFilter,
+  //    filter reset on warp, set_catalog(nullptr), unplayable "20", wraparound.
+  {
+    FastTravelOverlay ov;
+    EXT_TRUE(!ov.visible());
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Down).action,
+           TravelOverlayAction::None);
+
+    // set_catalog(nullptr) safely restores default 32 curated landmarks.
+    ov.set_catalog(nullptr);
+    EXT_EQ(ov.visible_entry_count(), 32u);
+
+    auto has_color_in_rect = [&](const std::vector<std::uint32_t>& px, int x0,
+                                 int y0, int x1, int y1, std::uint32_t col) {
+      for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+          if (px[static_cast<std::size_t>(y) * FastTravelOverlay::kWidth +
+                 static_cast<std::size_t>(x)] == col) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    auto type_str = [&](std::string_view s) {
+      for (char c : s) {
+        EXT_EQ(ov.handle_key(TravelOverlayKey::Char, c).action,
+               TravelOverlayAction::Redraw);
+      }
+    };
+
+    // Curated-landmark header (`lm != nullptr`): Scene #1 Yuhang Inn.
+    HostStatus st{};
+    st.current_scene = 1u;
+    st.current_tile_x = 41u;
+    st.current_tile_y = 18u;
+    st.in_overworld = true;
+    ov.open(st);
+    EXT_TRUE(ov.visible() && ov.dirty());
+    (void)ov.pixels();
+
+    // Exact scene-ID partition + direct-jump preview alignment:
+    // Typing "11" matches #211 (Towns, index 13) and #11 (Dungeons, index 14).
+    // Exact match #11 MUST sort to index 0, show green direct-jump preview before
+    // Enter, and warp to #11 (clearing filter on warp).
+    type_str("11");
+    EXT_EQ(ov.visible_entry_count(), 2u);
+    EXT_EQ(ov.selected_index(), 0);
+    EXT_TRUE(has_color_in_rect(ov.pixels(), 390, 75, 600, 97, 0xFF7BE88Au));
+    const auto jump11 = ov.handle_key(TravelOverlayKey::Enter);
+    EXT_EQ(jump11.action, TravelOverlayAction::Warp);
+    EXT_EQ(jump11.warp.scene_id, 11u);
+    EXT_TRUE(!jump11.warp.has_explicit_pos);
+    EXT_TRUE(ov.filter_text().empty());
+    EXT_EQ(ov.selected_index(), 0);
+    EXT_TRUE(!ov.visible());
+
+    // Re-open, type "11", arrow Down (`user_navigated_ == true`) to #211:
+    // green direct-jump preview MUST disappear and Enter MUST warp to #211!
+    ov.open(st);
+    type_str("11");
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Down).action,
+           TravelOverlayAction::Redraw);
+    EXT_EQ(ov.selected_index(), 1);
+    EXT_TRUE(!has_color_in_rect(ov.pixels(), 390, 75, 600, 97, 0xFF7BE88Au));
+    const auto jump211 = ov.handle_key(TravelOverlayKey::Enter);
+    EXT_EQ(jump211.action, TravelOverlayAction::Warp);
+    EXT_EQ(jump211.warp.scene_id, 211u);
+    EXT_TRUE(ov.filter_text().empty());
+
+    // Exact slug partition: "yuhang" (#4) sorts ahead of "yuhang-inn" (#1).
+    ov.open(st);
+    type_str("yuhang");
+    EXT_EQ(ov.visible_entry_count(), 2u);
+    const auto jump_yh = ov.handle_key(TravelOverlayKey::Enter);
+    EXT_EQ(jump_yh.action, TravelOverlayAction::Warp);
+    EXT_EQ(jump_yh.warp.scene_id, 4u);
+    ov.open(st);
+    type_str("yuhang");
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Down).action,
+           TravelOverlayAction::Redraw);
+    const auto jump_inn = ov.handle_key(TravelOverlayKey::Enter);
+    EXT_EQ(jump_inn.action, TravelOverlayAction::Warp);
+    EXT_EQ(jump_inn.warp.scene_id, 1u);
+
+    // ClearFilter (Ctrl+U), Backspace on empty, invalid chars, kMaxFilterLen cap,
+    // Up/Down wraparound, and no-op navigation return None.
+    ov.open(st);
+    EXT_EQ(ov.handle_key(TravelOverlayKey::ClearFilter).action,
+           TravelOverlayAction::None);
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Backspace).action,
+           TravelOverlayAction::None);
+    for (char bad_ch : {'!', '@', '/', '\n', static_cast<char>(0xFF)}) {
+      EXT_EQ(ov.handle_key(TravelOverlayKey::Char, bad_ch).action,
+             TravelOverlayAction::None);
+    }
+    EXT_TRUE(ov.filter_text().empty());
+    for (std::size_t i = 0u; i < FastTravelOverlay::kMaxFilterLen; ++i) {
+      EXT_EQ(ov.handle_key(TravelOverlayKey::Char, 'a').action,
+             TravelOverlayAction::Redraw);
+    }
+    EXT_EQ(ov.filter_text().size(), FastTravelOverlay::kMaxFilterLen);
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Char, 'b').action,
+           TravelOverlayAction::None);
+    EXT_EQ(ov.handle_key(TravelOverlayKey::ClearFilter).action,
+           TravelOverlayAction::Redraw);
+    EXT_TRUE(ov.filter_text().empty());
+    EXT_EQ(ov.visible_entry_count(), 32u);
+
+    // Wraparound: Up from 0 -> 31, Down from 31 -> 0; Home at 0 after nav -> None.
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Up).action,
+           TravelOverlayAction::Redraw);
+    EXT_EQ(ov.selected_index(), 31);
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Down).action,
+           TravelOverlayAction::Redraw);
+    EXT_EQ(ov.selected_index(), 0);
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Home).action,
+           TravelOverlayAction::None);
+
+    // Switch to synthetic SSS catalog: non-overworld banner, status updates,
+    // AllScenes scrolling, unplayable "20", highlighted row with EnterScript,
+    // and direct jump with explicit coordinates.
+    ov.set_catalog(synth_cat);
+    st.in_overworld = false;
+    ov.open(st);
+    const auto& px0 = ov.pixels();
+    EXT_EQ(px0.size(), static_cast<std::size_t>(FastTravelOverlay::kWidth *
+                                                FastTravelOverlay::kHeight));
+    EXT_TRUE(!ov.dirty());
+    bool has_alpha_panel = false;
+    bool has_bright_text = false;
+    for (std::uint32_t c : px0) {
+      if ((c >> 24) > 0x80u && (c >> 24) < 0xFFu) has_alpha_panel = true;
+      if ((c & 0x00FFFFFFu) > 0x00C0C0C0u) has_bright_text = true;
+    }
+    EXT_TRUE(has_alpha_panel && has_bright_text);
+
+    ov.update_status(st);
+    EXT_TRUE(!ov.dirty());
+    st.in_overworld = true;
+    st.current_scene = 10u;  // Non-curated header branch
+    ov.update_status(st);
+    EXT_TRUE(ov.dirty());
+    (void)ov.pixels();
+
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Tab).action,
+           TravelOverlayAction::Redraw);
+    EXT_EQ(ov.category(), TravelCategory::Towns);
+    ov.handle_key(TravelOverlayKey::Right);
+    EXT_EQ(ov.category(), TravelCategory::Dungeons);
+    ov.handle_key(TravelOverlayKey::Right);
+    EXT_EQ(ov.category(), TravelCategory::Story);
+    ov.handle_key(TravelOverlayKey::Right);
+    EXT_EQ(ov.category(), TravelCategory::AllScenes);
+    EXT_EQ(ov.visible_entry_count(), 23u);
+    ov.handle_key(TravelOverlayKey::End);
+    EXT_EQ(ov.selected_index(), 22);
+    (void)ov.pixels();  // Exercises scrollbar + scrolled list rendering
+    ov.handle_key(TravelOverlayKey::PageUp);
+    ov.handle_key(TravelOverlayKey::PageDown);
+    ov.handle_key(TravelOverlayKey::Home);
+    EXT_EQ(ov.selected_index(), 0);
+    ov.handle_key(TravelOverlayKey::ShiftTab);
+    ov.handle_key(TravelOverlayKey::Left);
+    ov.handle_key(TravelOverlayKey::Left);
+    ov.handle_key(TravelOverlayKey::Left);
+    EXT_EQ(ov.category(), TravelCategory::All);
+    ov.handle_key(TravelOverlayKey::Left);  // Wraps to AllScenes
+    EXT_EQ(ov.category(), TravelCategory::AllScenes);
+    ov.handle_key(TravelOverlayKey::Right);  // Wraps to All
+    EXT_EQ(ov.category(), TravelCategory::All);
+
+    // Empty-list navigation must return None cleanly.
+    type_str("zzz");
+    EXT_EQ(ov.visible_entry_count(), 0u);
+    (void)ov.pixels();
+    for (TravelOverlayKey k : {TravelOverlayKey::Up, TravelOverlayKey::Down,
+                               TravelOverlayKey::PageUp,
+                               TravelOverlayKey::PageDown,
+                               TravelOverlayKey::Home, TravelOverlayKey::End}) {
+      EXT_EQ(ov.handle_key(k).action, TravelOverlayAction::None);
+    }
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Enter).action,
+           TravelOverlayAction::Redraw);
+    EXT_EQ(ov.handle_key(TravelOverlayKey::ClearFilter).action,
+           TravelOverlayAction::Redraw);
+
+    // Unplayable scene "20" -> renders red error status ("has no playable map").
+    type_str("20");
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Enter).action,
+           TravelOverlayAction::Redraw);
+    EXT_TRUE(ov.visible());
+    EXT_TRUE(has_color_in_rect(ov.pixels(), 30, 330, 600, 350, 0xFFFF7A7Au));
+    EXT_EQ(ov.handle_key(TravelOverlayKey::ClearFilter).action,
+           TravelOverlayAction::Redraw);
+
+    // Invalid direct scene ID "999" -> renders red error status.
+    type_str("999");
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Enter).action,
+           TravelOverlayAction::Redraw);
+    EXT_TRUE(has_color_in_rect(ov.pixels(), 30, 330, 600, 350, 0xFFFF7A7Au));
+    EXT_EQ(ov.handle_key(TravelOverlayKey::ClearFilter).action,
+           TravelOverlayAction::Redraw);
+
+    // Highlighted row Enter with run_enter_script == true.
+    EXT_TRUE(!ov.run_enter_script());
+    ov.handle_key(TravelOverlayKey::ToggleMode);
+    EXT_TRUE(ov.run_enter_script());
+    (void)ov.pixels();
+    const auto row_enter_res = ov.handle_key(TravelOverlayKey::Enter);
+    EXT_EQ(row_enter_res.action, TravelOverlayAction::Warp);
+    EXT_TRUE(row_enter_res.warp.run_enter_script);
+    EXT_TRUE(!row_enter_res.warp.has_explicit_pos);
+    EXT_TRUE(!ov.visible());
+
+    // Direct jump spec with explicit coordinates: "10:20,30,1" (preview + warp).
+    ov.open(st);
+    ov.handle_key(TravelOverlayKey::ToggleMode);
+    EXT_TRUE(!ov.run_enter_script());
+    type_str("10:20,30,1");
+    EXT_TRUE(has_color_in_rect(ov.pixels(), 390, 75, 600, 97, 0xFF7BE88Au));
+    const auto direct_res = ov.handle_key(TravelOverlayKey::Enter);
+    EXT_EQ(direct_res.action, TravelOverlayAction::Warp);
+    EXT_EQ(direct_res.warp.scene_id, 10u);
+    EXT_TRUE(direct_res.warp.has_explicit_pos);
+    EXT_EQ(direct_res.warp.tile_x, 20u);
+    EXT_EQ(direct_res.warp.tile_y, 30u);
+    EXT_EQ(direct_res.warp.half_h, 1u);
+    EXT_TRUE(!direct_res.warp.run_enter_script);
+    EXT_TRUE(ov.filter_text().empty());
+
+    // Re-open and verify Escape closes.
+    ov.open(st);
+    EXT_TRUE(ov.visible());
+    EXT_EQ(ov.handle_key(TravelOverlayKey::Escape).action,
+           TravelOverlayAction::Close);
+    EXT_TRUE(!ov.visible());
+  }
+
+  // 3. Synthetic X86Machine INT 0xFB overworld hook (PAL!.EXE & PALS!.EXE),
+  //    one-shot scan guard, boot() initial_warp + reboot reset, 1536B/768B/no-PAT
+  //    daylight + DAC + fScreenFadedOut restore, wLayer*8, reload_flags deferral,
+  //    time-based in_overworld() expiry, EFLAGS SF/ZF/PF, and synchronized
+  //    EmuThread pause/unpause + MixedAudio::silence_midi() + concurrent consumer.
+  {
+    ExtTempDir td("pal_fast_travel_hook");
+    const auto gdir = td.path / "game";
+    const auto sdir = td.path / "save";
+    std::filesystem::create_directories(gdir);
+    std::filesystem::create_directories(sdir);
+
+    ext_write_bytes(gdir / "SSS.MKF", synth_sss);
+    // Synthetic PAT.MKF with chunk 0 = 1536B (768B day 0x32 + 768B night 0x14).
+    std::vector<std::uint8_t> day_night_pal(1536u, 0x32u);
+    std::fill(day_night_pal.begin() + 768, day_night_pal.end(), 0x14u);
+    ext_write_bytes(gdir / "PAT.MKF", ext_make_mkf({day_night_pal}));
+    ext_write_bytes(gdir / "OVERW.COM",
+                    ext_build_synth_overworld_com(/*pals_layout=*/false));
+    ext_write_bytes(gdir / "OVERWS.COM",
+                    ext_build_synth_overworld_com(/*pals_layout=*/true));
+    ext_write_bytes(gdir / "NOSIG.COM",
+                    ext_build_synth_overworld_com(/*pals_layout=*/false,
+                                                  /*include_sig=*/false));
+
+    constexpr std::uint32_t kDsBase = 0x30000u;
+    constexpr std::uint16_t kAuxSeg = 0x4000u;
+    constexpr std::uint32_t kAuxBase = 0x40000u;
+    // 6-bit 0x32 expands to (0x32 << 2) | (0x32 >> 4) == 0xCB -> 0xFFCBCBCB.
+    constexpr std::uint32_t kDayArgb = 0xFFCBCBCBu;
+
+    auto set_dac_all = [](VgaMode13Video& vid, std::uint8_t v6) {
+      vid.port_out8(0x03C8u, 0u);
+      for (int i = 0; i < 768; ++i) {
+        vid.port_out8(0x03C9u, v6);
+      }
+    };
+    auto setup_layout0_dgroup = [&](X86Machine& m, std::uint16_t scene_id) {
+      util::write_le16(m.guest_ram() + kDsBase + 0x049Cu + 2u, kAuxSeg);
+      util::write_le16(m.guest_ram() + kDsBase + 0x049Cu + 10u, 0x0000u);
+      util::write_le16(m.guest_ram() + kDsBase + 0x04F8u + 2u, kAuxSeg);
+      util::write_le16(m.guest_ram() + kDsBase + 0x04F8u + 10u, 0x0100u);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0CB2u + 2u, kAuxSeg);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0CB2u + 10u, 0x0200u);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DB0u, 1u);  // fScreenFadedOut
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DC6u, scene_id);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DCAu, 384u);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DE4u, 41u * 32u);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DE6u, 18u * 16u);
+      std::fill_n(m.guest_ram() + kAuxBase + 0x0200u, 1536u, 0x08u);
+      set_dac_all(m.video(), 0x04u);
+    };
+
+    // 3a. Vanilla config (travel = false): anchors PAL ticks, MUST NOT install
+    //     INT 0xFB, and MUST leave `cmpw [0x0E4E], 0` (`83 3E 4E 0E 00`) unpatched.
+    {
+      MachineConfig vcfg;
+      vcfg.game_dir = gdir;
+      vcfg.save_dir = sdir;
+      vcfg.exe_name = "OVERW.COM";
+      vcfg.deterministic = true;
+      vcfg.cheats.travel = false;
+      X86Machine vm(vcfg);
+      EXT_TRUE(vm.boot("OVERW.COM"));
+      for (int i = 0; i < 3; ++i) {
+        vm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(vm.pal_hooks_installed());
+      EXT_TRUE(!vm.pal_overworld_hooked());
+      const std::uint32_t patch_lin =
+          (static_cast<std::uint32_t>(vm.emu()->x86.R_CS) << 4) + 0x0E47u;
+      EXT_EQ(vm.guest_ram()[patch_lin + 0u], 0x83u);
+      EXT_EQ(vm.guest_ram()[patch_lin + 1u], 0x3Eu);
+      EXT_EQ(vm.guest_ram()[patch_lin + 2u], 0x4Eu);
+      EXT_EQ(vm.guest_ram()[patch_lin + 3u], 0x0Eu);
+      EXT_EQ(vm.guest_ram()[patch_lin + 4u], 0x00u);
+    }
+
+    // 3b. One-shot `pal_overworld_scanned_` guard: non-matching EXE scans once
+    //     and does NOT rescan conventional RAM on subsequent frames.
+    {
+      MachineConfig ncfg;
+      ncfg.game_dir = gdir;
+      ncfg.save_dir = sdir;
+      ncfg.exe_name = "NOSIG.COM";
+      ncfg.deterministic = true;
+      ncfg.cheats.travel = true;
+      X86Machine nm(ncfg);
+      EXT_TRUE(nm.boot("NOSIG.COM"));
+      for (int i = 0; i < 2; ++i) {
+        nm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(nm.pal_hooks_installed());
+      EXT_TRUE(!nm.pal_overworld_hooked());
+      // Inject the 22-byte signature AFTER the initial one-shot scan: must NOT hook.
+      const std::uint32_t sig_lin =
+          (static_cast<std::uint32_t>(nm.emu()->x86.R_CS) << 4) + 0x0E3Eu;
+      static constexpr std::uint8_t kSig0[22] = {
+          0xA1u, 0xAEu, 0x0Du, 0x35u, 0x01u, 0x00u, 0xA3u, 0xAEu,
+          0x0Du, 0x83u, 0x3Eu, 0x4Eu, 0x0Eu, 0x00u, 0x75u, 0x03u,
+          0xE9u, 0x58u, 0xFFu, 0xE9u, 0x50u, 0xFFu,
+      };
+      std::memcpy(nm.guest_ram() + sig_lin, kSig0, sizeof(kSig0));
+      for (int i = 0; i < 2; ++i) {
+        nm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(!nm.pal_overworld_hooked());
+    }
+
+    // 3c. X86Machine::boot() with `initial_warp` (even with `travel == false`)
+    //     and full state reset on reboot (`boot()` called a second time).
+    {
+      MachineConfig icfg;
+      icfg.game_dir = gdir;
+      icfg.save_dir = sdir;
+      icfg.exe_name = "OVERW.COM";
+      icfg.deterministic = true;
+      icfg.cheats.travel = false;
+      WarpRequest iw{};
+      iw.scene_id = 10u;
+      iw.tile_x = 22u;
+      iw.tile_y = 44u;
+      iw.half_h = 1u;
+      iw.layer = 1u;
+      iw.has_explicit_pos = true;
+      iw.run_enter_script = true;
+      icfg.cheats.initial_warp = iw;
+
+      X86Machine im(icfg);
+      EXT_TRUE(im.boot("OVERW.COM"));
+      EXT_TRUE(im.warp_pending());
+      EXT_TRUE(im.travel_catalog() != nullptr &&
+               im.travel_catalog()->has_sss_data());
+      setup_layout0_dgroup(im, 1u);
+      for (int i = 0; i < 4; ++i) {
+        im.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(im.pal_overworld_hooked());
+      EXT_TRUE(!im.warp_pending());
+      EXT_EQ(im.warp_completed_gen(), 1u);
+      EXT_EQ(im.current_scene(), 10u);
+      EXT_EQ(im.current_tile_x(), 22u);
+      EXT_EQ(im.current_tile_y(), 44u);
+      EXT_EQ(util::read_le16(im.guest_ram() + kDsBase + 0x0DE8u), 8u);
+      EXT_EQ(util::read_le16(im.guest_ram() + kDsBase + 0x0F02u), 0x000Du);
+      EXT_EQ(util::read_le16(im.guest_ram() + kDsBase + 0x0DB0u), 0u);
+      EXT_EQ(util::read_le16(im.guest_ram() + kDsBase + 0x0DCAu), 0u);
+      EXT_EQ(im.guest_ram()[kAuxBase + 0x0200u], 0x32u);
+      EXT_EQ(im.guest_ram()[kAuxBase + 0x0200u + 768u], 0x14u);
+      EXT_EQ(im.video().live_palette_argb()[0], kDayArgb);
+
+      // Reboot resets all fast-travel state and re-seeds `initial_warp`.
+      EXT_TRUE(im.dos().mcb_free(im.dos().root_psp()));
+      EXT_TRUE(im.boot("OVERW.COM"));
+      EXT_TRUE(!im.pal_overworld_hooked());
+      EXT_TRUE(!im.in_overworld());
+      EXT_EQ(im.current_scene(), 0u);
+      EXT_EQ(im.current_tile_x(), 0u);
+      EXT_EQ(im.current_tile_y(), 0u);
+      EXT_EQ(im.warp_completed_gen(), 0u);
+      EXT_TRUE(im.warp_pending());
+      setup_layout0_dgroup(im, 1u);
+      for (int i = 0; i < 4; ++i) {
+        im.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(im.pal_overworld_hooked());
+      EXT_EQ(im.warp_completed_gen(), 1u);
+      EXT_EQ(im.current_scene(), 10u);
+    }
+
+    // 3d. Synthetic PALS!.EXE (Layout 1: +0x4C DGROUP scalars, +0x50 descriptors,
+    //     0x0DFA/0x0E9A overworld signature).
+    {
+      MachineConfig scfg;
+      scfg.game_dir = gdir;
+      scfg.save_dir = sdir;
+      scfg.exe_name = "OVERWS.COM";
+      scfg.deterministic = true;
+      scfg.cheats.travel = true;
+      X86Machine sm(scfg);
+      EXT_TRUE(sm.boot("OVERWS.COM"));
+
+      util::write_le16(sm.guest_ram() + kDsBase + 0x04ECu + 2u, kAuxSeg);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x04ECu + 10u, 0x0000u);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0548u + 2u, kAuxSeg);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0548u + 10u, 0x0100u);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0D02u + 2u, kAuxSeg);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0D02u + 10u, 0x0200u);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0DFCu, 1u);  // fScreenFadedOut
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0E12u, 1u);  // wNumScene
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0E16u, 384u);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0E30u, 41u * 32u);
+      util::write_le16(sm.guest_ram() + kDsBase + 0x0E32u, 18u * 16u);
+      std::fill_n(sm.guest_ram() + kAuxBase + 0x0200u, 1536u, 0x08u);
+      set_dac_all(sm.video(), 0x04u);
+
+      for (int i = 0; i < 3; ++i) {
+        sm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(sm.pal_overworld_hooked());
+      EXT_TRUE(sm.in_overworld());
+      EXT_EQ(sm.current_scene(), 1u);
+      EXT_EQ(sm.current_tile_x(), 41u);
+      EXT_EQ(sm.current_tile_y(), 18u);
+
+      WarpRequest sw{};
+      sw.scene_id = 10u;
+      sw.layer = 1u;
+      sw.run_enter_script = false;
+      EXT_TRUE(sm.request_warp(sw));
+      for (int i = 0; i < 4; ++i) {
+        sm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_EQ(sm.warp_completed_gen(), 1u);
+      EXT_EQ(sm.current_scene(), 10u);
+      EXT_EQ(util::read_le16(sm.guest_ram() + kDsBase + 0x0F02u), 0x0007u);
+      EXT_EQ(util::read_le16(sm.guest_ram() + kDsBase + 0x0E34u), 8u);
+      EXT_EQ(util::read_le16(sm.guest_ram() + kDsBase + 0x0E26u), 42u);
+      EXT_EQ(util::read_le16(sm.guest_ram() + kDsBase + 0x0DFCu), 0u);
+      EXT_EQ(util::read_le16(sm.guest_ram() + kDsBase + 0x0E16u), 0u);
+      EXT_EQ(sm.guest_ram()[kAuxBase + 0x0200u], 0x32u);
+      EXT_EQ(sm.guest_ram()[kAuxBase + 0x0200u + 768u], 0x14u);
+      EXT_EQ(sm.video().live_palette_argb()[0], kDayArgb);
+      EXT_EQ(util::read_le16(sm.guest_ram() + kAuxBase + 0x0000u + 2u), 160u);
+      EXT_EQ(util::read_le16(sm.guest_ram() + kAuxBase + 0x0000u + 4u), 112u);
+    }
+
+    // 3e. No-PAT.MKF DAC fallback (`prev_pal_off != 0`) and 768B-only PAT.MKF.
+    {
+      const auto nopat_dir = td.path / "nopat_game";
+      std::filesystem::create_directories(nopat_dir);
+      ext_write_bytes(nopat_dir / "SSS.MKF", synth_sss);
+      ext_write_bytes(nopat_dir / "OVERW.COM",
+                      ext_build_synth_overworld_com(/*pals_layout=*/false));
+      MachineConfig ncfg;
+      ncfg.game_dir = nopat_dir;
+      ncfg.save_dir = sdir;
+      ncfg.exe_name = "OVERW.COM";
+      ncfg.deterministic = true;
+      ncfg.cheats.travel = true;
+      X86Machine nm(ncfg);
+      EXT_TRUE(nm.boot("OVERW.COM"));
+      setup_layout0_dgroup(nm, 1u);
+      // Populate guest RAM palette with 0x2A (expands to 0xAA -> 0xFFAAAAAA).
+      std::fill_n(nm.guest_ram() + kAuxBase + 0x0200u, 768u, 0x2Au);
+      set_dac_all(nm.video(), 0x04u);
+      for (int i = 0; i < 3; ++i) {
+        nm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(nm.pal_overworld_hooked());
+      WarpRequest nw{};
+      nw.scene_id = 10u;
+      EXT_TRUE(nm.request_warp(nw));
+      for (int i = 0; i < 4; ++i) {
+        nm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_EQ(nm.warp_completed_gen(), 1u);
+      EXT_EQ(util::read_le16(nm.guest_ram() + kDsBase + 0x0DCAu), 0u);
+      EXT_EQ(util::read_le16(nm.guest_ram() + kDsBase + 0x0DB0u), 0u);
+      EXT_EQ(nm.video().live_palette_argb()[0], 0xFFAAAAAAu);
+
+      // 768B-only PAT.MKF fallback: copies 768B day without touching byte 768+.
+      std::vector<std::uint8_t> day768(768u, 0x24u);
+      ext_write_bytes(nopat_dir / "PAT.MKF", ext_make_mkf({day768}));
+      EXT_TRUE(nm.dos().mcb_free(nm.dos().root_psp()));
+      EXT_TRUE(nm.boot("OVERW.COM"));
+      setup_layout0_dgroup(nm, 1u);
+      nm.guest_ram()[kAuxBase + 0x0200u + 768u] = 0x5Au;
+      for (int i = 0; i < 3; ++i) {
+        nm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(nm.request_warp(nw));
+      for (int i = 0; i < 4; ++i) {
+        nm.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_EQ(nm.guest_ram()[kAuxBase + 0x0200u], 0x24u);
+      EXT_EQ(nm.guest_ram()[kAuxBase + 0x0200u + 768u], 0x5Au);
+      // 6-bit 0x24 -> (0x24 << 2) | (0x24 >> 4) == 0x92 -> 0xFF929292.
+      EXT_EQ(nm.video().live_palette_argb()[0], 0xFF929292u);
+    }
+
+    // 3f. Travel-enabled Layout 0 full matrix: Safe Explore, unchanged music
+    //     0x0005, Run EnterScript daylight restore, same-scene, reload_flags!=0
+    //     deferral, battle deferral + time-based >0.25s expiry, EFLAGS SF/ZF/PF,
+    //     MixedAudio::silence_midi(), and synchronized EmuThread pause/unpause
+    //     with concurrent pull_stereo_s16 consumer.
+    {
+      MachineConfig cfg;
+      cfg.game_dir = gdir;
+      cfg.save_dir = sdir;
+      cfg.exe_name = "OVERW.COM";
+      cfg.deterministic = true;
+      cfg.cheats.travel = true;
+      X86Machine m(cfg);
+      EXT_TRUE(m.boot("OVERW.COM"));
+      setup_layout0_dgroup(m, 1u);
+
+      m.build_travel_catalog();
+      for (int i = 0; i < 3; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(m.pal_overworld_hooked());
+      EXT_TRUE(m.in_overworld());
+      EXT_EQ(m.current_scene(), 1u);
+      EXT_EQ(m.current_tile_x(), 41u);
+      EXT_EQ(m.current_tile_y(), 18u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0F00u), 0u);
+
+      // w1: Safe Exploration cross-scene warp (Scene 1 -> Scene 10, music 42,
+      //     layer=1): reload_flags=0x0007, wLayer=8, fScreenFadedOut=0, 1536B
+      //     PAT[0] restored, VGA DAC updated.
+      WarpRequest w1{};
+      w1.scene_id = 10u;
+      w1.layer = 1u;
+      w1.run_enter_script = false;
+      EXT_TRUE(m.request_warp(w1));
+      EXT_TRUE(m.warp_pending());
+      for (int i = 0; i < 4; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(!m.warp_pending());
+      EXT_EQ(m.warp_completed_gen(), 1u);
+      EXT_EQ(m.current_scene(), 10u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0F00u), 1u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0F02u), 0x0007u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0DE8u), 8u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0DDAu), 42u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0DB0u), 0u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0DCAu), 0u);
+      EXT_EQ(m.guest_ram()[kAuxBase + 0x0200u], 0x32u);
+      EXT_EQ(m.guest_ram()[kAuxBase + 0x0200u + 768u], 0x14u);
+      EXT_EQ(m.video().live_palette_argb()[0], kDayArgb);
+      EXT_EQ(m.video().live_palette_argb()[255], kDayArgb);
+      EXT_EQ(util::read_le16(m.guest_ram() + kAuxBase + 0x0000u + 2u), 160u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kAuxBase + 0x0000u + 4u), 112u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kAuxBase + 0x0100u + 0u),
+             static_cast<std::uint16_t>(25u * 32u + 16u));
+      EXT_EQ(util::read_le16(m.guest_ram() + kAuxBase + 0x0100u + 2u),
+             static_cast<std::uint16_t>(44u * 16u + 8u));
+
+      // Unchanged-music Safe Exploration cross-scene warp (Scene 10 -> Scene 14
+      // with wNumMusic pre-set to 49 == sp14.music_id): reload_flags MUST be 0x0005!
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DDAu, 49u);
+      WarpRequest w1b{};
+      w1b.scene_id = 14u;
+      w1b.run_enter_script = false;
+      EXT_TRUE(m.request_warp(w1b));
+      for (int i = 0; i < 4; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_EQ(m.warp_completed_gen(), 2u);
+      EXT_EQ(m.current_scene(), 14u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0F02u), 0x0005u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0DDAu), 49u);
+
+      // w2: Run EnterScript cross-scene warp (Scene 14 -> Scene 12):
+      //     reload_flags=0x000D AND still restores daylight 1536B PAT[0], DAC,
+      //     wPaletteOffset=0, and fScreenFadedOut=0!
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DB0u, 1u);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DCAu, 384u);
+      std::fill_n(m.guest_ram() + kAuxBase + 0x0200u, 1536u, 0x05u);
+      set_dac_all(m.video(), 0x02u);
+      WarpRequest w2{};
+      w2.scene_id = 12u;
+      w2.run_enter_script = true;
+      EXT_TRUE(m.request_warp(w2));
+      for (int i = 0; i < 4; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_EQ(m.warp_completed_gen(), 3u);
+      EXT_EQ(m.current_scene(), 12u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0F02u), 0x000Du);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0DB0u), 0u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0DCAu), 0u);
+      EXT_EQ(m.guest_ram()[kAuxBase + 0x0200u], 0x32u);
+      EXT_EQ(m.guest_ram()[kAuxBase + 0x0200u + 768u], 0x14u);
+      EXT_EQ(m.video().live_palette_argb()[0], kDayArgb);
+
+      // w3: Same-scene warp (Scene 12 -> Scene 12) MUST omit Bit 2 (0x04) and
+      //     update current_tile_x/y to (30, 60)!
+      WarpRequest w3{};
+      w3.scene_id = 12u;
+      w3.has_explicit_pos = true;
+      w3.tile_x = 30u;
+      w3.tile_y = 60u;
+      w3.run_enter_script = false;
+      EXT_TRUE(m.request_warp(w3));
+      for (int i = 0; i < 4; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_EQ(m.warp_completed_gen(), 4u);
+      EXT_EQ(m.current_tile_x(), 30u);
+      EXT_EQ(m.current_tile_y(), 60u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0F02u), 0x0001u);
+
+      WarpRequest w4 = w3;
+      w4.run_enter_script = true;
+      EXT_TRUE(m.request_warp(w4));
+      for (int i = 0; i < 4; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_EQ(m.warp_completed_gen(), 5u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0F02u), 0x0009u);
+
+      // reload_flags != 0 deferral: when DS:[0x0E4E] != 0, INT 0xFB MUST NOT
+      // consume pending_warp_ until the in-flight reload completes.
+      util::write_le16(m.guest_ram() + kDsBase + 0x0DC8u, 12u);
+      util::write_le16(m.guest_ram() + kDsBase + 0x0E4Eu, 0x0004u);
+      WarpRequest w_def{};
+      w_def.scene_id = 14u;
+      EXT_TRUE(m.request_warp(w_def));
+      m.emu()->x86.R_EIP = 0x0E47u;
+      m.step_instructions(1u);  // Executes INT 0xFB with wReloadFlags == 0x0004
+      EXT_TRUE(m.warp_pending());
+      EXT_EQ(m.warp_completed_gen(), 5u);
+      EXT_EQ(util::read_le16(m.guest_ram() + kDsBase + 0x0E4Eu), 0x0004u);
+      EXT_EQ(m.emu()->x86.R_EFLG & FB_ZF, 0u);
+      // Now let the mock reload stub clear 0x0E4E and execute the next overworld pass.
+      for (int i = 0; i < 4; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(!m.warp_pending());
+      EXT_EQ(m.warp_completed_gen(), 6u);
+      EXT_EQ(m.current_scene(), 14u);
+
+      // EFLAGS emulation: verify SF=1 (0x8000), odd parity (0x0001), ZF=1 (0x0000),
+      // and clearing of dirty CF/OF/AF/ZF/SF/PF bits across INT 0xFB.
+      {
+        const std::uint32_t saved_eip = m.emu()->x86.R_EIP;
+        const unsigned kArithFlags =
+            FB_CF | FB_OF | FB_AF | FB_ZF | FB_SF | FB_PF;
+
+        util::write_le16(m.guest_ram() + kDsBase + 0x0E4Eu, 0x8000u);
+        m.emu()->x86.R_EFLG =
+            (m.emu()->x86.R_EFLG & ~kArithFlags) | FB_CF | FB_OF | FB_AF | FB_ZF;
+        m.emu()->x86.R_EIP = 0x0E47u;
+        m.step_instructions(1u);
+        EXT_EQ(m.emu()->x86.R_EFLG & (FB_CF | FB_OF | FB_AF | FB_ZF), 0u);
+        EXT_TRUE((m.emu()->x86.R_EFLG & FB_SF) != 0u);
+        EXT_TRUE((m.emu()->x86.R_EFLG & FB_PF) != 0u);
+
+        util::write_le16(m.guest_ram() + kDsBase + 0x0E4Eu, 0x0001u);
+        m.emu()->x86.R_EFLG |= kArithFlags;
+        m.emu()->x86.R_EIP = 0x0E47u;
+        m.step_instructions(1u);
+        EXT_EQ(m.emu()->x86.R_EFLG & kArithFlags, 0u);
+
+        util::write_le16(m.guest_ram() + kDsBase + 0x0E4Eu, 0x0000u);
+        m.emu()->x86.R_EFLG =
+            (m.emu()->x86.R_EFLG & ~kArithFlags) | FB_CF | FB_OF | FB_AF | FB_SF;
+        m.emu()->x86.R_EIP = 0x0E47u;
+        m.step_instructions(1u);
+        EXT_EQ(m.emu()->x86.R_EFLG & (FB_CF | FB_OF | FB_AF | FB_SF), 0u);
+        EXT_TRUE((m.emu()->x86.R_EFLG & FB_ZF) != 0u);
+        EXT_TRUE((m.emu()->x86.R_EFLG & FB_PF) != 0u);
+
+        m.emu()->x86.R_EIP = saved_eip;
+      }
+
+      // Battle deferral + time-based `in_overworld()` (>0.25s expiry):
+      // While DS:[0x0E4C] != 0, warp stays queued AND `overworld_age_sec_` advances
+      // purely by simulated dt_sec (NOT a fixed frame count).
+      util::write_le16(m.guest_ram() + kDsBase + 0x0E4Cu, 1u);
+      WarpRequest w5{};
+      w5.scene_id = 10u;
+      EXT_TRUE(m.request_warp(w5));
+      for (int i = 0; i < 10; ++i) {
+        m.run_frame(0.005, 0.005);  // 10 * 5ms = 0.05s <= 0.25s
+      }
+      EXT_TRUE(m.in_overworld());
+      EXT_TRUE(m.warp_pending());
+      EXT_EQ(m.warp_completed_gen(), 6u);
+      for (int i = 0; i < 5; ++i) {
+        m.run_frame(0.050, 0.005);  // +0.25s -> 0.30s > 0.25s
+      }
+      EXT_TRUE(!m.in_overworld());
+      EXT_TRUE(m.warp_pending());
+      // Clear battle flag -> overworld resumes and queued warp executes!
+      util::write_le16(m.guest_ram() + kDsBase + 0x0E4Cu, 0u);
+      for (int i = 0; i < 4; ++i) {
+        m.run_frame(1.0 / 60.0, 0.005);
+      }
+      EXT_TRUE(m.in_overworld());
+      EXT_TRUE(!m.warp_pending());
+      EXT_EQ(m.warp_completed_gen(), 7u);
+      EXT_EQ(m.current_scene(), 10u);
+
+      // Reject invalid WarpRequest fields cleanly (valid() & unplayable scene).
+      {
+        WarpRequest ok_layer{};
+        ok_layer.scene_id = 10u;
+        ok_layer.layer = 1u;
+        EXT_TRUE(ok_layer.valid());
+
+        WarpRequest bad_req{};
+        EXT_TRUE(!m.request_warp(bad_req));
+        bad_req.scene_id = 20u;  // map_id == 0 in synthetic SSS.MKF
+        EXT_TRUE(!m.request_warp(bad_req));
+
+        WarpRequest bad_layer{};
+        bad_layer.scene_id = 10u;
+        bad_layer.layer = 2u;
+        EXT_TRUE(!bad_layer.valid() && !m.request_warp(bad_layer));
+
+        WarpRequest bad_tx{};
+        bad_tx.scene_id = 10u;
+        bad_tx.tile_x = 64u;
+        EXT_TRUE(!bad_tx.valid() && !m.request_warp(bad_tx));
+
+        WarpRequest bad_ty{};
+        bad_ty.scene_id = 10u;
+        bad_ty.tile_y = 128u;
+        EXT_TRUE(!bad_ty.valid() && !m.request_warp(bad_ty));
+
+        WarpRequest bad_h{};
+        bad_h.scene_id = 10u;
+        bad_h.half_h = 2u;
+        EXT_TRUE(!bad_h.valid() && !m.request_warp(bad_h));
+      }
+
+      // MixedAudio::silence_midi() with atomic recording MidiEventSink,
+      // unpause prefill_silence(2048u) (!drain_audio_ vs drain_audio_), and
+      // synchronized EmuThread pause/unpause with concurrent pull_stereo_s16 consumer.
+      struct AtomicMidiSink final : public MidiEventSink {
+        std::atomic<int> all_offs{0};
+        std::atomic<int> gm_resets{0};
+        void note_on(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void note_off(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void poly_pressure(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void control_change(std::uint8_t, std::uint8_t, std::uint8_t) override {}
+        void program_change(std::uint8_t, std::uint8_t) override {}
+        void channel_pressure(std::uint8_t, std::uint8_t) override {}
+        void pitch_bend(std::uint8_t, std::uint16_t) override {}
+        void gm_reset() override {
+          gm_resets.fetch_add(1, std::memory_order_relaxed);
+        }
+        void all_sound_off() override {
+          all_offs.fetch_add(1, std::memory_order_release);
+        }
+        void set_volume_percent(int) noexcept override {}
+        void set_realtime_output_enabled(bool) noexcept override {}
+        bool renders_to_mixer() const noexcept override { return false; }
+        void render_stereo_f32(float*, std::uint32_t) override {}
+        std::string_view backend_name() const noexcept override { return "AtomRec"; }
+      };
+      auto midi_sink = std::make_shared<AtomicMidiSink>();
+      m.audio().attach_midi_synth(midi_sink);
+      m.audio().set_output_enabled(true);
+      m.audio().drain_consumer();
+
+      PixelUpscaler up(4);
+      EmuSession sess(m, up);
+      EXT_TRUE(!sess.paused());
+      sess.apply(HostCmd::set_paused(true));
+      EXT_TRUE(sess.paused());
+      EXT_EQ(midi_sink->all_offs.load(std::memory_order_acquire), 1);
+      EXT_EQ(midi_sink->gm_resets.load(std::memory_order_relaxed), 0);
+      // Duplicate SetPaused(true) is a no-op (does not re-fire all_sound_off).
+      sess.apply(HostCmd::set_paused(true));
+      EXT_EQ(midi_sink->all_offs.load(std::memory_order_acquire), 1);
+
+      // Unpause with drain_audio_ == false schedules 2048 silent prefill frames.
+      sess.apply(HostCmd::set_paused(false));
+      EXT_TRUE(!sess.paused());
+      m.audio().advance_seconds(1.0 / 60.0);
+      EXT_TRUE(m.audio().buffered_frames() >= 2048u);
+      {
+        std::vector<std::int16_t> pre_buf(2048u * 2u, 123);
+        const std::uint32_t got =
+            m.audio().pull_stereo_s16(pre_buf.data(), 2048u);
+        EXT_EQ(got, 2048u);
+        bool all_zero = true;
+        for (std::int16_t s : pre_buf) {
+          if (s != 0) all_zero = false;
+        }
+        EXT_TRUE(all_zero);
+      }
+      m.audio().drain_consumer();
+
+      // Unpause with drain_audio_ == true does NOT prefill silence.
+      sess.apply(HostCmd::set_drain_audio(true));
+      sess.apply(HostCmd::set_paused(true));
+      EXT_EQ(midi_sink->all_offs.load(std::memory_order_acquire), 2);
+      sess.apply(HostCmd::set_paused(false));
+      m.audio().advance_seconds(1.0 / 60.0);
+      EXT_EQ(m.audio().buffered_frames(), 0u);
+      sess.apply(HostCmd::set_drain_audio(false));
+      m.audio().set_output_enabled(true);
+      m.audio().drain_consumer();
+
+      // Synchronized EmuThread pause/unpause with concurrent pull_stereo_s16 consumer.
+      FrameMailbox mb;
+      HostCommandQueue cq;
+      EmuThread th;
+      std::atomic<bool> stop_consumer{false};
+      std::atomic<std::uint64_t> consumer_frames{0u};
+      std::thread consumer([&]() {
+        std::array<std::int16_t, 256 * 2> pcm{};
+        while (!stop_consumer.load(std::memory_order_acquire)) {
+          const std::uint32_t n = m.audio().pull_stereo_s16(pcm.data(), 256u);
+          if (n > 0u) {
+            consumer_frames.fetch_add(n, std::memory_order_relaxed);
+          } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        }
+      });
+
+      th.start(sess, mb, cq, EmuSession::LoopOptions{0.005, false, false});
+      const auto t_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      while (mb.acquire() == nullptr &&
+             std::chrono::steady_clock::now() < t_deadline) {
+        mb.wait_for_fresh_until(std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(20));
+      }
+      EXT_TRUE(mb.current_acquired() != nullptr);
+
+      // Pause EmuThread and synchronize via atomic `all_offs` + mailbox quiescence.
+      const int offs_before_pause =
+          midi_sink->all_offs.load(std::memory_order_acquire);
+      cq.push(HostCmd::set_paused(true));
+      while (midi_sink->all_offs.load(std::memory_order_acquire) ==
+                 offs_before_pause &&
+             std::chrono::steady_clock::now() < t_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      EXT_EQ(midi_sink->all_offs.load(std::memory_order_acquire),
+             offs_before_pause + 1);
+      // Drain any frame published right before SetPaused took effect, then
+      // confirm mailbox remains quiescent while EmuThread sleeps in `if (paused_)`.
+      while (mb.acquire() != nullptr) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      EXT_TRUE(mb.acquire() == nullptr);
+
+      // Queue w6 while paused: must NOT complete until unpaused!
+      const std::uint32_t gen_before =
+          mb.current_acquired()->status.warp_completed_gen;
+      WarpRequest w6{};
+      w6.scene_id = 18u;
+      cq.push(HostCmd::request_warp(w6));
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      EXT_TRUE(mb.acquire() == nullptr);
+
+      // Unpause -> wait deterministically for w6 completion in published status!
+      cq.push(HostCmd::set_paused(false));
+      bool w6_done = false;
+      while (!w6_done && std::chrono::steady_clock::now() < t_deadline) {
+        if (const auto* sl = mb.acquire()) {
+          if (sl->status.warp_completed_gen > gen_before &&
+              sl->status.current_scene == 18u) {
+            w6_done = true;
+            break;
+          }
+        }
+        mb.wait_for_fresh_until(std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(20));
+      }
+      stop_consumer.store(true, std::memory_order_release);
+      consumer.join();
+      th.stop();
+      EXT_TRUE(w6_done);
+      EXT_TRUE(!sess.paused());
+      EXT_EQ(m.current_scene(), 18u);
+      EXT_EQ(midi_sink->gm_resets.load(std::memory_order_relaxed), 0);
+      EXT_TRUE(consumer_frames.load(std::memory_order_relaxed) > 0u);
+    }
+  }
+
+  // 4. GlRenderer overlay upload, GL_TEXTURE1 non-overlay RGBA8 binding,
+  //    u_overlay_active modes 0/1/2, GenTextures/TexImage2D/TexSubImage2D
+  //    error handling, resize reallocation, and zero GL object leaks.
+  {
+    ExtMockGlState st{};
+    g_emg = &st;
+    gpu::GlProcs procs{};
+    EXT_TRUE(procs.load(&ext_mock_gl_proc));
+
+    // Uninitialized renderer guards.
+    gpu::GlRenderer glr;
+    std::vector<std::uint32_t> ov_px(640u * 400u, 0xD0112233u);
+    EXT_TRUE(!glr.upload_overlay(ov_px.data(), 640, 400));
+    glr.present(1280, 960, 0, 0, 1280, 960);
+    EXT_EQ(st.draw_calls, 0);
+
+    EXT_TRUE(glr.init(procs));
+    EXT_TRUE(!glr.upload_overlay(nullptr, 640, 400));
+    EXT_TRUE(!glr.upload_overlay(ov_px.data(), 0, 400));
+    EXT_TRUE(!glr.upload_overlay(ov_px.data(), 99999, 400));
+
+    // GenTextures returning 0 resets overlay_visible_ to false.
+    glr.set_overlay_visible(true);
+    st.fail_gen_tex = 1;
+    EXT_TRUE(!glr.upload_overlay(ov_px.data(), 640, 400));
+    EXT_TRUE(!glr.overlay_visible());
+    st.fail_gen_tex = 0;
+
+    // TexImage2D failure on first allocation cleans up tex_overlay_ & resets visible.
+    glr.set_overlay_visible(true);
+    st.fail_tex_err = 0x0505u;
+    EXT_TRUE(!glr.upload_overlay(ov_px.data(), 640, 400));
+    EXT_TRUE(!glr.overlay_visible());
+    st.fail_tex_err = 0u;
+
+    // Valid allocation -> TexSubImage2D reuse -> TexSubImage2D error preserves
+    // tex_overlay_ (subsequent valid upload still uses TexSubImage2D).
+    const int img_before_alloc = st.tex_image_calls;
+    EXT_TRUE(glr.upload_overlay(ov_px.data(), 640, 400));
+    EXT_EQ(st.tex_image_calls, img_before_alloc + 1);
+    const std::size_t live_after_ov = st.live_objects.size();
+
+    const int sub_before = st.tex_sub_calls;
+    EXT_TRUE(glr.upload_overlay(ov_px.data(), 640, 400));
+    EXT_EQ(st.tex_sub_calls, sub_before + 1);
+    EXT_EQ(st.tex_image_calls, img_before_alloc + 1);
+
+    st.fail_tex_sub_err = 0x0505u;
+    EXT_TRUE(!glr.upload_overlay(ov_px.data(), 640, 400));
+    st.fail_tex_sub_err = 0u;
+    EXT_EQ(st.live_objects.size(), live_after_ov);
+    EXT_TRUE(glr.upload_overlay(ov_px.data(), 640, 400));
+    EXT_EQ(st.tex_image_calls, img_before_alloc + 1);
+
+    // Resize reallocation (`overlay_w_ != w`): reallocates via TexImage2D in place.
+    std::vector<std::uint32_t> small_ov(320u * 200u, 0xD0223344u);
+    EXT_TRUE(glr.upload_overlay(small_ov.data(), 320, 200));
+    EXT_EQ(st.tex_image_calls, img_before_alloc + 2);
+    EXT_EQ(st.live_objects.size(), live_after_ov);
+    EXT_TRUE(glr.upload_overlay(ov_px.data(), 640, 400));
+    EXT_EQ(st.tex_image_calls, img_before_alloc + 3);
+    EXT_EQ(st.live_objects.size(), live_after_ov);
+
+    // Early-F8 present before any composed game frame (`u_overlay_active == 2`).
+    glr.set_overlay_visible(true);
+    EXT_TRUE(glr.overlay_visible());
+    int draws_before = st.draw_calls;
+    glr.present(1280, 960, 0, 0, 1280, 960);
+    EXT_EQ(st.draw_calls, draws_before + 1);
+    EXT_EQ(st.last_draw_overlay_active, 2);
+    EXT_TRUE(st.last_draw_tex0 != 0u && st.last_draw_tex0 == st.last_draw_tex1);
+    EXT_EQ(st.tex_internal_fmt[st.last_draw_tex1],
+           static_cast<gpu::GLint>(gpu::kGlRgba8));
+    EXT_EQ(st.last_draw_active_unit, gpu::kGlTexture0);
+
+    // Compose a game frame (Pass 1 binds integer tex_palette_ to GL_TEXTURE1!).
+    GpuFrameMailbox::Slot slot{};
+    slot.gen = 1u;
+    slot.src_w = 320;
+    slot.src_h = 200;
+    slot.out_w = 640;
+    slot.out_h = 400;
+    slot.scale = 2;
+    slot.mode = UpscaleMode::Sharp2x;
+    slot.full_recompose_gen = 1u;
+    slot.vram.fill(1u);
+    slot.vram_tile_gen.fill(1u);
+    slot.compose_tile_gen.fill(1u);
+    EXT_TRUE(glr.upload_and_compose(slot).ok);
+
+    // Present with overlay ON (`u_overlay_active == 1`, GL_TEXTURE1 == tex_overlay_ RGBA8).
+    draws_before = st.draw_calls;
+    glr.present(1280, 960, 0, 0, 1280, 960);
+    EXT_EQ(st.draw_calls, draws_before + 1);
+    EXT_EQ(st.last_draw_overlay_active, 1);
+    EXT_TRUE(st.last_draw_tex0 != 0u && st.last_draw_tex1 != 0u &&
+             st.last_draw_tex0 != st.last_draw_tex1);
+    EXT_EQ(st.tex_internal_fmt[st.last_draw_tex0],
+           static_cast<gpu::GLint>(gpu::kGlRgba8));
+    EXT_EQ(st.tex_internal_fmt[st.last_draw_tex1],
+           static_cast<gpu::GLint>(gpu::kGlRgba8));
+    EXT_EQ(st.last_draw_active_unit, gpu::kGlTexture0);
+
+    // Present with overlay OFF (`u_overlay_active == 0`, GL_TEXTURE1 MUST bind
+    // tex_composed_ RGBA8, NEVER Pass 1's integer tex_palette_!).
+    glr.set_overlay_visible(false);
+    draws_before = st.draw_calls;
+    glr.present(1280, 960, 0, 0, 1280, 960);
+    EXT_EQ(st.draw_calls, draws_before + 1);
+    EXT_EQ(st.last_draw_overlay_active, 0);
+    EXT_TRUE(st.last_draw_tex0 != 0u && st.last_draw_tex1 == st.last_draw_tex0);
+    EXT_EQ(st.tex_internal_fmt[st.last_draw_tex1],
+           static_cast<gpu::GLint>(gpu::kGlRgba8));
+    EXT_EQ(st.last_draw_active_unit, gpu::kGlTexture0);
+
+    glr.shutdown();
+    EXT_TRUE(st.live_objects.empty());
+    g_emg = nullptr;
+  }
+}
+
 }  // namespace
 
 void run_extended_coverage_tests(int& passed, int& failures) {
@@ -7990,5 +10035,6 @@ void run_extended_coverage_tests(int& passed, int& failures) {
   test_general_midi_and_mpu401();
   test_branching_endings();
   test_audio_xms_dma_and_timing();
+  test_fast_travel();
   pal::SdlHostTestPeer::run_all();
 }

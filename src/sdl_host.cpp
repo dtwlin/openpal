@@ -251,6 +251,10 @@ void SdlHost::shutdown_sdl() {
   render_backend_ = RenderBackendKind::SdlRenderer;
   gpu_palette_smoother_.reset();
   gpu_last_slot_gen_ = 0u;
+  if (overlay_texture_) {
+    SDL_DestroyTexture(overlay_texture_);
+    overlay_texture_ = nullptr;
+  }
   if (texture_) {
     SDL_DestroyTexture(texture_);
     texture_ = nullptr;
@@ -265,6 +269,7 @@ void SdlHost::shutdown_sdl() {
     SDL_DestroyWindow(window_);
     window_ = nullptr;
   }
+  title_initialized_ = false;
   if (sdl_init_subsystems_ != 0u) {
     SDL_QuitSubSystem(sdl_init_subsystems_);
     SDL_Quit();
@@ -274,9 +279,22 @@ void SdlHost::shutdown_sdl() {
 
 void SdlHost::update_window_title(const HostStatus& status) {
   view_status_ = status;
+  travel_overlay_.update_status(status);
+  if (travel_overlay_.visible() && travel_overlay_.dirty()) {
+    present_.request_redraw();
+  }
   if (!window_) {
     return;
   }
+  if (title_initialized_ && status.mode == title_mode_ &&
+      status.speed_multiplier == title_speed_multiplier_ &&
+      aspect_mode_ == title_aspect_mode_) {
+    return;
+  }
+  title_initialized_ = true;
+  title_mode_ = status.mode;
+  title_speed_multiplier_ = status.speed_multiplier;
+  title_aspect_mode_ = aspect_mode_;
   char title[160];
 #ifdef _WIN32
   constexpr const char* kPrefix = "OpenPal Native Windows \xE2\x80\x94 ";
@@ -324,6 +342,14 @@ int SdlHost::run() {
                                   : std::string("<empty>"));
     std::cerr << "[pal] Failed to boot executable from " << src_desc << "\n";
     return 1;
+  }
+
+  if (opts_.cheats.travel_enabled() && opts_.headless_script.empty()) {
+    auto cat = machine_.travel_catalog();
+    if (!cat) {
+      cat = machine_.build_travel_catalog();
+    }
+    travel_overlay_.set_catalog(std::move(cat));
   }
 
   int rc = 0;
@@ -383,10 +409,20 @@ int SdlHost::run_interactive() {
     if (fade_fn()) {
       return true;
     }
+    if (travel_overlay_.visible() && travel_overlay_.dirty()) {
+      present_.request_redraw();
+    }
     if (present_.needs_redraw()) {
       if (present_.uploaded_gen() == 0u || !can_redraw_fn()) {
         if (const auto* cur = mailbox.current_acquired()) {
-          return present_fn(*cur);
+          if (present_fn(*cur)) {
+            return true;
+          }
+        }
+        if (travel_overlay_.visible()) {
+          redraw_fn();
+          present_.presented();
+          return true;
         }
       } else {
         redraw_fn();
@@ -413,7 +449,7 @@ int SdlHost::run_interactive() {
     bool presented = false;
     if (has_vsync_ || now >= next_present_allowed) {
       auto try_fade_step = [&]() -> bool {
-        if (!gpu_palette_smoother_.is_animating()) {
+        if (travel_overlay_.visible() || !gpu_palette_smoother_.is_animating()) {
           return false;
         }
         if (has_vsync_ && now < next_fade_step_allowed) {
@@ -453,7 +489,8 @@ int SdlHost::run_interactive() {
                     [this]() { return texture_ != nullptr; },
                     [this]() { present_texture(); });
     }
-    const bool fade_animating = use_gpu && gpu_palette_smoother_.is_animating();
+    const bool fade_animating = use_gpu && !travel_overlay_.visible() &&
+                                gpu_palette_smoother_.is_animating();
     if (!has_vsync_) {
       if (presented) {
         next_present_allowed =

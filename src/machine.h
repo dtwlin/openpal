@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -156,9 +157,27 @@ class X86Machine {
   }
   bool pal_battle_exp_hooked() const noexcept { return pal_battle_exp_hooked_; }
   bool pal_mpu401_pb_hooked() const noexcept { return pal_mpu401_pb_hooked_; }
+  bool pal_overworld_hooked() const noexcept { return pal_overworld_hooked_; }
   std::uint64_t irq0_count() const noexcept { return irq0_count_; }
   std::uint64_t irq1_count() const noexcept { return irq1_count_; }
   std::uint64_t irq7_count() const noexcept { return irq7_count_; }
+
+  // Fast-travel catalog, warp queueing, and live overworld telemetry.
+  std::shared_ptr<const FastTravelCatalog> build_travel_catalog();
+  std::shared_ptr<const FastTravelCatalog> travel_catalog() const noexcept {
+    return travel_catalog_;
+  }
+  bool request_warp(const WarpRequest& req);
+  bool warp_pending() const noexcept { return pending_warp_.has_value(); }
+  std::uint32_t warp_completed_gen() const noexcept {
+    return warp_completed_gen_;
+  }
+  bool in_overworld() const noexcept {
+    return pal_overworld_hooked_ && overworld_age_sec_ <= 0.25;
+  }
+  std::uint16_t current_scene() const noexcept { return current_scene_; }
+  std::uint8_t current_tile_x() const noexcept { return current_tile_x_; }
+  std::uint8_t current_tile_y() const noexcept { return current_tile_y_; }
 
  private:
   static constexpr std::uint16_t kBiosRomSeg = 0xF000u;
@@ -170,6 +189,7 @@ class X86Machine {
   static constexpr std::uint8_t kTrapPalBattleExp = 0xF8u;
   static constexpr std::uint8_t kTrapPalKeyPoll = 0xF9u;
   static constexpr std::uint8_t kTrapPalMidiPitchBendMsb = 0xFAu;
+  static constexpr std::uint8_t kTrapPalOverworldFrame = 0xFBu;
 
   struct LinearRange {
     std::uint32_t begin = 0u;
@@ -195,6 +215,11 @@ class X86Machine {
   void handle_pal_key_poll_trap();
   void try_install_mpu401_pitch_bend_hook();
   void handle_pal_midi_pitch_bend_trap();
+  void handle_pal_overworld_frame_trap();
+  bool travel_hook_needed() const noexcept {
+    return cheats_.config().travel_enabled() || travel_hook_requested_ ||
+           pending_warp_.has_value();
+  }
   void update_pit_period() noexcept;
   double current_pit_period_sec() const noexcept { return pit_period_sec_; }
   std::uint16_t current_pit_ch0_count() const;
@@ -282,6 +307,24 @@ class X86Machine {
   bool pal_battle_exp_hooked_ = false;
   bool pal_mpu401_pb_hooked_ = false;
   std::uint16_t pal_mpu401_drv_seg_ = 0u;
+  static constexpr double kOverworldAgeSentinelSec = 1e9;
+
+  bool pal_overworld_hooked_ = false;
+  bool pal_overworld_scanned_ = false;
+  std::uint8_t pal_overworld_layout_idx_ = 0u;
+  bool travel_hook_requested_ = false;
+
+  // Fast-travel catalog, pending warp request, and live overworld telemetry
+  std::shared_ptr<const FastTravelCatalog> travel_catalog_;
+  std::array<std::uint8_t, 1536> default_day_palette_{};
+  std::uint16_t default_day_palette_bytes_ = 0u;
+  bool has_default_day_palette_ = false;
+  std::optional<WarpRequest> pending_warp_;
+  std::uint32_t warp_completed_gen_ = 0u;
+  double overworld_age_sec_ = kOverworldAgeSentinelSec;
+  std::uint16_t current_scene_ = 0u;
+  std::uint8_t current_tile_x_ = 0u;
+  std::uint8_t current_tile_y_ = 0u;
 
   int base_speed_mult_ = 1;
   bool turbo_held_ = false;

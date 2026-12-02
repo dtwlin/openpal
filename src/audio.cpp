@@ -125,6 +125,12 @@ void MixedAudio::reset_midi() {
   mpu401_.reset(/*reset_sink=*/true);
 }
 
+void MixedAudio::silence_midi() {
+  if (midi_synth_ != nullptr) {
+    midi_synth_->all_sound_off();
+  }
+}
+
 void MixedAudio::reset_for_boot() {
   chip_ = DBOPL::Chip{};
   chip_.Setup(kSampleRate);

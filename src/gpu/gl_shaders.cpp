@@ -462,11 +462,18 @@ void main() {
 const char* present_fragment_shader_src() noexcept {
   return R"GLSL(#version 330 core
 uniform sampler2D u_frame;
+uniform sampler2D u_overlay;
+uniform int u_overlay_active;
 in vec2 v_uv;
 layout(location = 0) out vec4 frag_color;
 
 void main() {
-  frag_color = vec4(texture(u_frame, v_uv).rgb, 1.0);
+  vec3 base = (u_overlay_active == 2) ? vec3(0.0) : texture(u_frame, v_uv).rgb;
+  if (u_overlay_active != 0) {
+    vec4 ov = texture(u_overlay, v_uv);
+    base = mix(base, ov.rgb, ov.a);
+  }
+  frag_color = vec4(base, 1.0);
 }
 )GLSL";
 }

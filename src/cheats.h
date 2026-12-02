@@ -7,13 +7,15 @@
 #include <string>
 #include <string_view>
 
+#include "fast_travel.h"
+
 namespace pal {
 
 class Keyboard8042;
 class XmsManager;
 
-// Strictly CLI-configured cheat/trainer options (no in-game menu, no hotkeys,
-// no on-screen HUD overlay).
+// CLI-configured cheat/trainer options (optional --cheat-travel unlocks the
+// opt-in F8 fast-travel destination picker overlay).
 struct CheatConfig {
   bool god_mode = false;       // Max HP/MP + immune to poison/status ailments
   bool inf_hp = false;         // Keep party HP topped up to MaxHP
@@ -27,8 +29,15 @@ struct CheatConfig {
   bool all_spells = false;     // Unlock full spellbooks for all party heroes
   bool no_encounters = false;  // Zero enemy chase range (wChaseRange = 0)
   bool noclip = false;         // Walk through obstacles ONLY while Left Shift held
+  bool travel = false;         // Unlock F8 in-game fast-travel overlay
+  std::optional<WarpRequest> initial_warp;  // One-shot launch warp on overworld entry
+  bool warp_run_enter_script = false;       // Run EnterScript for --cheat-warp
   int xp_mult = 1;             // 1..100 EXP gain multiplier
   int gold_mult = 1;           // 1..100 Gold gain multiplier
+
+  bool travel_enabled() const noexcept {
+    return travel || initial_warp.has_value();
+  }
 
   bool needs_data_anchors() const noexcept {
     return god_mode || inf_hp || inf_mp || start_cash.has_value() || inf_cash ||
@@ -37,7 +46,7 @@ struct CheatConfig {
   }
 
   bool any_enabled() const noexcept {
-    return needs_data_anchors() || one_hit_kill || noclip;
+    return needs_data_anchors() || one_hit_kill || noclip || travel_enabled();
   }
 
   // Applies a named preset (`story`, `god`, `rich`, `all`). Returns false if

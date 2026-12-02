@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "emu_session.h"
+#include "fast_travel_overlay.h"
 #include "frame_mailbox.h"
 #include "frame_profiler.h"
 #include "gpu/gpu_frame_mailbox.h"
@@ -91,6 +92,10 @@ class SdlHost {
   void handle_gamepad_axis(std::uint8_t axis, std::int16_t value);
   void handle_gamepad_button(std::uint8_t button, bool pressed);
   void set_gamepad_dir(int dir_idx, bool down);
+  void toggle_travel_overlay();
+  void close_travel_overlay(bool unpause);
+  void handle_travel_overlay_keydown(const SDL_KeyboardEvent& ev);
+  void sync_travel_overlay_texture();
 
   std::uint64_t upload_rects(const std::uint32_t* argb,
                              std::span<const UpscaleDirtyRect> rects);
@@ -103,7 +108,8 @@ class SdlHost {
   bool use_gpu_palette_smoother() const noexcept;
   void configure_palette_smoothing();
   void step_headless_frames(int count, bool& running, bool& force_full);
-  bool execute_headless_command(std::span<const std::string_view> parts,
+  bool execute_headless_command(std::string_view raw_cmd,
+                                std::span<const std::string_view> parts,
                                 bool& running, bool& force_full);
   int run_headless_script();
   int run_interactive();
@@ -128,6 +134,8 @@ class SdlHost {
   SDL_Window* window_ = nullptr;
   SDL_Renderer* renderer_ = nullptr;
   SDL_Texture* texture_ = nullptr;
+  SDL_Texture* overlay_texture_ = nullptr;
+  FastTravelOverlay travel_overlay_{};
   void* gl_context_ = nullptr;
   std::unique_ptr<gpu::GlRenderer> gl_renderer_;
   RenderBackendKind render_backend_ = RenderBackendKind::SdlRenderer;
@@ -151,6 +159,10 @@ class SdlHost {
   int display_refresh_hz_ = 60;
   RenderProfile render_profile_ = RenderProfile::Hardware;
   HostStatus view_status_{};
+  bool title_initialized_ = false;
+  UpscaleMode title_mode_ = UpscaleMode::Sharp4x;
+  int title_speed_multiplier_ = 1;
+  AspectMode title_aspect_mode_ = AspectMode::Crt4x3;
 
   PaletteSmoother gpu_palette_smoother_{};
   PaletteSmoother::Palette gpu_smoothed_pal_{};

@@ -44,6 +44,7 @@ class EmuSession {
   void apply(const HostCmd& cmd);
   bool quit_requested() const noexcept { return quit_; }
   bool drain_audio() const noexcept { return drain_audio_; }
+  bool paused() const noexcept { return paused_; }
   void set_smooth_fade(bool enabled);
   bool smooth_fade_enabled() const noexcept {
     return palette_smoother_.enabled();
@@ -77,6 +78,7 @@ class EmuSession {
   X86Machine& machine_;
   PixelUpscaler& upscaler_;
   bool drain_audio_ = false;
+  bool paused_ = false;
   bool quit_ = false;
   PaletteSmoother palette_smoother_{};
   PaletteSmoother::Palette smoothed_pal_{};

@@ -179,7 +179,7 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  --deterministic        With --headless-script: deterministic instruction/clock replay\n"
       << "  --profile-frames <TSV> Write per-frame timings to TSV\n"
       << "  -h, --help             Show this help message\n\n"
-      << "CLI Cheats & Hacks (launch-time only, no in-game cheat UI):\n"
+      << "CLI Cheats & Hacks:\n"
       << "  --cheat-preset <NAME>  Preset bundle: story | god | rich | all\n"
       << "  --cheat-god            Full HP/MP every frame + immune to poison/status ailments\n"
       << "  --cheat-inf-hp         Keep party HP refilled to MaxHP\n"
@@ -193,6 +193,9 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  --cheat-all-spells     Unlock full spellbooks for all party heroes\n"
       << "  --cheat-no-encounters  Zero overworld enemy chase range (avoid battles)\n"
       << "  --cheat-noclip         Walk through walls/obstacles ONLY while holding Left Shift\n"
+      << "  --cheat-travel         Unlock F8 in-game fast-travel overlay (any town/dungeon/scene)\n"
+      << "  --cheat-warp <DEST>    Warp on first overworld frame: <place|1..293>[:x,y[,h]] (implies --cheat-travel)\n"
+      << "  --cheat-warp-enter     Execute target scene EnterScript for --cheat-warp (default: safe explore)\n"
       << "  --cheat-xp-mult <N>    Multiply battle EXP gains (1..100)\n"
       << "  --cheat-gold-mult <N>  Multiply gold gains (1..100)\n\n"
       << "In-Game Hotkeys:\n"
@@ -200,6 +203,7 @@ void print_runtime_usage(std::ostream& out, const char* prog) {
       << "  Hold Tab               16x Turbo fast-forward while held\n"
       << "  F5                     Cycle upscaler (nearest / sharp2x / sharp4x / scale2x / xbr2x / xbr4x)\n"
       << "  F7                     Toggle display aspect ratio (4:3 CRT / 16:10 square)\n"
+      << "  F8                     Open Fast-Travel destination picker (only with --cheat-travel)\n"
       << "  F11 / Alt+Enter        Toggle borderless fullscreen\n";
 }
 
@@ -239,6 +243,8 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
       {"--cheat-all-spells", &out.opts.cheats.all_spells, true},
       {"--cheat-no-encounters", &out.opts.cheats.no_encounters, true},
       {"--cheat-noclip", &out.opts.cheats.noclip, true},
+      {"--cheat-travel", &out.opts.cheats.travel, true},
+      {"--cheat-warp-enter", &out.opts.cheats.warp_run_enter_script, true},
   };
 
   for (std::size_t i = 1; i < utf8_args.size(); ++i) {
@@ -405,6 +411,16 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
                    << " (expected story, god, rich, or all)\n";
         return 2;
       }
+    } else if ((m = match_value_flag("--cheat-warp")) != 0) {
+      if (m < 0) return 2;
+      WarpRequest req{};
+      std::string warp_err;
+      if (!FastTravelCatalog::parse_warp_spec(opt_val, req, &warp_err)) {
+        err_stream << "[pal] Invalid --cheat-warp: " << warp_err << "\n";
+        return 2;
+      }
+      out.opts.cheats.initial_warp = req;
+      out.opts.cheats.travel = true;
     } else if ((m = parse_int_flag("--cheat-cash", 0, 9999999, "0..9999999",
                                    parsed_int)) != 0) {
       if (m < 0) return 2;
@@ -421,6 +437,16 @@ int parse_runtime_cli(const std::vector<std::string>& utf8_args,
       err_stream << "[pal] Unknown option: " << arg << " (try --help)\n";
       return 2;
     }
+  }
+
+  if (out.opts.cheats.warp_run_enter_script &&
+      !out.opts.cheats.initial_warp.has_value()) {
+    err_stream << "[pal] --cheat-warp-enter requires --cheat-warp\n";
+    return 2;
+  }
+  if (out.opts.cheats.initial_warp.has_value() &&
+      out.opts.cheats.warp_run_enter_script) {
+    out.opts.cheats.initial_warp->run_enter_script = true;
   }
 
   if (!out.opts.soundfont_path.empty() && !out.explicit_music) {

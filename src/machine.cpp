@@ -293,6 +293,19 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   pal_battle_exp_hooked_ = false;
   pal_mpu401_pb_hooked_ = false;
   pal_mpu401_drv_seg_ = 0u;
+  pal_overworld_hooked_ = false;
+  pal_overworld_scanned_ = false;
+  pal_overworld_layout_idx_ = 0u;
+  travel_hook_requested_ = false;
+  travel_catalog_.reset();
+  has_default_day_palette_ = false;
+  default_day_palette_bytes_ = 0u;
+  overworld_age_sec_ = kOverworldAgeSentinelSec;
+  current_scene_ = 0u;
+  current_tile_x_ = 0u;
+  current_tile_y_ = 0u;
+  warp_completed_gen_ = 0u;
+  pending_warp_ = cheats_.config().initial_warp;
   intro_skip_sent_ = false;
   intro_skip_boosting_ = false;
   intro_skip_space_held_ = false;
@@ -301,6 +314,9 @@ bool X86Machine::boot(std::string_view program, std::string_view cmd_tail) {
   xms_.reset();
   ems_.reset_above_tsr();
   configure_overrides_for_target(target);
+  if (travel_hook_needed()) {
+    build_travel_catalog();
+  }
   audio_.reset_for_boot();
   glyph_layer_.reset();
   cheats_.reset(guest_ram_.data(), guest_ram_.size());
@@ -539,12 +555,17 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
   last_frame_stats_ = GuestFrameStats{};
   if (dos_.program_exited()) {
     cheats_.restore_noclip(guest_ram_.data(), guest_ram_.size());
+    overworld_age_sec_ = kOverworldAgeSentinelSec;
     last_frame_stats_.yield_reason = GuestYieldReason::Exited;
     return;
   }
   const std::uint64_t frame_start_tsc = emu_->x86.R_TSC;
   GuestYieldReason reason = GuestYieldReason::Exited;
   dt_sec = std::clamp(dt_sec, 0.0, 0.050);
+  if (overworld_age_sec_ < kOverworldAgeSentinelSec) {
+    overworld_age_sec_ =
+        std::min(overworld_age_sec_ + dt_sec, kOverworldAgeSentinelSec);
+  }
 
   step_intro_skip(dt_sec);
 
@@ -653,7 +674,9 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
     audio_accum_sec_ = 0.0;
   }
 
-  if ((!pal_ticks_found_ || !pal_key_poll_hooked_) &&
+  if ((!pal_ticks_found_ || !pal_key_poll_hooked_ ||
+       (travel_hook_needed() && !pal_overworld_hooked_ &&
+        !pal_overworld_scanned_)) &&
       video_.current_mode() == 0x13u) {
     scan_and_install_pal_hooks();
   }
@@ -662,6 +685,7 @@ void X86Machine::run_frame(double dt_sec, double max_cpu_budget_sec) {
   // bytes cleanly if the guest exited during this frame.
   if (dos_.program_exited()) {
     cheats_.restore_noclip(guest_ram_.data(), guest_ram_.size());
+    overworld_age_sec_ = kOverworldAgeSentinelSec;
   } else if (cheats_.config().any_enabled()) {
     cheats_.tick(guest_ram_.data(), guest_ram_.size(), xms_, keyboard_,
                  dos_.root_load_seg());
@@ -1227,6 +1251,13 @@ int X86Machine::on_interrupt(std::uint8_t num, unsigned type) {
         return 0;
       }
       handle_pal_midi_pitch_bend_trap();
+      return 1;
+
+    case kTrapPalOverworldFrame:
+      if (!pal_overworld_hooked_) {
+        return 0;
+      }
+      handle_pal_overworld_frame_trap();
       return 1;
 
     // Vector guest-hooked interrupts through guest IVT:

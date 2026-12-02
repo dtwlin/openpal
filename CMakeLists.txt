@@ -300,6 +300,8 @@ set(PAL_CORE_SOURCES
   src/midi_synth.cpp
   src/audio.cpp
   src/cheats.cpp
+  src/fast_travel.cpp
+  src/fast_travel_overlay.cpp
   src/endings.cpp
   src/dos/embedded_vfs.cpp
   src/dos/vfs.cpp

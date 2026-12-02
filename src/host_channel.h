@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "dos/mouse.h"
+#include "fast_travel.h"
 #include "upscale_types.h"
 
 namespace pal {
@@ -17,6 +18,12 @@ struct HostStatus {
   bool exited = false;
   int active_w = 320;
   int active_h = 200;
+  std::uint16_t current_scene = 0u;
+  std::uint8_t current_tile_x = 0u;
+  std::uint8_t current_tile_y = 0u;
+  bool in_overworld = false;
+  bool warp_pending = false;
+  std::uint32_t warp_completed_gen = 0u;
 
   bool operator==(const HostStatus&) const = default;
 };
@@ -32,6 +39,8 @@ enum class HostCmdType : std::uint8_t {
   CycleScale,    // F5
   SetScale,      // a = UpscaleMode
   SetDrainAudio, // a = discard audio on emulation thread (no audio device)
+  SetPaused,     // a = paused (1/0)
+  RequestWarp,   // warp = target scene/position
   Quit,
 };
 
@@ -39,26 +48,33 @@ struct HostCmd {
   HostCmdType type = HostCmdType::Quit;
   int a = 0;
   int b = 0;
+  WarpRequest warp{};
 
   static HostCmd key_scancode(std::uint8_t scancode_7bit, bool pressed) {
     return {HostCmdType::KeyScancode, static_cast<int>(scancode_7bit & 0x7Fu),
-            pressed ? 1 : 0};
+            pressed ? 1 : 0, {}};
   }
   static HostCmd mouse_pos(int sx, int sy) {
-    return {HostCmdType::MousePos, sx, sy};
+    return {HostCmdType::MousePos, sx, sy, {}};
   }
   static HostCmd mouse_button(int button, bool pressed) {
-    return {HostCmdType::MouseButton, button, pressed ? 1 : 0};
+    return {HostCmdType::MouseButton, button, pressed ? 1 : 0, {}};
   }
   static HostCmd set_turbo(bool held) {
-    return {HostCmdType::SetTurbo, held ? 1 : 0, 0};
+    return {HostCmdType::SetTurbo, held ? 1 : 0, 0, {}};
   }
-  static HostCmd simple(HostCmdType type) { return {type, 0, 0}; }
+  static HostCmd simple(HostCmdType type) { return {type, 0, 0, {}}; }
   static HostCmd set_scale(UpscaleMode mode) {
-    return {HostCmdType::SetScale, static_cast<int>(mode), 0};
+    return {HostCmdType::SetScale, static_cast<int>(mode), 0, {}};
   }
   static HostCmd set_drain_audio(bool drain) {
-    return {HostCmdType::SetDrainAudio, drain ? 1 : 0, 0};
+    return {HostCmdType::SetDrainAudio, drain ? 1 : 0, 0, {}};
+  }
+  static HostCmd set_paused(bool paused) {
+    return {HostCmdType::SetPaused, paused ? 1 : 0, 0, {}};
+  }
+  static HostCmd request_warp(const WarpRequest& req) {
+    return {HostCmdType::RequestWarp, 0, 0, req};
   }
 };
 
