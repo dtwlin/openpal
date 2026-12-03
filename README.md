@@ -1,6 +1,9 @@
 # OpenPal — Native Linux & Windows 11 Runtime for *The Legend of Sword and Fairy / Chinese Paladin* (`仙劍奇俠傳`, DOS 1995)
 
-**Language / 語言:** English | [繁體中文（臺灣）](README.zh-TW.md)
+[![Made by Antigravity](https://img.shields.io/badge/Made%20by-Antigravity-4285F4?style=flat-square&logo=google&logoColor=white)](https://antigravity.google)
+
+**Language / 語言:** English | [繁體中文（臺灣）](README.zh-TW.md) | **Made by:** [Antigravity](https://antigravity.google) (https://antigravity.google)
+**Game Guides (繁體中文):** [Quick Walkthrough & Maps](docs/WALKTHROUGH.zh-TW.md) | [Items, Equipment & Magic Reference](docs/ITEMS_AND_MAGIC.zh-TW.md)
 
 **OpenPal** (`openpal` — `pal-linux` on Linux and `pal.exe` on Windows 11) is a clean-room, open-source (`GPL-2.0-or-later`) native `x86_64` Linux and Windows 11 runtime for the 1995 Traditional Chinese MS-DOS release of *The Legend of Sword and Fairy / Chinese Paladin* (`仙劍奇俠傳`, `PAL!.EXE`). It runs the original 16-bit DOS executable directly in a lightweight multithreaded C++20 process—without DOSBox—combining real-time OpenGL 3.3 Core GPU shaders (with automatic multi-threaded CPU/AVX2 fallback), crisp unscaled pixel-exact Big5 Traditional Chinese fonts and UI numbers (with optional `--hd-font` / `--scale-font` modes), native OPL2 FM + optional General MIDI (`MIDI.MKF` + SoundFont `.sf2`) + Sound Blaster DMA PCM stereo audio, isolated saves, and launch-time CLI cheats and hacks.
 

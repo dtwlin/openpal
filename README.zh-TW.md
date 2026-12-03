@@ -1,6 +1,9 @@
 # OpenPal — 《仙劍奇俠傳》（1995 年 DOS 繁體中文版）原生 Linux 與 Windows 11 執行引擎
 
-**Language / 語言:** [English](README.md) | 繁體中文（臺灣）
+[![Made by Antigravity](https://img.shields.io/badge/Made%20by-Antigravity-4285F4?style=flat-square&logo=google&logoColor=white)](https://antigravity.google)
+
+**Language / 語言:** [English](README.md) | 繁體中文（臺灣） | **製作工具：** [Antigravity](https://antigravity.google)（https://antigravity.google）
+**遊戲攻略與圖鑑：** [快速通關攻略指南（含 9 張城鎮與迷宮向量地圖）](docs/WALKTHROUGH.zh-TW.md) | [道具、裝備與仙術全圖鑑](docs/ITEMS_AND_MAGIC.zh-TW.md)
 
 **OpenPal**（`openpal` — Linux 版為 `pal-linux`、Windows 11 版為 `pal.exe`）是一套以無塵室（Clean-Room）方式全新開發、採開放原始碼（`GPL-2.0-or-later`）授權的原生 `x86_64` Linux 與 Windows 11 執行引擎，專為 1995 年 MS-DOS 繁體中文版《仙劍奇俠傳》（`PAL!.EXE`）打造。本專案無須透過 DOSBox，即可在輕量級多執行緒 C++20 行程中直接執行原版 16 位元 DOS 執行檔，同時結合即時 OpenGL 3.3 Core GPU 著色器（具備多執行緒 CPU／AVX2 自動備援）、預設不經放大濾鏡失真的清晰原版 Big5 繁體中文字型與數字渲染（另提供 `--hd-font`／`--scale-font` 選項）、原生 OPL2 FM 音樂與選用 General MIDI（`MIDI.MKF` + `.sf2` 音色庫）配樂加上 Sound Blaster DMA PCM 立體聲音效、獨立存檔隔離，以及啟動階段命令列（CLI）遊戲修改器／作弊功能。
 

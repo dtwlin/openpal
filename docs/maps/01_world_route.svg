@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 760" width="1180" height="760">
+<defs>
+  <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#FAF5EA"/>
+    <stop offset="100%" stop-color="#F2E9D8"/>
+  </linearGradient>
+  <linearGradient id="hdrGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#2D241E"/>
+    <stop offset="55%" stop-color="#443227"/>
+    <stop offset="100%" stop-color="#2D241E"/>
+  </linearGradient>
+  <filter id="shadow" x="-10%" y="-10%" width="125%" height="125%">
+    <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#1E1812" flood-opacity="0.18"/>
+  </filter>
+  <marker id="arrowGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M1,1 L9,5 L1,9 Z" fill="#B45309"/>
+  </marker>
+  <marker id="arrowJade" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M1,1 L9,5 L1,9 Z" fill="#0F766E"/>
+  </marker>
+  <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M1,1 L9,5 L1,9 Z" fill="#B91C1C"/>
+  </marker>
+</defs>
+<rect width="1180" height="760" rx="12" fill="url(#bgGrad)" stroke="#C9B99B" stroke-width="2"/>
+<rect x="8" y="8" width="1164" height="744" rx="8" fill="none" stroke="#C9B99B" stroke-width="1" stroke-dasharray="4,3" opacity="0.7"/>
+<rect x="14" y="14" width="1152" height="62" rx="8" fill="url(#hdrGrad)"/>
+<text x="32" y="42" font-family="'Noto Serif CJK TC','Noto Serif TC','Songti TC','PMingLiU',serif" font-size="22" font-weight="700" fill="#FDE68A" letter-spacing="1">《仙劍奇俠傳》全 16 章江湖主線與六大靈珠路線總圖</text>
+<text x="32" y="64" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" fill="#E7D8C0">依 1995 年 DOS 繁體中文版主線推進順序繪製｜含五靈珠、聖靈珠、關鍵神器與 OpenPal 多重結局分歧</text>
+
+<rect x="26" y="92" width="265" height="290" rx="10" fill="#E0F2FE" fill-opacity="0.48" stroke="#0284C7" stroke-width="1.3" stroke-dasharray="5,3"/>
+<text x="38" y="113" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12.5" font-weight="700" fill="#0284C7">東海・餘杭與仙靈島（第 1 章）</text>
+<rect x="306" y="92" width="558" height="290" rx="10" fill="#FEF3C7" fill-opacity="0.48" stroke="#B45309" stroke-width="1.3" stroke-dasharray="5,3"/>
+<text x="318" y="113" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12.5" font-weight="700" fill="#B45309">江南・蘇州／白河／黑水／揚州（第 2–8 章）</text>
+<rect x="879" y="92" width="275" height="290" rx="10" fill="#F3E8FF" fill-opacity="0.48" stroke="#7E22CE" stroke-width="1.3" stroke-dasharray="5,3"/>
+<text x="891" y="113" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12.5" font-weight="700" fill="#7E22CE">關中・京城與蜀山（第 9–10 章）</text>
+<rect x="26" y="398" width="1128" height="336" rx="10" fill="#DCFCE7" fill-opacity="0.48" stroke="#15803D" stroke-width="1.3" stroke-dasharray="5,3"/>
+<text x="38" y="419" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12.5" font-weight="700" fill="#15803D">西南苗疆・聖姑／神木林／大理／十年前／試煉窟／南詔王宮（第 11–16 章與結局）</text>
+<rect x="46.0" y="139.0" width="224" height="52" rx="7" fill="#FFFDF8" stroke="#0369A1" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="46.0" y="139.0" width="32" height="52" rx="6" fill="#0369A1"/>
+<text x="62.0" y="169.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">01</text>
+<text x="86.0" y="162.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">餘杭鎮 → 仙靈島</text>
+<text x="86.0" y="179.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">御劍術／破天鎚／包袱手卷</text>
+<rect x="204.5" y="128.0" width="71.5" height="19" rx="9.5" fill="#0369A1" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="240.2" y="141.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">飛龍探雲手</text>
+<rect x="46.0" y="231.0" width="224" height="48" rx="7" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="46.0" y="231.0" width="32" height="48" rx="6" fill="#0284C7"/>
+<text x="62.0" y="259.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">起</text>
+<text x="86.0" y="252.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">水月宮求紫金丹</text>
+<text x="86.0" y="269.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">靈兒歸隊（還魂咒）→ 赴蘇州</text>
+<rect x="319.0" y="131.0" width="198" height="48" rx="7" fill="#FFFDF8" stroke="#B45309" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="319.0" y="131.0" width="32" height="48" rx="6" fill="#B45309"/>
+<text x="335.0" y="159.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">02</text>
+<text x="359.0" y="152.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">蘇州城・林家堡</text>
+<text x="359.0" y="169.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">比武勝月如 → 靈兒破牆</text>
+<rect x="319.0" y="204.0" width="198" height="48" rx="7" fill="#FFFDF8" stroke="#B45309" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="319.0" y="204.0" width="32" height="48" rx="6" fill="#B45309"/>
+<text x="335.0" y="232.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">03</text>
+<text x="359.0" y="225.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">隱龍窟</text>
+<text x="359.0" y="242.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">蛇妖男・狐妖女</text>
+<rect x="319.0" y="279.0" width="198" height="52" rx="7" fill="#FFFDF8" stroke="#B45309" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="319.0" y="279.0" width="32" height="52" rx="6" fill="#B45309"/>
+<text x="335.0" y="309.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">04</text>
+<text x="359.0" y="302.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">白河村・韓醫仙</text>
+<text x="359.0" y="319.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">3味藥煉六神丹 → 靈兒歸隊</text>
+<rect x="606.0" y="278.0" width="232" height="54" rx="7" fill="#FFFDF8" stroke="#9A3412" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="606.0" y="278.0" width="32" height="54" rx="6" fill="#9A3412"/>
+<text x="622.0" y="309.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">05</text>
+<text x="646.0" y="302.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">玉佛寺・將軍塚・血池</text>
+<text x="646.0" y="319.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">玉佛珠 → 赤鬼王得土靈珠</text>
+<rect x="772.5" y="267.0" width="71.5" height="19" rx="9.5" fill="#A16207" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="808.2" y="280.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">① 土靈珠</text>
+<rect x="606.0" y="204.0" width="232" height="48" rx="7" fill="#FFFDF8" stroke="#B45309" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="606.0" y="204.0" width="32" height="48" rx="6" fill="#B45309"/>
+<text x="622.0" y="232.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">06-07</text>
+<text x="646.0" y="225.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">鬼陰山 → 揚州城</text>
+<text x="646.0" y="242.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">靈兒被擄 → 井底布包破案</text>
+<rect x="606.0" y="129.0" width="232" height="52" rx="7" fill="#FFFDF8" stroke="#9A3412" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="606.0" y="129.0" width="32" height="52" rx="6" fill="#9A3412"/>
+<text x="622.0" y="159.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">08</text>
+<text x="646.0" y="152.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">蛤蟆山 → 野店</text>
+<text x="646.0" y="169.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">剖蛤蟆肚！劍聖帶走靈兒</text>
+<rect x="795.5" y="118.0" width="48.5" height="19" rx="9.5" fill="#047857" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="819.8" y="131.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">五毒珠</text>
+<rect x="896.0" y="137.0" width="240" height="56" rx="7" fill="#FFFDF8" stroke="#7E22CE" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="896.0" y="137.0" width="32" height="56" rx="6" fill="#7E22CE"/>
+<text x="912.0" y="169.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">09</text>
+<text x="936.0" y="162.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">京城尚書府・蜘蛛林</text>
+<text x="936.0" y="179.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">宋氏紫金葫蘆／驅邪／彩依</text>
+<rect x="1036.0" y="126.0" width="106.0" height="19" rx="9.5" fill="#6D28D9" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="1089.0" y="139.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">② 雷靈珠＋酒神</text>
+<rect x="896.0" y="256.0" width="240" height="58" rx="7" fill="#FFFDF8" stroke="#6B21A8" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="896.0" y="256.0" width="32" height="58" rx="6" fill="#6B21A8"/>
+<text x="912.0" y="289.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">10</text>
+<text x="936.0" y="282.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">蜀山・鎖妖塔・化妖池</text>
+<text x="936.0" y="299.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">天鬼皇／鎮獄明王／七神龍</text>
+<rect x="1059.0" y="245.0" width="83.0" height="19" rx="9.5" fill="#9333EA" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="1100.5" y="258.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">靈兒覺醒夢蛇</text>
+<rect x="900.0" y="453.0" width="232" height="54" rx="7" fill="#FFFDF8" stroke="#15803D" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="900.0" y="453.0" width="32" height="54" rx="6" fill="#15803D"/>
+<text x="916.0" y="484.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">11</text>
+<text x="940.0" y="477.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">聖姑家 → 神木林</text>
+<text x="940.0" y="494.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">阿奴入隊・香蕉餵猴・金翅鳳凰</text>
+<rect x="1032.0" y="442.0" width="106.0" height="19" rx="9.5" fill="#0D9488" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="1085.0" y="455.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">③ 風靈珠＋蛋殼</text>
+<rect x="622.0" y="453.0" width="236" height="54" rx="7" fill="#ECFDF5" stroke="#0F766E" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="622.0" y="453.0" width="32" height="54" rx="6" fill="#0F766E"/>
+<text x="638.0" y="484.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">12</text>
+<text x="662.0" y="477.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">桃源村（超值支線）</text>
+<text x="662.0" y="494.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">風靈珠散霧・樹妖偷金蠶王×3</text>
+<rect x="769.5" y="442.0" width="94.5" height="19" rx="9.5" fill="#0F766E" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="816.8" y="455.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">壽葫蘆＋金罡珠</text>
+<rect x="344.0" y="453.0" width="232" height="54" rx="7" fill="#FFFDF8" stroke="#B91C1C" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="344.0" y="453.0" width="32" height="54" rx="6" fill="#B91C1C"/>
+<text x="360.0" y="484.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">13</text>
+<text x="384.0" y="477.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">大理城・火麒麟洞</text>
+<text x="384.0" y="494.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">戰火麒麟（弱水）→ 交安胎藥</text>
+<rect x="464.5" y="442.0" width="117.5" height="19" rx="9.5" fill="#DC2626" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="523.2" y="455.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">④ 火靈珠＋麒麟角</text>
+<rect x="41.0" y="451.0" width="242" height="58" rx="7" fill="#FFFDF8" stroke="#1D4ED8" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="41.0" y="451.0" width="32" height="58" rx="6" fill="#1D4ED8"/>
+<text x="57.0" y="484.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">14</text>
+<text x="81.0" y="477.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">女媧神殿・十年前回憶</text>
+<text x="81.0" y="494.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">巫后／手絹／木劍換珠 → 聖裝</text>
+<rect x="194.5" y="440.0" width="94.5" height="19" rx="9.5" fill="#2563EB" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="241.8" y="453.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">⑤水＋⑥聖靈珠</text>
+<rect x="41.0" y="569.0" width="282" height="58" rx="7" fill="#FFFDF8" stroke="#0F766E" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="41.0" y="569.0" width="32" height="58" rx="6" fill="#0F766E"/>
+<text x="57.0" y="602.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">15</text>
+<text x="81.0" y="595.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">試煉窟・底層女媧遺跡</text>
+<text x="81.0" y="612.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">36 傀儡蟲／五神召喚／無塵劍＆玄冥寶刀</text>
+<rect x="257.5" y="558.0" width="71.5" height="19" rx="9.5" fill="#0F766E" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="293.2" y="571.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">五神＋神兵</text>
+<rect x="380.0" y="569.0" width="284" height="58" rx="7" fill="#FFFDF8" stroke="#991B1B" stroke-width="1.6" filter="url(#shadow)"/>
+<rect x="380.0" y="569.0" width="32" height="58" rx="6" fill="#991B1B"/>
+<text x="396.0" y="602.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12" font-weight="700" fill="#FFFDF7">16</text>
+<text x="420.0" y="595.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="13" font-weight="700" fill="#1F1915">祭天祈雨 → 南詔王宮地底</text>
+<text x="420.0" y="612.0" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.5" fill="#574B40">6 靈珠祈雨／四聖獸甲 → 拜月教主</text>
+<rect x="610.0" y="558.0" width="60.0" height="19" rx="9.5" fill="#B91C1C" stroke="#FFFDF7" stroke-width="1.2"/>
+<text x="640.0" y="571.0" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">最終決戰</text>
+<rect x="720" y="542" width="412" height="180" rx="8" fill="#FFFBEB" stroke="#B45309" stroke-width="1.8" filter="url(#shadow)"/>
+<path d="M720,550 Q720,542 728,542 H1124 Q1132,542 1132,550 V570 H720 Z" fill="#92400E"/>
+<text x="732" y="561" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="12.5" font-weight="700" fill="#FEF3C7">終局路線與 OpenPal 多重結局（--endings branching）</text>
+<rect x="730" y="579" width="84" height="18" rx="4" fill="#57534E"/>
+<text x="772" y="592" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">預設原版</text>
+<text x="822" y="592" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.8" fill="#292524">1995 年原版經典結局（--endings canonical）</text>
+<rect x="730" y="604" width="84" height="18" rx="4" fill="#0F766E"/>
+<text x="772" y="617" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">基礎解鎖</text>
+<text x="822" y="617" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.8" fill="#292524">苗疆情緣 劍仙伴侶結局（阿奴路線 anu）</text>
+<rect x="730" y="629" width="84" height="18" rx="4" fill="#2563EB"/>
+<text x="772" y="642" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">集齊 6 靈珠</text>
+<text x="822" y="642" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.8" fill="#292524">額外解鎖：仙靈島歸隱 靈兒結局（linger）</text>
+<rect x="730" y="654" width="84" height="18" rx="4" fill="#B45309"/>
+<text x="772" y="667" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">6 靈珠＋額外</text>
+<text x="822" y="667" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.8" fill="#292524">背包另留 36 隻傀儡蟲（不含交聖姑的 36 隻）→</text>
+<rect x="730" y="679" width="84" height="18" rx="4" fill="#B91C1C"/>
+<text x="772" y="692" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFFFFF">36 隻傀儡蟲</text>
+<text x="822" y="692" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10.8" fill="#292524">完全解鎖：天上人間大團圓（golden）＆紅顏如月（yueru）</text>
+<line x1="158" y1="191" x2="158" y2="229" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<polyline points="270,255 294,255 294,155 317,155" fill="none" stroke="#92400E" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arrowGold)"/>
+<line x1="418" y1="179" x2="418" y2="202" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="418" y1="252" x2="418" y2="277" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="517" y1="305" x2="604" y2="305" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="722" y1="278" x2="722" y2="254" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="722" y1="204" x2="722" y2="183" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="838" y1="155" x2="894" y2="155" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="1016" y1="193" x2="1016" y2="254" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="1016" y1="314" x2="1016" y2="451" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="900" y1="480" x2="860" y2="480" stroke="#0F766E" stroke-width="2.2" stroke-dasharray="5,3" marker-end="url(#arrowJade)"/>
+<line x1="622" y1="480" x2="578" y2="480" stroke="#0F766E" stroke-width="2.2" stroke-dasharray="5,3" marker-end="url(#arrowJade)"/>
+<polyline points="950,453 950,434 430,434 430,451" fill="none" stroke="#92400E" stroke-width="2.2" stroke-linejoin="round" marker-end="url(#arrowGold)"/>
+<line x1="344" y1="480" x2="285" y2="480" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="162" y1="509" x2="162" y2="567" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="323" y1="598" x2="378" y2="598" stroke="#92400E" stroke-width="2.2" marker-end="url(#arrowGold)"/>
+<line x1="664" y1="598" x2="718" y2="598" stroke="#B91C1C" stroke-width="2.2" marker-end="url(#arrowRed)"/>
+<rect x="42" y="668" width="656" height="48" rx="7" fill="#FFFDF8" stroke="#C9B99B" stroke-width="1.2"/>
+<line x1="60" y1="692" x2="102" y2="692" stroke="#92400E" stroke-width="2.4" marker-end="url(#arrowGold)"/>
+<text x="110" y="696" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="11.5" fill="#292524">主線推進路線</text>
+<line x1="205" y1="692" x2="247" y2="692" stroke="#0F766E" stroke-width="2.4" stroke-dasharray="5,3" marker-end="url(#arrowJade)"/>
+<text x="255" y="696" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="11.5" fill="#292524">推薦支線（桃源村）</text>
+<rect x="385" y="683" width="62" height="18" rx="9" fill="#2563EB"/>
+<text x="416" y="695.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFF">①~⑥ 靈珠</text>
+<text x="455" y="696" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="11.5" fill="#292524">六大靈珠取得點</text>
+<rect x="556" y="683" width="52" height="18" rx="9" fill="#047857"/>
+<text x="582" y="695.5" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FFF">關鍵神器</text>
+<text x="615" y="696" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="11.5" fill="#292524">必拿神裝</text>
+<g transform="translate(1122,49)" opacity="0.92">
+  <circle r="19" fill="#FAF5EA" stroke="#D4B483" stroke-width="1.3"/>
+  <polygon points="0,-16.5 3.6,0 0,-2.5 -3.6,0" fill="#B91C1C"/>
+  <polygon points="0,16.5 3.6,0 0,2.5 -3.6,0" fill="#8C7355"/>
+  <polygon points="-16.5,0 0,-2.5 -2.5,0 0,2.5" fill="#8C7355"/>
+  <polygon points="16.5,0 0,-2.5 2.5,0 0,2.5" fill="#8C7355"/>
+  <text x="0" y="-22" text-anchor="middle" font-family="'Noto Sans CJK TC','Noto Sans TC','PingFang TC','Microsoft JhengHei',sans-serif" font-size="10" font-weight="700" fill="#FDE68A">北</text>
+</g>
+
+</svg>
